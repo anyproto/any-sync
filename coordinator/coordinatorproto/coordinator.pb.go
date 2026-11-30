@@ -38,7 +38,8 @@ const (
 	ErrorCodes_InboxMessageVerifyFailed       ErrorCodes = 11
 	ErrorCodes_SubscribePeerAlreadySubscribed ErrorCodes = 12
 	ErrorCodes_InviteStillActive              ErrorCodes = 13
-	// ParentSpaceNotAvailable - the parent space does not exist or is deleted
+	// ParentSpaceNotAvailable - the parent space is not on the network yet: the coordinator does not know it,
+	// or its ACL has not reached the network. A later request can succeed
 	ErrorCodes_ParentSpaceNotAvailable ErrorCodes = 14
 	// ParentSpaceInvalid - the parent or the child is not a space that can be nested: a space of the wrong
 	// kind, a child as the parent, or a child whose header is not v1
@@ -54,7 +55,9 @@ const (
 	ErrorCodes_SpaceHasChildren ErrorCodes = 19
 	// GuestRoleNotAllowed - the space type has no guest role, and the record would give an account that role
 	ErrorCodes_GuestRoleNotAllowed ErrorCodes = 20
-	ErrorCodes_ErrorOffset         ErrorCodes = 300
+	// ParentSpaceDeleted - the parent space is deleted or its deletion is under way
+	ErrorCodes_ParentSpaceDeleted ErrorCodes = 21
+	ErrorCodes_ErrorOffset        ErrorCodes = 300
 )
 
 // Enum value maps for ErrorCodes.
@@ -81,6 +84,7 @@ var (
 		18:  "NotParentMember",
 		19:  "SpaceHasChildren",
 		20:  "GuestRoleNotAllowed",
+		21:  "ParentSpaceDeleted",
 		300: "ErrorOffset",
 	}
 	ErrorCodes_value = map[string]int32{
@@ -105,6 +109,7 @@ var (
 		"NotParentMember":                18,
 		"SpaceHasChildren":               19,
 		"GuestRoleNotAllowed":            20,
+		"ParentSpaceDeleted":             21,
 		"ErrorOffset":                    300,
 	}
 )
@@ -4277,7 +4282,7 @@ const file_coordinator_coordinatorproto_protos_coordinator_proto_rawDesc = "" +
 	"\n" +
 	"SpaceChild\x12\x18\n" +
 	"\aspaceId\x18\x01 \x01(\tR\aspaceId\x120\n" +
-	"\x06status\x18\x02 \x01(\x0e2\x18.coordinator.SpaceStatusR\x06status*\x83\x04\n" +
+	"\x06status\x18\x02 \x01(\x0e2\x18.coordinator.SpaceStatusR\x06status*\x9b\x04\n" +
 	"\n" +
 	"ErrorCodes\x12\x0e\n" +
 	"\n" +
@@ -4302,7 +4307,8 @@ const file_coordinator_coordinatorproto_protos_coordinator_proto_rawDesc = "" +
 	"\x17ChildSpacesLimitReached\x10\x11\x12\x13\n" +
 	"\x0fNotParentMember\x10\x12\x12\x14\n" +
 	"\x10SpaceHasChildren\x10\x13\x12\x17\n" +
-	"\x13GuestRoleNotAllowed\x10\x14\x12\x10\n" +
+	"\x13GuestRoleNotAllowed\x10\x14\x12\x16\n" +
+	"\x12ParentSpaceDeleted\x10\x15\x12\x10\n" +
 	"\vErrorOffset\x10\xac\x02*\x97\x01\n" +
 	"\vSpaceStatus\x12\x16\n" +
 	"\x12SpaceStatusCreated\x10\x00\x12\x1e\n" +

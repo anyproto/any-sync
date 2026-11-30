@@ -21,6 +21,7 @@ func TestParentChildErrorsKeepTheirCode(t *testing.T) {
 		ErrorCodes_NotParentMember:         ErrNotParentMember,
 		ErrorCodes_SpaceHasChildren:        ErrSpaceHasChildren,
 		ErrorCodes_GuestRoleNotAllowed:     ErrGuestRoleNotAllowed,
+		ErrorCodes_ParentSpaceDeleted:      ErrParentSpaceDeleted,
 	} {
 		wire := drpcerr.WithCode(errors.New("remote"), uint64(ErrorCodes_ErrorOffset)+uint64(code))
 		require.ErrorIs(t, rpcerr.Unwrap(wire), registered, code.String())

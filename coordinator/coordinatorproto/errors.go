@@ -30,4 +30,5 @@ var (
 	ErrNotParentMember                = errGroup.Register(errors.New("not a member of the parent space"), uint64(ErrorCodes_NotParentMember))
 	ErrSpaceHasChildren               = errGroup.Register(errors.New("space has child spaces"), uint64(ErrorCodes_SpaceHasChildren))
 	ErrGuestRoleNotAllowed            = errGroup.Register(errors.New("the space has no guest role"), uint64(ErrorCodes_GuestRoleNotAllowed))
+	ErrParentSpaceDeleted             = errGroup.Register(errors.New("parent space is deleted"), uint64(ErrorCodes_ParentSpaceDeleted))
 )

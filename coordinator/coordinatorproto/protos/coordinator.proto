@@ -100,7 +100,8 @@ enum ErrorCodes {
   InboxMessageVerifyFailed = 11;
   SubscribePeerAlreadySubscribed = 12;
   InviteStillActive = 13;
-  // ParentSpaceNotAvailable - the parent space does not exist or is deleted
+  // ParentSpaceNotAvailable - the parent space is not on the network yet: the coordinator does not know it,
+  // or its ACL has not reached the network. A later request can succeed
   ParentSpaceNotAvailable = 14;
   // ParentSpaceInvalid - the parent or the child is not a space that can be nested: a space of the wrong
   // kind, a child as the parent, or a child whose header is not v1
@@ -116,6 +117,8 @@ enum ErrorCodes {
   SpaceHasChildren = 19;
   // GuestRoleNotAllowed - the space type has no guest role, and the record would give an account that role
   GuestRoleNotAllowed = 20;
+  // ParentSpaceDeleted - the parent space is deleted or its deletion is under way
+  ParentSpaceDeleted = 21;
   ErrorOffset = 300;
 }
 
