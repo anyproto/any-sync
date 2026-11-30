@@ -12,7 +12,7 @@ var (
 	logger            *zap.Logger
 	loggerConfig      zap.Config
 	namedLevels       []namedLevel
-	namedGlobs        = make(map[string]glob.Glob)
+	namedGlobs        = make(map[string]*glob.Pattern)
 	namedLoggers      = make(map[string]CtxLogger)
 	namedSugarLoggers = make(map[string]*zap.SugaredLogger)
 )
