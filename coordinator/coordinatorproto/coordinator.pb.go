@@ -1240,7 +1240,8 @@ func (x *SpaceStatusCheckManyResponse) GetAccountLimits() *AccountLimits {
 type AccountLimits struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	SharedSpacesLimit uint32                 `protobuf:"varint,1,opt,name=sharedSpacesLimit,proto3" json:"sharedSpacesLimit,omitempty"`
-	// childSpacesLimit caps the child spaces of all the spaces the account owns
+	// childSpacesLimit caps the child spaces of all the spaces the account owns. It is a plain number:
+	// 0 means the account may have no child spaces
 	ChildSpacesLimit uint32 `protobuf:"varint,2,opt,name=childSpacesLimit,proto3" json:"childSpacesLimit,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
@@ -2680,7 +2681,8 @@ type AccountLimitsSetRequest struct {
 	SpaceMembersRead      uint32                 `protobuf:"varint,4,opt,name=spaceMembersRead,proto3" json:"spaceMembersRead,omitempty"`
 	SpaceMembersWrite     uint32                 `protobuf:"varint,5,opt,name=spaceMembersWrite,proto3" json:"spaceMembersWrite,omitempty"`
 	SharedSpacesLimit     uint32                 `protobuf:"varint,6,opt,name=sharedSpacesLimit,proto3" json:"sharedSpacesLimit,omitempty"`
-	// childSpacesLimit caps the child spaces of all the spaces the account owns
+	// childSpacesLimit caps the child spaces of all the spaces the account owns. It is a plain number:
+	// 0 means the account may have no child spaces
 	ChildSpacesLimit uint32 `protobuf:"varint,7,opt,name=childSpacesLimit,proto3" json:"childSpacesLimit,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache

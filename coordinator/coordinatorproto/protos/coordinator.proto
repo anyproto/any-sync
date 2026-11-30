@@ -196,7 +196,8 @@ message SpaceStatusCheckManyResponse {
 // AccountLimits describes account level limit
 message AccountLimits {
   uint32 sharedSpacesLimit = 1;
-  // childSpacesLimit caps the child spaces of all the spaces the account owns
+  // childSpacesLimit caps the child spaces of all the spaces the account owns. It is a plain number:
+  // 0 means the account may have no child spaces
   uint32 childSpacesLimit = 2;
 }
 
@@ -424,7 +425,8 @@ message AccountLimitsSetRequest {
   uint32 spaceMembersRead = 4;
   uint32 spaceMembersWrite = 5;
   uint32 sharedSpacesLimit = 6;
-  // childSpacesLimit caps the child spaces of all the spaces the account owns
+  // childSpacesLimit caps the child spaces of all the spaces the account owns. It is a plain number:
+  // 0 means the account may have no child spaces
   uint32 childSpacesLimit = 7;
 }
 
