@@ -7,6 +7,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/cespare/xxhash"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -643,4 +644,55 @@ func printBestParams() {
 	// 1000000 - [{8 256 11753 5 4 0}]
 	// 1000000 - [{16 128 69905 4 3 0}]
 	// 1000000 - [{32 256 33825 3 2 0}]
+}
+
+// olderPeer answers like a peer whose getRange leaves the hash of a range below its leaf nil.
+// In its first round, range 0 reports a division the peer no longer has, as after a merge between rounds.
+type olderPeer struct {
+	d     *diff
+	round int
+}
+
+func (o *olderPeer) Ranges(ctx context.Context, ranges []Range, resBuf []RangeResult) ([]RangeResult, error) {
+	o.round++
+	o.d.mu.RLock()
+	defer o.d.mu.RUnlock()
+	res := resBuf[:0]
+	for i, r := range ranges {
+		rr := o.d.getRange(r)
+		if o.d.ranges.getRange(r.From, r.To) == nil {
+			rr.Hash = nil
+		}
+		if o.round == 1 && i == 0 {
+			rr.Count, rr.Hash, rr.Elements = 300, []byte{1}, nil
+		}
+		res = append(res, rr)
+	}
+	return res, nil
+}
+
+func idInRange(prefix string, from, to uint64) string {
+	for i := 0; ; i++ {
+		id := fmt.Sprintf("%s%d", prefix, i)
+		if h := xxhash.Sum64String(id); h >= from && h <= to {
+			return id
+		}
+	}
+}
+
+func TestDiff_nilHashBelowLeafOfOlderPeer(t *testing.T) {
+	top := genTupleRanges(0, math.MaxUint64, 32)
+	sub := genTupleRanges(top[0].from, top[0].to, 32)
+	common := idInRange("l", sub[0].from, sub[0].to)
+	remoteOnly := idInRange("r", sub[5].from, sub[5].to)
+	local := New(32, 256).(*diff)
+	local.Set(Element{Id: common, Head: "h"})
+	remote := New(32, 256).(*diff)
+	remote.Set(Element{Id: common, Head: "h"}, Element{Id: remoteOnly, Head: "h"})
+
+	newIds, changedIds, removedIds, err := local.DiffBelowRoot(context.Background(), &olderPeer{d: remote})
+	require.NoError(t, err)
+	assert.Equal(t, []string{remoteOnly}, newIds)
+	assert.Empty(t, changedIds)
+	assert.Empty(t, removedIds)
 }

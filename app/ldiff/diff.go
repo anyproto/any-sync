@@ -362,8 +362,9 @@ func (d *diff) walk(ctx context.Context, dl Remote, dctx *diffCtx) (err error) {
 }
 
 func (d *diff) compareResults(dctx *diffCtx, r Range, myRes, otherRes RangeResult) {
-	// both hash equals - do nothing
-	if bytes.Equal(myRes.Hash, otherRes.Hash) {
+	// equal hashes - do nothing; two nil hashes are equal only for two empty ranges,
+	// as older peers answer a range below their leaf with its elements and no hash
+	if bytes.Equal(myRes.Hash, otherRes.Hash) && (myRes.Hash != nil || myRes.Count == 0 && otherRes.Count == 0) {
 		return
 	}
 
