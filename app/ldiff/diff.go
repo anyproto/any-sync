@@ -303,7 +303,10 @@ type diffCtx struct {
 	compareFunc     func(dctx *diffCtx, my, other []Element)
 }
 
-var errMismatched = errors.New("query and results mismatched")
+var (
+	errMismatched         = errors.New("query and results mismatched")
+	errIncompleteElements = errors.New("remote returned an incomplete element list")
+)
 
 // Diff makes diff with remote container
 func (d *diff) Diff(ctx context.Context, dl Remote) (newIds, changedIds, removedIds []string, err error) {
@@ -353,7 +356,9 @@ func (d *diff) walk(ctx context.Context, dl Remote, dctx *diffCtx) (err error) {
 			return errMismatched
 		}
 		for i, r := range dctx.toSend {
-			d.compareResults(dctx, r, dctx.myRes[i], dctx.otherRes[i])
+			if err = d.compareResults(dctx, r, dctx.myRes[i], dctx.otherRes[i]); err != nil {
+				return
+			}
 		}
 		dctx.toSend, dctx.prepare = dctx.prepare, dctx.toSend
 		dctx.prepare = dctx.prepare[:0]
@@ -361,11 +366,15 @@ func (d *diff) walk(ctx context.Context, dl Remote, dctx *diffCtx) (err error) {
 	return nil
 }
 
-func (d *diff) compareResults(dctx *diffCtx, r Range, myRes, otherRes RangeResult) {
+func (d *diff) compareResults(dctx *diffCtx, r Range, myRes, otherRes RangeResult) error {
+	// a remote answers a request for elements with all of them; asking again would loop
+	if r.Elements && len(otherRes.Elements) != otherRes.Count {
+		return errIncompleteElements
+	}
 	// equal hashes - do nothing; two nil hashes are equal only for two empty ranges,
 	// as older peers answer a range below their leaf with its elements and no hash
 	if bytes.Equal(myRes.Hash, otherRes.Hash) && (myRes.Hash != nil || myRes.Count == 0 && otherRes.Count == 0) {
-		return
+		return nil
 	}
 
 	// other has elements
@@ -379,18 +388,18 @@ func (d *diff) compareResults(dctx *diffCtx, r Range, myRes, otherRes RangeResul
 			d.mu.RUnlock()
 			dctx.compareFunc(dctx, myElements, otherRes.Elements)
 		}
-		return
+		return nil
 	}
 	if otherRes.Count <= d.compareThreshold && len(otherRes.Elements) == 0 || len(myRes.Elements) == myRes.Count {
 		r.Elements = true
 		dctx.prepare = append(dctx.prepare, r)
-		return
+		return nil
 	}
 	rangeTuples := genTupleRanges(r.From, r.To, d.divideFactor)
 	for _, tuple := range rangeTuples {
 		dctx.prepare = append(dctx.prepare, Range{From: tuple.from, To: tuple.to})
 	}
-	return
+	return nil
 }
 
 func (d *diff) compareElementsEqual(dctx *diffCtx, my, other []Element) {

@@ -696,3 +696,43 @@ func TestDiff_nilHashBelowLeafOfOlderPeer(t *testing.T) {
 	assert.Empty(t, changedIds)
 	assert.Empty(t, removedIds)
 }
+
+// incompleteElements answers every request for elements with a count and no elements
+type incompleteElements struct {
+	Remote
+	calls int
+}
+
+func (r *incompleteElements) Ranges(ctx context.Context, ranges []Range, resBuf []RangeResult) ([]RangeResult, error) {
+	r.calls++
+	res, err := r.Remote.Ranges(ctx, ranges, resBuf)
+	for i, rg := range ranges {
+		if rg.Elements {
+			res[i] = RangeResult{Count: 1}
+		}
+	}
+	return res, err
+}
+
+func TestDiff_IncompleteElements(t *testing.T) {
+	remote := New(32, 256)
+	remote.Set(Element{Id: "r1", Head: "h"}, Element{Id: "r2", Head: "h"})
+	for name, local := range map[string][]Element{
+		"empty local":     nil,
+		"non-empty local": {{Id: "l1", Head: "h"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := New(32, 256)
+			d.Set(local...)
+			r := &incompleteElements{Remote: remote}
+			_, _, _, err := d.Diff(context.Background(), r)
+			require.ErrorIs(t, err, errIncompleteElements)
+			require.Equal(t, 2, r.calls)
+
+			r = &incompleteElements{Remote: remote}
+			_, _, _, err = d.DiffBelowRoot(context.Background(), r)
+			require.ErrorIs(t, err, errIncompleteElements)
+			require.Equal(t, 2, r.calls)
+		})
+	}
+}
