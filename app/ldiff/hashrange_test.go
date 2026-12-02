@@ -123,7 +123,11 @@ func TestHashRanges_RandomOpsStayCanonical(t *testing.T) {
 		{df: 16, th: 16, clusterBits: 12, checkEvery: 1},
 		{df: 32, th: 256, clusterBits: 10},
 	} {
-		for seed := int64(1); seed <= 3; seed++ {
+		seeds := int64(3)
+		if testing.Short() {
+			seeds = 1
+		}
+		for seed := int64(1); seed <= seeds; seed++ {
 			t.Run(fmt.Sprintf("df=%d th=%d seed=%d", c.df, c.th, seed), func(t *testing.T) {
 				testRandomOps(t, c, seed)
 			})

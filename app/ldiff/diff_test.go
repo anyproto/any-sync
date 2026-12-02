@@ -363,7 +363,9 @@ func TestDiff_RangeBelowLeaf(t *testing.T) {
 		require.Len(t, newIds, 257)
 		require.Empty(t, changedIds)
 		require.Empty(t, removedIds)
-		require.Zero(t, remote.ranges[child])
+		for rg := range remote.ranges {
+			require.Falsef(t, rg.from <= child.to && child.from <= rg.to, "elements of %x-%x were requested", rg.from, rg.to)
+		}
 	})
 }
 
@@ -406,8 +408,11 @@ func TestDiff_ConcurrentSet(t *testing.T) {
 		defer close(done)
 		for i := 0; i < 3000; i++ {
 			local.Set(Element{Id: fmt.Sprintf("n%d", i), Head: "h"})
-			if i%3 == 0 {
+			switch i % 3 {
+			case 0:
 				_ = local.RemoveId(els[i].Id)
+			case 1:
+				local.Set(Element{Id: els[i].Id, Head: fmt.Sprintf("h%d", i)})
 			}
 		}
 	}()
