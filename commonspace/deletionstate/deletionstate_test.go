@@ -15,21 +15,29 @@ import (
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage/mock_headstorage"
 )
 
+type indexedHeadStorage struct {
+	*mock_headstorage.MockHeadStorage
+	*mock_headstorage.MockParentEntryReader
+}
+
 type fixture struct {
-	ctrl        *gomock.Controller
-	delState    *objectDeletionState
-	headStorage *mock_headstorage.MockHeadStorage
+	ctrl         *gomock.Controller
+	delState     *objectDeletionState
+	headStorage  *mock_headstorage.MockHeadStorage
+	parentReader *mock_headstorage.MockParentEntryReader
 }
 
 func newFixture(t *testing.T) *fixture {
 	ctrl := gomock.NewController(t)
 	headStorage := mock_headstorage.NewMockHeadStorage(ctrl)
 	delState := New().(*objectDeletionState)
-	delState.storage = headStorage
+	parentReader := mock_headstorage.NewMockParentEntryReader(ctrl)
+	delState.storage = indexedHeadStorage{headStorage, parentReader}
 	return &fixture{
-		ctrl:        ctrl,
-		delState:    delState,
-		headStorage: headStorage,
+		ctrl:         ctrl,
+		delState:     delState,
+		headStorage:  headStorage,
+		parentReader: parentReader,
 	}
 }
 
@@ -146,10 +154,14 @@ func testRunOrphanedChildren(t *testing.T, scan bool) {
 	// expectChildren serves the entries with a parent through the path under test
 	expectChildren := func(fx *fixture, deletedIds []string, children ...headstorage.HeadsEntry) {
 		if scan {
-			fx.headStorage.EXPECT().IterateEntriesWithParent(gomock.Any(), gomock.Any()).
-				DoAndReturn(func(ctx context.Context, iter headstorage.EntryIterator) error {
+			fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), nil, gomock.Any()).
+				DoAndReturn(func(ctx context.Context, _ []string, iter headstorage.EntryIterator) error {
 					for _, e := range children {
-						_, _ = iter(e)
+						cont, err := iter(e)
+						require.NoError(t, err)
+						if !cont {
+							break
+						}
 					}
 					return nil
 				})
@@ -174,9 +186,12 @@ func testRunOrphanedChildren(t *testing.T, scan bool) {
 		childId := "childId"
 		// IterateEntries returns the parent as fully deleted
 		fx.headStorage.EXPECT().IterateEntries(gomock.Any(), headstorage.IterOpts{Deleted: true}, gomock.Any()).
-			DoAndReturn(iterDeleted(headstorage.HeadsEntry{Id: parentId, DeletedStatus: headstorage.DeletedStatusDeleted}))
+			DoAndReturn(iterDeleted(
+				headstorage.HeadsEntry{Id: parentId, DeletedStatus: headstorage.DeletedStatusDeleted},
+				headstorage.HeadsEntry{Id: "anotherDeleted", DeletedStatus: headstorage.DeletedStatusDeleted},
+			))
 		// a non-deleted child of the deleted parent and a child of a live parent
-		expectChildren(fx, []string{parentId},
+		expectChildren(fx, []string{parentId, "anotherDeleted"},
 			headstorage.HeadsEntry{Id: childId, ParentId: parentId, DeletedStatus: headstorage.DeletedStatusNotDeleted},
 			headstorage.HeadsEntry{Id: "otherChildId", ParentId: "liveParentId", DeletedStatus: headstorage.DeletedStatusNotDeleted},
 		)
@@ -231,7 +246,7 @@ func testRunOrphanedChildren(t *testing.T, scan bool) {
 		defer fx.stop()
 		fx.headStorage.EXPECT().IterateEntries(gomock.Any(), headstorage.IterOpts{Deleted: true}, gomock.Any()).
 			DoAndReturn(iterDeleted(headstorage.HeadsEntry{Id: "queuedId", DeletedStatus: headstorage.DeletedStatusQueued}))
-		// No IterateEntriesWithParent or GetEntriesByParentId call expected
+		// No IterateParentEntries or GetEntriesByParentId call expected
 
 		err := fx.delState.Run(context.Background())
 		require.NoError(t, err)
@@ -245,7 +260,8 @@ func testRunOrphanedChildren(t *testing.T, scan bool) {
 		fx.headStorage.EXPECT().IterateEntries(gomock.Any(), headstorage.IterOpts{Deleted: true}, gomock.Any()).
 			DoAndReturn(iterDeleted(headstorage.HeadsEntry{Id: "parentId", DeletedStatus: headstorage.DeletedStatusDeleted}))
 		if scan {
-			fx.headStorage.EXPECT().IterateEntriesWithParent(gomock.Any(), gomock.Any()).Return(fmt.Errorf("scan error"))
+			fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), nil, gomock.Any()).Return(fmt.Errorf("scan error"))
+			fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), []string{"parentId"}, gomock.Any()).Return(fmt.Errorf("batch error"))
 		} else {
 			fx.headStorage.EXPECT().GetEntriesByParentId(gomock.Any(), "parentId").Return(nil, fmt.Errorf("query error"))
 		}
@@ -344,9 +360,114 @@ func TestDeletionState_Run_OrphanScanThreshold(t *testing.T) {
 		defer fx.stop()
 		fx.headStorage.EXPECT().IterateEntries(gomock.Any(), headstorage.IterOpts{Deleted: true}, gomock.Any()).
 			DoAndReturn(deleted("d1", "d2", "d3"))
-		fx.headStorage.EXPECT().IterateEntriesWithParent(gomock.Any(), gomock.Any()).Return(nil)
+		fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), nil, gomock.Any()).Return(nil)
 		require.NoError(t, fx.delState.Run(context.Background()))
 	})
+}
+
+func TestFindOrphansScanBudget(t *testing.T) {
+	const deleted = orphanParentBatchSize + 1
+	for _, tc := range []struct {
+		name      string
+		parented  int
+		wantBatch bool
+	}{
+		{"few children", 14, false},
+		{"exact fit", deleted, false},
+		{"over budget", deleted + 1, true},
+		{"many unrelated children", 100_000, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFixture(t)
+			defer fx.stop()
+			parents := make([]string, deleted)
+			for i := range parents {
+				parents[i] = fmt.Sprintf("parent-%d", i)
+				fx.delState.deleted[parents[i]] = struct{}{}
+			}
+			first := headstorage.HeadsEntry{Id: "first", ParentId: parents[0]}
+			last := headstorage.HeadsEntry{Id: "last", ParentId: parents[1]}
+			read := 0
+			fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), nil, gomock.Any()).
+				DoAndReturn(func(ctx context.Context, ids []string, iter headstorage.EntryIterator) error {
+					for i := range tc.parented {
+						child := headstorage.HeadsEntry{ParentId: "live-parent"}
+						switch i {
+						case 0:
+							child = first
+						case tc.parented - 1:
+							child = last
+						}
+						read++
+						cont, err := iter(child)
+						require.NoError(t, err)
+						if !cont {
+							break
+						}
+					}
+					return nil
+				})
+			var batches []int
+			var queried []string
+			if tc.wantBatch {
+				fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), gomock.Not(nil), gomock.Any()).
+					DoAndReturn(func(ctx context.Context, ids []string, iter headstorage.EntryIterator) error {
+						batches = append(batches, len(ids))
+						queried = append(queried, ids...)
+						for _, id := range ids {
+							for _, e := range []headstorage.HeadsEntry{first, last} {
+								if e.ParentId == id {
+									_, err := iter(e)
+									require.NoError(t, err)
+								}
+							}
+						}
+						return nil
+					}).Times(2)
+			}
+			require.ElementsMatch(t, []string{first.Id, last.Id}, fx.delState.findOrphans(context.Background()))
+			require.Equal(t, min(tc.parented, deleted+1), read)
+			if tc.wantBatch {
+				require.Equal(t, []int{orphanParentBatchSize, 1}, batches)
+				require.ElementsMatch(t, parents, queried)
+			}
+		})
+	}
+}
+
+func TestFindOrphansRetriesPartialScan(t *testing.T) {
+	setOrphanScan(t, true)
+	fx := newFixture(t)
+	defer fx.stop()
+	fx.delState.deleted["parent"] = struct{}{}
+	first := headstorage.HeadsEntry{Id: "first", ParentId: "parent"}
+	second := headstorage.HeadsEntry{Id: "second", ParentId: "parent"}
+	fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), nil, gomock.Any()).
+		DoAndReturn(func(ctx context.Context, ids []string, iter headstorage.EntryIterator) error {
+			_, err := iter(first)
+			require.NoError(t, err)
+			return fmt.Errorf("scan interrupted")
+		})
+	fx.parentReader.EXPECT().IterateParentEntries(gomock.Any(), []string{"parent"}, gomock.Any()).
+		DoAndReturn(func(ctx context.Context, ids []string, iter headstorage.EntryIterator) error {
+			for _, child := range []headstorage.HeadsEntry{first, second} {
+				_, err := iter(child)
+				require.NoError(t, err)
+			}
+			return nil
+		})
+	require.ElementsMatch(t, []string{"first", "second"}, fx.delState.findOrphans(context.Background()))
+}
+
+func TestFindOrphansLegacyStorage(t *testing.T) {
+	setOrphanScan(t, true)
+	fx := newFixture(t)
+	defer fx.stop()
+	fx.delState.storage = fx.headStorage
+	fx.delState.deleted["parent"] = struct{}{}
+	fx.headStorage.EXPECT().GetEntriesByParentId(gomock.Any(), "parent").
+		Return([]headstorage.HeadsEntry{{Id: "child", ParentId: "parent"}}, nil)
+	require.Equal(t, []string{"child"}, fx.delState.findOrphans(context.Background()))
 }
 
 func TestDeletionState_Exists(t *testing.T) {

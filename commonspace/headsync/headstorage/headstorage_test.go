@@ -112,7 +112,7 @@ func TestIterateEntries_MinLastAddSeqWithDeleted(t *testing.T) {
 	require.Equal(t, []string{"a", "e"}, ids)
 }
 
-func TestIterateEntriesWithParent(t *testing.T) {
+func TestIterateParentEntries(t *testing.T) {
 	hs, cleanup := newTestStorage(t)
 	defer cleanup()
 
@@ -126,7 +126,8 @@ func TestIterateEntriesWithParent(t *testing.T) {
 	})
 
 	var got []HeadsEntry
-	err := hs.IterateEntriesWithParent(context.Background(), func(e HeadsEntry) (bool, error) {
+	reader := hs.(ParentEntryReader)
+	err := reader.IterateParentEntries(context.Background(), nil, func(e HeadsEntry) (bool, error) {
 		got = append(got, e)
 		return true, nil
 	})
@@ -145,21 +146,39 @@ func TestIterateEntriesWithParent(t *testing.T) {
 
 	// stops when the iterator returns false
 	var count int
-	err = hs.IterateEntriesWithParent(context.Background(), func(e HeadsEntry) (bool, error) {
+	err = reader.IterateParentEntries(context.Background(), nil, func(e HeadsEntry) (bool, error) {
 		count++
 		return false, nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, count)
 
-	// answered from the sparse parent id index
-	explain, err := hs.(*headStorage).headsColl.Find(hasParentFilter).Explain(context.Background())
-	require.NoError(t, err)
-	var used bool
-	for _, idx := range explain.Indexes {
-		if idx.Name == parentIdKey && idx.Used {
-			used = true
+	for _, ids := range [][]string{nil, {"a", "missing"}} {
+		explain, err := hs.(*headStorage).headsColl.Find(parentFilter(ids)).Explain(context.Background())
+		require.NoError(t, err)
+		var used bool
+		for _, idx := range explain.Indexes {
+			if idx.Name == parentIdKey && idx.Used {
+				used = true
+			}
 		}
+		require.True(t, used, explain.Indexes)
 	}
-	require.True(t, used, explain.Indexes)
+
+	for _, tc := range []struct {
+		parents []string
+		want    []string
+	}{
+		{[]string{"a", "d"}, []string{"b", "c", "e"}},
+		{[]string{"a", "missing"}, []string{"b", "c"}},
+		{[]string{}, nil},
+	} {
+		var got []string
+		err := reader.IterateParentEntries(context.Background(), tc.parents, func(e HeadsEntry) (bool, error) {
+			got = append(got, e.Id)
+			return true, nil
+		})
+		require.NoError(t, err)
+		require.ElementsMatch(t, tc.want, got)
+	}
 }

@@ -61,14 +61,8 @@ func (st *objectDeletionState) Run(ctx context.Context) (err error) {
 	if len(st.deleted) == 0 {
 		return nil
 	}
-	var orphans []string
-	if len(st.deleted) <= orphanQueryMaxDeleted {
-		orphans = st.orphansByParent(ctx)
-	} else {
-		orphans = st.orphansByScan(ctx)
-	}
-	// update after the reads are done: the scan holds an iterator open
-	for _, childId := range orphans {
+	// Finish the reads and close their iterators before updating children.
+	for _, childId := range st.findOrphans(ctx) {
 		if uErr := st.updateStatus(childId, headstorage.DeletedStatusQueued); uErr != nil {
 			st.log.Warn("failed to queue orphaned child", zap.String("childId", childId), zap.Error(uErr))
 			continue
@@ -78,9 +72,66 @@ func (st *objectDeletionState) Run(ctx context.Context) (err error) {
 	return nil
 }
 
-// up to this many deleted ids Run queries the children of each one: that cost stays bounded
-// (a query costs about as much as scanning ten entries), the number of entries with a parent doesn't
+// Keep individual indexed queries for small deletion sets.
 var orphanQueryMaxDeleted = 100
+
+// any-store v1.0.3 uses point bounds on the sparse parent index below 950 keys.
+const orphanParentBatchSize = 128
+
+func (st *objectDeletionState) findOrphans(ctx context.Context) []string {
+	reader, ok := st.storage.(headstorage.ParentEntryReader)
+	if !ok || len(st.deleted) <= orphanQueryMaxDeleted {
+		return st.orphansByParent(ctx)
+	}
+
+	var orphans []string
+	collect := func(child headstorage.HeadsEntry) (bool, error) {
+		if _, deleted := st.deleted[child.ParentId]; deleted && child.DeletedStatus == headstorage.DeletedStatusNotDeleted {
+			orphans = append(orphans, child.Id)
+		}
+		return true, nil
+	}
+
+	// Read one extra row to distinguish an exact fit from an unfinished scan.
+	scanned := 0
+	err := reader.IterateParentEntries(ctx, nil, func(child headstorage.HeadsEntry) (bool, error) {
+		scanned++
+		if scanned > len(st.deleted) {
+			return false, nil
+		}
+		return collect(child)
+	})
+	if err != nil {
+		st.log.Warn("failed to scan for orphaned children", zap.Error(err))
+	}
+	if ctx.Err() != nil || (err == nil && scanned <= len(st.deleted)) {
+		return orphans
+	}
+
+	// The scan was incomplete. Re-read all deleted parents in bounded batches
+	// so matches found before stopping the scan are only queued once.
+	orphans = orphans[:0]
+	batch := make([]string, 0, orphanParentBatchSize)
+	readBatch := func() {
+		if err := reader.IterateParentEntries(ctx, batch, collect); err != nil {
+			st.log.Warn("failed to look up orphaned children", zap.Error(err))
+		}
+		batch = batch[:0]
+	}
+	for id := range st.deleted {
+		if ctx.Err() != nil {
+			return orphans
+		}
+		batch = append(batch, id)
+		if len(batch) == orphanParentBatchSize {
+			readBatch()
+		}
+	}
+	if len(batch) > 0 {
+		readBatch()
+	}
+	return orphans
+}
 
 // orphansByParent queries the children of every deleted id
 func (st *objectDeletionState) orphansByParent(ctx context.Context) (orphans []string) {
@@ -94,23 +145,6 @@ func (st *objectDeletionState) orphansByParent(ctx context.Context) (orphans []s
 				orphans = append(orphans, child.Id)
 			}
 		}
-	}
-	return
-}
-
-// orphansByScan makes one pass over the entries with a parent and matches them against the deleted ids
-func (st *objectDeletionState) orphansByScan(ctx context.Context) (orphans []string) {
-	cErr := st.storage.IterateEntriesWithParent(ctx, func(child headstorage.HeadsEntry) (bool, error) {
-		if child.DeletedStatus != headstorage.DeletedStatusNotDeleted {
-			return true, nil
-		}
-		if _, parentDeleted := st.deleted[child.ParentId]; parentDeleted {
-			orphans = append(orphans, child.Id)
-		}
-		return true, nil
-	})
-	if cErr != nil {
-		st.log.Warn("failed to scan for orphaned children", zap.Error(cErr))
 	}
 	return
 }
