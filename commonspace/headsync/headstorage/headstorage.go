@@ -1,4 +1,4 @@
-//go:generate mockgen -destination mock_headstorage/mock_headstorage.go github.com/anyproto/any-sync/commonspace/headsync/headstorage HeadStorage
+//go:generate mockgen -destination mock_headstorage/mock_headstorage.go github.com/anyproto/any-sync/commonspace/headsync/headstorage HeadStorage,ParentEntryReader
 package headstorage
 
 import (
@@ -66,6 +66,13 @@ type HeadStorage interface {
 	MaxLastAddSeq(ctx context.Context) (uint64, error)
 	DeleteEntry(ctx context.Context, id string) error
 	UpdateEntry(ctx context.Context, update HeadsUpdate) error
+}
+
+// ParentEntryReader optionally supports indexed lookups across multiple parents.
+type ParentEntryReader interface {
+	// A nil parentIds visits every entry with a string parent ID.
+	// An empty, non-nil slice matches no entries.
+	IterateParentEntries(ctx context.Context, parentIds []string, iter EntryIterator) error
 }
 
 type Observer interface {
@@ -243,6 +250,39 @@ func (h *headStorage) MaxLastAddSeq(ctx context.Context) (uint64, error) {
 
 func (h *headStorage) DeleteEntry(ctx context.Context, id string) error {
 	return h.headsColl.DeleteId(ctx, id)
+}
+
+func parentFilter(parentIds []string) query.Key {
+	var filter query.Filter = query.TypeFilter{Type: anyenc.TypeString}
+	if parentIds != nil {
+		var arena anyenc.Arena
+		ids := storeutil.NewStringArrayValue(parentIds, &arena)
+		filter = query.NewInValue(ids.GetArray()...)
+	}
+	return query.Key{Path: []string{parentIdKey}, Filter: filter}
+}
+
+func (h *headStorage) IterateParentEntries(ctx context.Context, parentIds []string, entryIter EntryIterator) error {
+	if parentIds != nil && len(parentIds) == 0 {
+		return nil
+	}
+	iter, err := h.headsColl.Find(parentFilter(parentIds)).Iter(ctx)
+	if err != nil {
+		return fmt.Errorf("find with parent id: %w", err)
+	}
+	defer iter.Close()
+
+	for iter.Next() {
+		doc, err := iter.Doc()
+		if err != nil {
+			return fmt.Errorf("doc not found: %w", err)
+		}
+		cont, err := entryIter(entryFromVal(doc.Value()))
+		if err != nil || !cont {
+			return err
+		}
+	}
+	return iter.Err()
 }
 
 func (h *headStorage) GetEntriesByParentId(ctx context.Context, parentId string) ([]HeadsEntry, error) {
