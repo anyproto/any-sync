@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
 
 	commonaccount "github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
@@ -98,8 +99,6 @@ func (as *aclService) AddRecord(ctx context.Context, spaceId string, rec *consen
 		return nil, err
 	}
 	acl.RLock()
-	defer acl.RUnlock()
-
 	var beforeReaders, beforeWriters int
 	for _, acc := range acl.AclState().CurrentAccounts() {
 		if !acc.Permissions.NoPermissions() {
@@ -112,6 +111,7 @@ func (as *aclService) AddRecord(ctx context.Context, spaceId string, rec *consen
 
 	currentOwner, err := acl.AclState().OwnerPubKey()
 	if err != nil {
+		acl.RUnlock()
 		return nil, err
 	}
 
@@ -142,11 +142,33 @@ func (as *aclService) AddRecord(ctx context.Context, spaceId string, rec *consen
 		}
 		return nil
 	})
+	acl.RUnlock()
 	if err != nil {
 		return
 	}
 
-	return as.consService.AddRecord(ctx, spaceId, rec)
+	result, err = as.consService.AddRecord(ctx, spaceId, rec)
+	if err != nil {
+		return nil, err
+	}
+	if result != nil {
+		// Apply the accepted record eagerly so callers reading OwnerPubKey /
+		// Permissions / HasRecord immediately after AddRecord (e.g. coordinator
+		// detecting OwnershipChange) observe read-your-own-writes consistency
+		// instead of racing the asynchronous LogWatch stream. AddRawRecords
+		// ignores ErrRecordAlreadyExists when LogWatch delivers the duplicate.
+		acl.Lock()
+		applyErr := acl.AddRawRecords([]*consensusproto.RawRecordWithId{result})
+		acl.Unlock()
+		if applyErr != nil {
+			log.Warn("unable to eagerly apply consensus acl record",
+				zap.Error(applyErr),
+				zap.String("spaceId", spaceId),
+				zap.String("recordId", result.Id),
+			)
+		}
+	}
+	return result, nil
 }
 
 func (as *aclService) RecordsAfter(ctx context.Context, spaceId, aclHead string) (result []*consensusproto.RawRecordWithId, err error) {

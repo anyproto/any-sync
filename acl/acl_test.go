@@ -95,6 +95,52 @@ func TestAclService_AddRecord(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, ErrLimitExceed)
 	})
+	t.Run("ownership change immediately visible before LogWatch", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+
+		aliceKeys, err := accountdata.NewRandom()
+		require.NoError(t, err)
+		bobKeys, err := accountdata.NewRandom()
+		require.NoError(t, err)
+		bobPub := bobKeys.SignKey.GetPublic()
+
+		aliceAcl, err := list.NewInMemoryDerivedAcl(spaceId, aliceKeys)
+		require.NoError(t, err)
+		addBobRec, err := aliceAcl.RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{
+			Additions: []list.AccountAdd{{
+				Identity:    bobPub,
+				Permissions: list.AclPermissionsWriter,
+				Metadata:    []byte("m"),
+			}},
+		})
+		require.NoError(t, err)
+		acceptedBob := fx.accept(t, addBobRec)
+		require.NoError(t, aliceAcl.AddRawRecord(acceptedBob))
+
+		ownChangeRec, err := aliceAcl.RecordBuilder().BuildOwnershipChange(list.OwnershipChangePayload{
+			NewOwner:            bobPub,
+			OldOwnerPermissions: list.AclPermissionsWriter,
+		})
+		require.NoError(t, err)
+		acceptedChange := fx.accept(t, ownChangeRec)
+
+		fx.consCl.EXPECT().Watch(spaceId, gomock.Any()).DoAndReturn(func(_ string, w consensusclient.Watcher) error {
+			// AddConsensusRecords reverses newest-first slices before building
+			go w.AddConsensusRecords([]*consensusproto.RawRecordWithId{acceptedBob, aliceAcl.Root()})
+			return nil
+		})
+		fx.consCl.EXPECT().AddRecord(ctx, spaceId, gomock.Any()).Return(acceptedChange, nil)
+		fx.consCl.EXPECT().UnWatch(spaceId)
+
+		_, err = fx.AddRecord(ctx, spaceId, ownChangeRec, Limits{ReadMembers: 10, WriteMembers: 10})
+		require.NoError(t, err)
+
+		// Even though Watch never delivered acceptedChange yet, OwnerPubKey immediately reflects bob!
+		gotOwner, err := fx.OwnerPubKey(ctx, spaceId)
+		require.NoError(t, err)
+		assert.Equal(t, bobPub.Account(), gotOwner.Account())
+	})
 }
 
 func TestAclService_RecordsAfter(t *testing.T) {

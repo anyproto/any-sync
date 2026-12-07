@@ -60,11 +60,14 @@ service Coordinator {
   // AclDeleteInvite permanently removes an invite file from the filenodes.
   // The caller must be the space owner and the invite must be revoked in the acl.
   rpc AclDeleteInvite(AclDeleteInviteRequest) returns (AclDeleteInviteResponse);
-  // FileLimitsGet returns the file-storage pool bounds for an uploader identity in a space (files v2; fileV2 nodes only).
+  // FileLimitsGet returns the file-storage pool bounds for the charged account in a space (files v2; fileV2 nodes only).
+  // Non-1:1 spaces charge the space owner; 1:1 spaces charge each member individually.
   // The response carries absolute bounds — the caller computes effective headroom locally.
   rpc FileLimitsGet(FileLimitsGetRequest) returns (FileLimitsGetResponse);
-  // FileUsageReport accepts per-(space, identity) durable file usage reports from fileV2 nodes.
-  // The reporting node is taken from the authenticated peer context. Values are absolute (idempotent re-reports).
+  // FileUsageReport accepts durable file usage reports from fileV2 nodes (one space-total row for non-1:1 spaces,
+  // per-member rows for 1:1 spaces; if an older broker reports multiple distinct uploader rows for a non-1:1 space
+  // in one batch, the coordinator sums them into the space-owner document). The reporting node is taken from the
+  // authenticated peer context. Values are absolute (idempotent re-reports).
   rpc FileUsageReport(FileUsageReportRequest) returns (FileUsageReportResponse);
 }
 
@@ -529,18 +532,25 @@ message AclDeleteInviteRequest {
 
 message AclDeleteInviteResponse {}
 message FileLimitsGetRequest {
+  // SpaceId scopes SpaceLimitBytes and SpaceUsageBytes (and resolves the authoritative owner for registered non-1:1 spaces).
+  // When empty, SpaceLimitBytes and SpaceUsageBytes return 0 and Identity is queried directly.
   string spaceId = 1;
-  // Identity is the uploader account identity whose pool bounds are requested
+  // Identity is the charged account identity whose pool bounds are requested
+  // (the space owner for non-1:1 spaces; the queried/uploading member for 1:1 spaces)
   string identity = 2;
 }
 
 message FileLimitsGetResponse {
-  // AccountLimitBytes is the identity's total file-storage cap (the common account pool)
+  // AccountLimitBytes is the charged identity's total file-storage cap (the common account pool)
   uint64 accountLimitBytes = 1;
-  // AccountTotalUsageBytes is the coordinator-aggregated durable usage across all the identity's spaces
+  // AccountTotalUsageBytes is the coordinator-aggregated durable usage across all non-1:1 spaces and 1:1 slices charged to the identity
   uint64 accountTotalUsageBytes = 2;
   // SpaceLimitBytes is an optional space-scoped cap; 0 = unset
   uint64 spaceLimitBytes = 3;
+  // SpaceUsageBytes is the portion of AccountTotalUsageBytes currently attributed to the queried space (non-1:1)
+  // or (spaceId, identity) slice (1:1), so the broker computes otherUsage = accountTotalUsageBytes - min(accountTotalUsageBytes, spaceUsageBytes)
+  // without cache-hit drift. 0 when the space has no reported usage yet or spaceId was empty (deploy coordinator before filenode2).
+  uint64 spaceUsageBytes = 4;
 }
 
 message FileUsageReportRequest {
@@ -549,10 +559,13 @@ message FileUsageReportRequest {
 
 message FileUsageRow {
   string spaceId = 1;
-  // Identity is the charged uploader identity (the author of the root's earliest bind row)
+  // Identity is the charged account identity (the space owner for non-1:1 spaces, overridden by coordinator spacestatus;
+  // the uploading member for 1:1 spaces)
   string identity = 2;
-  // DurableBytes is the HEAD-measured durable usage of this (space, identity) slice; in-flight is never reported
+  // DurableBytes is the HEAD-measured durable usage of this space (non-1:1) or (space, identity) slice (1:1);
+  // in-flight bytes are never reported
   uint64 durableBytes = 3;
+  // DurableFilesCount is the count of durable file roots in this space (non-1:1) or (space, identity) slice (1:1)
   uint64 durableFilesCount = 4;
 }
 
