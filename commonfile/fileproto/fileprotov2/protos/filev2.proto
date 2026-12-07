@@ -186,16 +186,17 @@ message SpaceInfoResult {
 }
 
 message SpaceQuota {
-    uint64 limitBytes = 1;          // effective storage limit for the requester in this space
+    uint64 limitBytes = 1;          // effective storage limit in this space (0 for non-owner participants of non-1:1 spaces)
     uint64 totalUsageBytes = 2;     // counted usage == durableUsageBytes + inflightUsageBytes
     uint64 durableUsageBytes = 3;   // bytes fully committed to durable storage
     uint64 inflightUsageBytes = 4;  // bytes reserved by presigned/not-yet-committed uploads
     uint64 filesCount = 5;          // number of file roots stored in the space
-    // account-pool view for the requesting identity (files are charged to
-    // their uploader; all the identity's spaces share one pool). Zero when
-    // the node has no coordinator-backed limits (self-hosted fallback).
-    uint64 accountLimitBytes = 6;   // the identity's total file-storage cap
-    uint64 accountUsageBytes = 7;   // aggregated durable usage across the identity's spaces
+    // account-pool view for the charged account (non-1:1 spaces charge the space
+    // owner and populate these fields only for the owner; 1:1 spaces charge each
+    // member individually). Zero for non-owner participants or when the node has
+    // no coordinator-backed limits (self-hosted fallback).
+    uint64 accountLimitBytes = 6;   // the charged identity's total file-storage cap
+    uint64 accountUsageBytes = 7;   // aggregated durable usage across all spaces charged to the identity
 }
 
 // ---- Info (node-level metadata) ---------------------------------------------
