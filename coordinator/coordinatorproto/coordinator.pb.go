@@ -3614,10 +3614,12 @@ func (*AclDeleteInviteResponse) Descriptor() ([]byte, []int) {
 }
 
 type FileLimitsGetRequest struct {
-	state   protoimpl.MessageState `protogen:"open.v1"`
-	SpaceId string                 `protobuf:"bytes,1,opt,name=spaceId,proto3" json:"spaceId,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// SpaceId scopes SpaceLimitBytes and SpaceUsageBytes (and resolves the authoritative owner for registered non-1:1 spaces).
+	// When empty, SpaceLimitBytes and SpaceUsageBytes return 0 and Identity is queried directly.
+	SpaceId string `protobuf:"bytes,1,opt,name=spaceId,proto3" json:"spaceId,omitempty"`
 	// Identity is the charged account identity whose pool bounds are requested
-	// (the space owner for non-1:1 spaces; the uploading member for 1:1 spaces)
+	// (the space owner for non-1:1 spaces; the queried/uploading member for 1:1 spaces)
 	Identity      string `protobuf:"bytes,2,opt,name=identity,proto3" json:"identity,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -3671,12 +3673,13 @@ type FileLimitsGetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// AccountLimitBytes is the charged identity's total file-storage cap (the common account pool)
 	AccountLimitBytes uint64 `protobuf:"varint,1,opt,name=accountLimitBytes,proto3" json:"accountLimitBytes,omitempty"`
-	// AccountTotalUsageBytes is the coordinator-aggregated durable usage across all spaces charged to the identity
+	// AccountTotalUsageBytes is the coordinator-aggregated durable usage across all non-1:1 spaces and 1:1 slices charged to the identity
 	AccountTotalUsageBytes uint64 `protobuf:"varint,2,opt,name=accountTotalUsageBytes,proto3" json:"accountTotalUsageBytes,omitempty"`
 	// SpaceLimitBytes is an optional space-scoped cap; 0 = unset
 	SpaceLimitBytes uint64 `protobuf:"varint,3,opt,name=spaceLimitBytes,proto3" json:"spaceLimitBytes,omitempty"`
 	// SpaceUsageBytes is the portion of AccountTotalUsageBytes currently attributed to the queried space (non-1:1)
-	// or (spaceId, identity) slice (1:1), so the broker computes other-spaces usage without cache-hit drift
+	// or (spaceId, identity) slice (1:1), so the broker computes otherUsage = accountTotalUsageBytes - min(accountTotalUsageBytes, spaceUsageBytes)
+	// without cache-hit drift. 0 when the space has no reported usage yet or spaceId was empty (deploy coordinator before filenode2).
 	SpaceUsageBytes uint64 `protobuf:"varint,4,opt,name=spaceUsageBytes,proto3" json:"spaceUsageBytes,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -3792,7 +3795,8 @@ type FileUsageRow struct {
 	Identity string `protobuf:"bytes,2,opt,name=identity,proto3" json:"identity,omitempty"`
 	// DurableBytes is the HEAD-measured durable usage of this space (non-1:1) or (space, identity) slice (1:1);
 	// in-flight bytes are never reported
-	DurableBytes      uint64 `protobuf:"varint,3,opt,name=durableBytes,proto3" json:"durableBytes,omitempty"`
+	DurableBytes uint64 `protobuf:"varint,3,opt,name=durableBytes,proto3" json:"durableBytes,omitempty"`
+	// DurableFilesCount is the count of durable file roots in this space (non-1:1) or (space, identity) slice (1:1)
 	DurableFilesCount uint64 `protobuf:"varint,4,opt,name=durableFilesCount,proto3" json:"durableFilesCount,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache

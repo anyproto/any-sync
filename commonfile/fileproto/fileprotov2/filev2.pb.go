@@ -1060,18 +1060,21 @@ func (x *SpaceInfoResult) GetQuota() *SpaceQuota {
 }
 
 type SpaceQuota struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	LimitBytes         uint64                 `protobuf:"varint,1,opt,name=limitBytes,proto3" json:"limitBytes,omitempty"`                 // effective storage limit in this space (0 for non-owner participants of non-1:1 spaces)
-	TotalUsageBytes    uint64                 `protobuf:"varint,2,opt,name=totalUsageBytes,proto3" json:"totalUsageBytes,omitempty"`       // counted usage == durableUsageBytes + inflightUsageBytes
-	DurableUsageBytes  uint64                 `protobuf:"varint,3,opt,name=durableUsageBytes,proto3" json:"durableUsageBytes,omitempty"`   // bytes fully committed to durable storage
-	InflightUsageBytes uint64                 `protobuf:"varint,4,opt,name=inflightUsageBytes,proto3" json:"inflightUsageBytes,omitempty"` // bytes reserved by presigned/not-yet-committed uploads
-	FilesCount         uint64                 `protobuf:"varint,5,opt,name=filesCount,proto3" json:"filesCount,omitempty"`                 // number of file roots stored in the space
-	// account-pool view for the charged account (non-1:1 spaces charge the space
-	// owner and populate these fields only for the owner; 1:1 spaces charge each
-	// member individually). Zero for non-owner participants or when the node has
-	// no coordinator-backed limits (self-hosted fallback).
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// limitBytes is the caller's effective storage allowance in this space:
+	// - non-1:1 spaces: bounds the whole space for the space owner; 0 (hidden) for non-owner participants;
+	// - 1:1 spaces: bounds this calling member's own slice in the 1:1 space.
+	LimitBytes uint64 `protobuf:"varint,1,opt,name=limitBytes,proto3" json:"limitBytes,omitempty"`
+	// Physical space counters across the entire space (returned to all members, including in 1:1 spaces):
+	TotalUsageBytes    uint64 `protobuf:"varint,2,opt,name=totalUsageBytes,proto3" json:"totalUsageBytes,omitempty"`       // space-wide usage == durableUsageBytes + inflightUsageBytes
+	DurableUsageBytes  uint64 `protobuf:"varint,3,opt,name=durableUsageBytes,proto3" json:"durableUsageBytes,omitempty"`   // space-wide bytes fully committed to durable storage
+	InflightUsageBytes uint64 `protobuf:"varint,4,opt,name=inflightUsageBytes,proto3" json:"inflightUsageBytes,omitempty"` // space-wide bytes reserved by presigned/not-yet-committed uploads
+	FilesCount         uint64 `protobuf:"varint,5,opt,name=filesCount,proto3" json:"filesCount,omitempty"`                 // space-wide number of durable file roots stored in the space
+	// Account-pool view for the charged account (non-1:1 spaces charge the space owner and populate these fields
+	// only for the owner; 1:1 spaces charge each member individually). Zero for non-owner participants of non-1:1
+	// spaces, or when the node has no coordinator-backed limits (self-hosted fallback).
 	AccountLimitBytes uint64 `protobuf:"varint,6,opt,name=accountLimitBytes,proto3" json:"accountLimitBytes,omitempty"` // the charged identity's total file-storage cap
-	AccountUsageBytes uint64 `protobuf:"varint,7,opt,name=accountUsageBytes,proto3" json:"accountUsageBytes,omitempty"` // aggregated durable usage across all spaces charged to the identity
+	AccountUsageBytes uint64 `protobuf:"varint,7,opt,name=accountUsageBytes,proto3" json:"accountUsageBytes,omitempty"` // aggregated durable usage across all non-1:1 spaces and 1:1 slices charged to the identity
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
