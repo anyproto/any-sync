@@ -2,6 +2,7 @@ package headstorage
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -181,4 +182,103 @@ func TestIterateParentEntries(t *testing.T) {
 		require.NoError(t, err)
 		require.ElementsMatch(t, tc.want, got)
 	}
+}
+
+type hsFaultColl struct {
+	anystore.Collection
+	failAfter int
+	iterErr   error
+}
+
+func (c *hsFaultColl) Find(qry any) anystore.Query {
+	return &hsFaultQuery{Query: c.Collection.Find(qry), failAfter: c.failAfter, iterErr: c.iterErr}
+}
+
+type hsFaultQuery struct {
+	anystore.Query
+	failAfter int
+	iterErr   error
+}
+
+func (q *hsFaultQuery) Sort(fields ...any) anystore.Query {
+	return &hsFaultQuery{Query: q.Query.Sort(fields...), failAfter: q.failAfter, iterErr: q.iterErr}
+}
+
+func (q *hsFaultQuery) Limit(limit uint) anystore.Query {
+	return &hsFaultQuery{Query: q.Query.Limit(limit), failAfter: q.failAfter, iterErr: q.iterErr}
+}
+
+func (q *hsFaultQuery) Iter(ctx context.Context) (anystore.Iterator, error) {
+	it, err := q.Query.Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &hsFaultIter{Iterator: it, remaining: q.failAfter, iterErr: q.iterErr}, nil
+}
+
+type hsFaultIter struct {
+	anystore.Iterator
+	iterErr   error
+	remaining int
+	failed    bool
+}
+
+func (it *hsFaultIter) Next() bool {
+	if it.failed {
+		return false
+	}
+	if it.remaining <= 0 {
+		it.failed = true
+		return false
+	}
+	it.remaining--
+	return it.Iterator.Next()
+}
+
+func (it *hsFaultIter) Err() error {
+	if it.failed {
+		return it.iterErr
+	}
+	return it.Iterator.Err()
+}
+
+func TestHeadStorage_IterErrAndCallbackErrPropagation(t *testing.T) {
+	ctx := context.Background()
+	hs, cleanup := newTestStorage(t)
+	defer cleanup()
+
+	parent := "p1"
+	seed(t, hs, []HeadsUpdate{
+		{Id: "a", ParentId: &parent, LastAddSeq: u64ptr(10)},
+		{Id: "b", ParentId: &parent, LastAddSeq: u64ptr(20)},
+	})
+
+	// Callback returning (true, err) propagates err in both IterateEntries and IterateParentEntries.
+	cbErr := errors.New("callback failed with cont=true")
+	require.ErrorIs(t, hs.IterateEntries(ctx, IterOpts{}, func(HeadsEntry) (bool, error) {
+		return true, cbErr
+	}), cbErr)
+	require.ErrorIs(t, hs.(ParentEntryReader).IterateParentEntries(ctx, nil, func(HeadsEntry) (bool, error) {
+		return true, cbErr
+	}), cbErr)
+
+	// Iterator.Err() propagates across IterateEntries, IterateParentEntries, GetEntriesByParentId, and MaxLastAddSeq.
+	raw := hs.(*headStorage)
+	orig := raw.headsColl
+	injected := errors.New("injected headstorage iter err")
+	raw.headsColl = &hsFaultColl{Collection: orig, failAfter: 1, iterErr: injected}
+	t.Cleanup(func() { raw.headsColl = orig })
+
+	require.ErrorIs(t, hs.IterateEntries(ctx, IterOpts{}, func(HeadsEntry) (bool, error) {
+		return true, nil
+	}), injected)
+	require.ErrorIs(t, hs.(ParentEntryReader).IterateParentEntries(ctx, nil, func(HeadsEntry) (bool, error) {
+		return true, nil
+	}), injected)
+	_, err := hs.GetEntriesByParentId(ctx, parent)
+	require.ErrorIs(t, err, injected)
+
+	raw.headsColl = &hsFaultColl{Collection: orig, failAfter: 0, iterErr: injected}
+	_, err = hs.MaxLastAddSeq(ctx)
+	require.ErrorIs(t, err, injected)
 }

@@ -154,11 +154,11 @@ func (h *headStorage) IterateEntries(ctx context.Context, opts IterOpts, entryIt
 			return fmt.Errorf("doc not found: %w", err)
 		}
 		cont, err := entryIter(entryFromVal(doc.Value()))
-		if !cont {
+		if err != nil || !cont {
 			return err
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (h *headStorage) GetEntry(ctx context.Context, id string) (HeadsEntry, error) {
@@ -245,7 +245,7 @@ func (h *headStorage) MaxLastAddSeq(ctx context.Context) (uint64, error) {
 		}
 		return uint64(doc.Value().GetInt(lastAddSeqKey)), nil
 	}
-	return 0, nil
+	return 0, iter.Err()
 }
 
 func (h *headStorage) DeleteEntry(ctx context.Context, id string) error {
@@ -300,6 +300,9 @@ func (h *headStorage) GetEntriesByParentId(ctx context.Context, parentId string)
 			return nil, fmt.Errorf("doc not found: %w", err)
 		}
 		entries = append(entries, entryFromVal(doc.Value()))
+	}
+	if err := iter.Err(); err != nil {
+		return nil, err
 	}
 	return entries, nil
 }
