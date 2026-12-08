@@ -189,11 +189,11 @@ func (s *storage) getWithQuery(ctx context.Context, qry anystore.Query, storageI
 			return fmt.Errorf("failed to make change from doc: %w", err)
 		}
 		cont, err := storageIter(ctx, parsed)
-		if !cont {
+		if err != nil || !cont {
 			return err
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (s *storage) AddAll(ctx context.Context, records []StorageRecord) (err error) {

@@ -143,9 +143,11 @@ func New(ctx context.Context, spaceId string, store anystore.DB) (SpaceStorage, 
 		return nil, err
 	}
 	// Initialize in-memory addSeq counter from max LastAddSeq in heads collection
-	if maxSeq, err := s.headStorage.MaxLastAddSeq(ctx); err == nil {
-		s.addSeq.Store(maxSeq)
+	maxSeq, err := s.headStorage.MaxLastAddSeq(ctx)
+	if err != nil {
+		return nil, err
 	}
+	s.addSeq.Store(maxSeq)
 	s.stateStorage, err = statestorage.New(ctx, s.spaceId, s.store)
 	if err != nil {
 		return nil, err

@@ -243,11 +243,11 @@ func (s *storage) GetAfterOrder(ctx context.Context, orderId string, storageIter
 			return fmt.Errorf("doc not found: %w", err)
 		}
 		cont, err := storageIter(ctx, s.changeFromDoc(doc))
-		if !cont {
+		if err != nil || !cont {
 			return err
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (s *storage) GetAfterAddSeq(ctx context.Context, addSeq uint64, storageIter StorageIterator) error {
@@ -267,11 +267,11 @@ func (s *storage) GetAfterAddSeq(ctx context.Context, addSeq uint64, storageIter
 			return fmt.Errorf("doc not found: %w", err)
 		}
 		cont, err := storageIter(ctx, s.changeFromDoc(doc))
-		if !cont {
+		if err != nil || !cont {
 			return err
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (s *storage) AddAll(ctx context.Context, changes []StorageChange, heads []string, commonSnapshot string) (err error) {

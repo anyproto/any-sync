@@ -2,11 +2,13 @@ package objecttree
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	anystore "github.com/anyproto/any-store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -329,4 +331,99 @@ func TestAddSeq_DeferredCreation(t *testing.T) {
 	ch2, err := st.Get(ctx, "ch2")
 	require.NoError(t, err)
 	assert.Equal(t, uint64(2), ch2.AddSeq)
+}
+
+type iterFaultCollection struct {
+	anystore.Collection
+	failAfter int
+	iterErr   error
+}
+
+func (c *iterFaultCollection) Find(qry any) anystore.Query {
+	return &iterFaultQuery{Query: c.Collection.Find(qry), failAfter: c.failAfter, iterErr: c.iterErr}
+}
+
+type iterFaultQuery struct {
+	anystore.Query
+	failAfter int
+	iterErr   error
+}
+
+func (q *iterFaultQuery) Sort(fields ...any) anystore.Query {
+	return &iterFaultQuery{Query: q.Query.Sort(fields...), failAfter: q.failAfter, iterErr: q.iterErr}
+}
+
+func (q *iterFaultQuery) Iter(ctx context.Context) (anystore.Iterator, error) {
+	it, err := q.Query.Iter(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &iterFaultIterator{Iterator: it, remaining: q.failAfter, iterErr: q.iterErr}, nil
+}
+
+type iterFaultIterator struct {
+	anystore.Iterator
+	remaining int
+	iterErr   error
+	failed    bool
+}
+
+func (it *iterFaultIterator) Next() bool {
+	if it.failed {
+		return false
+	}
+	if it.remaining <= 0 {
+		it.failed = true
+		return false
+	}
+	it.remaining--
+	return it.Iterator.Next()
+}
+
+func (it *iterFaultIterator) Err() error {
+	if it.failed {
+		return it.iterErr
+	}
+	return it.Iterator.Err()
+}
+
+func TestStorage_GetAfterAddSeqAndOrder_PropagateIteratorErr(t *testing.T) {
+	ctx := context.Background()
+	st, _ := createTestStorage(t, "tree-iter-err")
+	rawSt := st.(*storage)
+
+	var counter atomic.Uint64
+	rawSt.SetAddSeq(&counter)
+
+	batch := []StorageChange{
+		{Id: "ch1", OrderId: "b", RawChange: []byte("d1"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
+		{Id: "ch2", OrderId: "c", RawChange: []byte("d2"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
+		{Id: "ch3", OrderId: "d", RawChange: []byte("d3"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
+	}
+	require.NoError(t, st.AddAll(ctx, batch, []string{"ch3"}, "tree-iter-err"))
+
+	origColl := rawSt.changesColl
+	injected := errors.New("injected mid-scan iterator failure")
+	rawSt.changesColl = &iterFaultCollection{
+		Collection: origColl,
+		failAfter:  1,
+		iterErr:    injected,
+	}
+	t.Cleanup(func() { rawSt.changesColl = origColl })
+
+	var gotAddSeq []string
+	err := st.GetAfterAddSeq(ctx, 0, func(_ context.Context, ch StorageChange) (bool, error) {
+		gotAddSeq = append(gotAddSeq, ch.Id)
+		return true, nil
+	})
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, []string{"ch1"}, gotAddSeq)
+
+	var gotOrder []string
+	err = st.GetAfterOrder(ctx, "b", func(_ context.Context, ch StorageChange) (bool, error) {
+		gotOrder = append(gotOrder, ch.Id)
+		return true, nil
+	})
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, []string{"ch1"}, gotOrder)
 }
