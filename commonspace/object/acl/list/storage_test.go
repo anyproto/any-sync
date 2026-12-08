@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
+	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 )
 
@@ -110,6 +112,13 @@ func TestStorage_GetAfterAndBeforeOrder_FiltersSortsAndPropagatesIterErr(t *test
 	require.NoError(t, err)
 	assert.Equal(t, []int{1, 2}, orders)
 
+	// Callback returning (true, err) must stop iteration and propagate err.
+	cbErr := errors.New("callback failed with cont=true")
+	err = st.GetAfterOrder(ctx, 1, func(_ context.Context, _ StorageRecord) (bool, error) {
+		return true, cbErr
+	})
+	require.ErrorIs(t, err, cbErr)
+
 	// Mid-scan Iterator.Err() must propagate.
 	rawSt := st.(*storage)
 	origColl := rawSt.recordsColl
@@ -120,4 +129,108 @@ func TestStorage_GetAfterAndBeforeOrder_FiltersSortsAndPropagatesIterErr(t *test
 	orders, err = collectOrders(func(it StorageIterator) error { return st.GetAfterOrder(ctx, 2, it) })
 	require.ErrorIs(t, err, injected)
 	assert.Equal(t, []int{2}, orders)
+}
+
+func TestAclList_RecordsAfterAndBefore_BothBackends(t *testing.T) {
+	ctx := context.Background()
+
+	buildBackend := func(t *testing.T, disk bool) (AclList, []string) {
+		t.Helper()
+		fx := newFixture(t)
+		if disk {
+			db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "acl-list.db"), nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			hs, err := headstorage.New(ctx, db)
+			require.NoError(t, err)
+			diskSt, err := CreateStorage(ctx, fx.ownerAcl.Root(), hs, db)
+			require.NoError(t, err)
+			rebuilt, err := BuildAclListWithIdentity(fx.ownerKeys, diskSt, recordverifier.NewValidateFull())
+			require.NoError(t, err)
+			fx.ownerAcl = rebuilt.(*aclList)
+		}
+		rootId := fx.ownerAcl.Root().Id
+
+		// Check root-only contract before appending more records.
+		afterRootOnly, err := fx.ownerAcl.RecordsAfter(ctx, rootId)
+		require.NoError(t, err)
+		assert.Empty(t, afterRootOnly)
+
+		beforeRootOnly, err := fx.ownerAcl.RecordsBefore(ctx, rootId)
+		require.NoError(t, err)
+		require.Len(t, beforeRootOnly, 1)
+		assert.Equal(t, rootId, beforeRootOnly[0].Id)
+
+		fx.inviteAccount(t, AclPermissions(aclrecordproto.AclUserPermissions_Admin))
+		_ = addReadKeyChange(t, fx)
+		recs := fx.ownerAcl.Records()
+		ids := make([]string, len(recs))
+		for i, r := range recs {
+			ids[i] = r.Id
+		}
+		return fx.ownerAcl, ids
+	}
+
+	idsOf := func(recs []*consensusproto.RawRecordWithId) []string {
+		if len(recs) == 0 {
+			return nil
+		}
+		out := make([]string, len(recs))
+		for i, r := range recs {
+			out[i] = r.Id
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name string
+		disk bool
+	}{
+		{name: "in_memory", disk: false},
+		{name: "anystore_disk", disk: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			acl, ids := buildBackend(t, tc.disk)
+			require.GreaterOrEqual(t, len(ids), 4)
+			rootId, midId, headId := ids[0], ids[1], ids[len(ids)-1]
+
+			got, err := acl.RecordsAfter(ctx, "")
+			require.NoError(t, err)
+			assert.Equal(t, ids, idsOf(got))
+
+			got, err = acl.RecordsAfter(ctx, rootId)
+			require.NoError(t, err)
+			assert.Equal(t, ids[1:], idsOf(got))
+
+			got, err = acl.RecordsAfter(ctx, midId)
+			require.NoError(t, err)
+			assert.Equal(t, ids[2:], idsOf(got))
+
+			got, err = acl.RecordsAfter(ctx, headId)
+			require.NoError(t, err)
+			assert.Empty(t, got)
+
+			_, err = acl.RecordsAfter(ctx, "unknown-id")
+			require.ErrorIs(t, err, ErrNoSuchRecord)
+
+			got, err = acl.RecordsBefore(ctx, rootId)
+			require.NoError(t, err)
+			assert.Equal(t, ids[:1], idsOf(got))
+
+			got, err = acl.RecordsBefore(ctx, midId)
+			require.NoError(t, err)
+			assert.Equal(t, ids[:2], idsOf(got))
+
+			got, err = acl.RecordsBefore(ctx, headId)
+			require.NoError(t, err)
+			assert.Equal(t, ids, idsOf(got))
+
+			got, err = acl.RecordsBefore(ctx, "")
+			require.NoError(t, err)
+			assert.Equal(t, ids, idsOf(got))
+
+			_, err = acl.RecordsBefore(ctx, "unknown-id")
+			require.ErrorIs(t, err, ErrNoSuchRecord)
+		})
+	}
 }
