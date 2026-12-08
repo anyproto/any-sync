@@ -207,30 +207,6 @@ func (s *storage) keyValueFromDoc(doc anystore.Doc) KeyValue {
 	}
 }
 
-func (s *storage) init(ctx context.Context) (err error) {
-	s.diff = ldiff.New(32, 256).(ldiff.CompareDiff)
-	iter, err := s.collection.Find(nil).Iter(ctx)
-	if err != nil {
-		return
-	}
-	defer func() {
-		_ = iter.Close()
-	}()
-	var doc anystore.Doc
-	var elements []ldiff.Element
-	for iter.Next() {
-		if doc, err = iter.Doc(); err != nil {
-			return
-		}
-		elements = append(elements, anyEncToElement(doc.Value()))
-	}
-	if err = iter.Err(); err != nil {
-		return
-	}
-	s.diff.Set(elements...)
-	return
-}
-
 func (s *storage) Set(ctx context.Context, values ...KeyValue) (result SetResult, err error) {
 	tx, err := s.collection.WriteTx(ctx)
 	if err != nil {
