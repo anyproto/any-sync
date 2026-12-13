@@ -2749,6 +2749,11 @@ func (m *FileLimitsGetResponse) MarshalToSizedBufferVT(dAtA []byte) (int, error)
 		i -= len(m.unknownFields)
 		copy(dAtA[i:], m.unknownFields)
 	}
+	if m.SpaceUsageBytes != 0 {
+		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.SpaceUsageBytes))
+		i--
+		dAtA[i] = 0x20
+	}
 	if m.SpaceLimitBytes != 0 {
 		i = protohelpers.EncodeVarint(dAtA, i, uint64(m.SpaceLimitBytes))
 		i--
@@ -4073,6 +4078,9 @@ func (m *FileLimitsGetResponse) SizeVT() (n int) {
 	}
 	if m.SpaceLimitBytes != 0 {
 		n += 1 + protohelpers.SizeOfVarint(uint64(m.SpaceLimitBytes))
+	}
+	if m.SpaceUsageBytes != 0 {
+		n += 1 + protohelpers.SizeOfVarint(uint64(m.SpaceUsageBytes))
 	}
 	n += len(m.unknownFields)
 	return n
@@ -10664,6 +10672,25 @@ func (m *FileLimitsGetResponse) UnmarshalVT(dAtA []byte) error {
 				b := dAtA[iNdEx]
 				iNdEx++
 				m.SpaceLimitBytes |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SpaceUsageBytes", wireType)
+			}
+			m.SpaceUsageBytes = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return protohelpers.ErrIntOverflow
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.SpaceUsageBytes |= uint64(b&0x7F) << shift
 				if b < 0x80 {
 					break
 				}

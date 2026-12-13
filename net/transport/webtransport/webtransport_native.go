@@ -97,10 +97,13 @@ func (t *wtTransport) Run(ctx context.Context) (err error) {
 		NextProtos: []string{http3.NextProtoH3},
 	}
 
+	// connections are accepted here and passed to ServeQUICConn, which refuses
+	// any without stream credit release: webtransport-go releases the credit itself
 	quicConf := &quic.Config{
 		EnableDatagrams:                  true,
 		MaxIncomingStreams:               t.conf.MaxStreams,
 		EnableStreamResetPartialDelivery: true,
+		RequireStreamCreditRelease:       true,
 	}
 
 	h3Server := &http3.Server{
@@ -249,6 +252,7 @@ func (t *wtTransport) Dial(ctx context.Context, addr string) (transport.MultiCon
 			EnableDatagrams:                  true,
 			MaxIncomingStreams:               t.conf.MaxStreams,
 			EnableStreamResetPartialDelivery: true,
+			RequireStreamCreditRelease:       true,
 		},
 	}
 

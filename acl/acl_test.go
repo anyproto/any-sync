@@ -97,16 +97,52 @@ func TestAclService_AddRecord(t *testing.T) {
 		})
 		assert.ErrorIs(t, err, ErrLimitExceed)
 	})
-}
+	t.Run("ownership change immediately visible before LogWatch", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
 
-// accept signs the record as the network does and gives it its id
-func (fx *fixture) accept(t *testing.T, rec *consensusproto.RawRecord) *consensusproto.RawRecordWithId {
-	var err error
-	rec.AcceptorIdentity, err = fx.netKey.GetPublic().Marshall()
-	require.NoError(t, err)
-	rec.AcceptorSignature, err = fx.netKey.Sign(rec.Payload)
-	require.NoError(t, err)
-	return listtest.WrapAclRecord(rec)
+		aliceKeys, err := accountdata.NewRandom()
+		require.NoError(t, err)
+		bobKeys, err := accountdata.NewRandom()
+		require.NoError(t, err)
+		bobPub := bobKeys.SignKey.GetPublic()
+
+		aliceAcl, err := list.NewInMemoryDerivedAcl(spaceId, aliceKeys)
+		require.NoError(t, err)
+		addBobRec, err := aliceAcl.RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{
+			Additions: []list.AccountAdd{{
+				Identity:    bobPub,
+				Permissions: list.AclPermissionsWriter,
+				Metadata:    []byte("m"),
+			}},
+		})
+		require.NoError(t, err)
+		acceptedBob := fx.accept(t, addBobRec)
+		require.NoError(t, aliceAcl.AddRawRecord(acceptedBob))
+
+		ownChangeRec, err := aliceAcl.RecordBuilder().BuildOwnershipChange(list.OwnershipChangePayload{
+			NewOwner:            bobPub,
+			OldOwnerPermissions: list.AclPermissionsWriter,
+		})
+		require.NoError(t, err)
+		acceptedChange := fx.accept(t, ownChangeRec)
+
+		fx.consCl.EXPECT().Watch(spaceId, gomock.Any()).DoAndReturn(func(_ string, w consensusclient.Watcher) error {
+			// AddConsensusRecords reverses newest-first slices before building
+			go w.AddConsensusRecords([]*consensusproto.RawRecordWithId{acceptedBob, aliceAcl.Root()})
+			return nil
+		})
+		fx.consCl.EXPECT().AddRecord(ctx, spaceId, gomock.Any()).Return(acceptedChange, nil)
+		fx.consCl.EXPECT().UnWatch(spaceId)
+
+		_, err = fx.AddRecord(ctx, spaceId, ownChangeRec, Limits{ReadMembers: 10, WriteMembers: 10})
+		require.NoError(t, err)
+
+		// Even though Watch never delivered acceptedChange yet, OwnerPubKey immediately reflects bob!
+		gotOwner, err := fx.OwnerPubKey(ctx, spaceId)
+		require.NoError(t, err)
+		assert.Equal(t, bobPub.Account(), gotOwner.Account())
+	})
 }
 
 // watch makes consensus serve the log, oldest record first
@@ -330,21 +366,34 @@ func TestAclService_HasRecord(t *testing.T) {
 	fx := newFixture(t)
 	defer fx.finish(t)
 
+	// root -> inv1 -> inv2: inv1 is neither the root nor the head
+	var recs []*consensusproto.RawRecordWithId
+	for range 2 {
+		inv, err := ownerAcl.RecordBuilder().BuildInvite()
+		require.NoError(t, err)
+		rec := fx.accept(t, inv.InviteRec)
+		require.NoError(t, ownerAcl.AddRawRecord(rec))
+		recs = append(recs, rec)
+	}
+
 	fx.consCl.EXPECT().Watch(spaceId, gomock.Any()).DoAndReturn(func(spaceId string, w consensusclient.Watcher) error {
 		go func() {
+			// consensus sends the records from the head to the root
 			w.AddConsensusRecords([]*consensusproto.RawRecordWithId{
-				ownerAcl.Root(),
+				recs[1], recs[0], ownerAcl.Root(),
 			})
 		}()
 		return nil
 	})
 	fx.consCl.EXPECT().UnWatch(spaceId)
 
-	has, err := fx.HasRecord(ctx, spaceId, ownerAcl.Root().Id)
-	require.NoError(t, err)
-	assert.True(t, has)
+	for _, id := range []string{ownerAcl.Root().Id, recs[0].Id, recs[1].Id} {
+		has, err := fx.HasRecord(ctx, spaceId, id)
+		require.NoError(t, err)
+		assert.True(t, has, id)
+	}
 
-	has, err = fx.HasRecord(ctx, spaceId, "non-exists")
+	has, err := fx.HasRecord(ctx, spaceId, "non-exists")
 	require.NoError(t, err)
 	assert.False(t, has)
 }
@@ -404,4 +453,14 @@ type fixture struct {
 func (fx *fixture) finish(t *testing.T) {
 	require.NoError(t, fx.a.Close(ctx))
 	fx.ctrl.Finish()
+}
+
+// accept signs the record with the network key, as the consensus node does
+func (fx *fixture) accept(t *testing.T, rec *consensusproto.RawRecord) *consensusproto.RawRecordWithId {
+	identity, err := fx.netKey.GetPublic().Marshall()
+	require.NoError(t, err)
+	rec.AcceptorIdentity = identity
+	rec.AcceptorSignature, err = fx.netKey.Sign(rec.Payload)
+	require.NoError(t, err)
+	return listtest.WrapAclRecord(rec)
 }

@@ -100,6 +100,9 @@ func New(ctx context.Context, storageName string, headStorage headstorage.HeadSt
 			}
 		}
 	}
+	if err = iter.Err(); err != nil {
+		return
+	}
 	storage.diff.Set(elements...)
 	hash := storage.diff.Hash()
 	err = headStorage.UpdateEntry(tx.Context(), headstorage.HeadsUpdate{
@@ -146,7 +149,7 @@ func (s *storage) IterateValues(ctx context.Context, iterFunc func(kv KeyValue) 
 			break
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 func (s *storage) IteratePrefix(ctx context.Context, prefix string, iterFunc func(kv KeyValue) error) (err error) {
@@ -179,7 +182,7 @@ func (s *storage) iterateIdPrefix(ctx context.Context, prefix string, fn func(do
 			return
 		}
 	}
-	return nil
+	return iter.Err()
 }
 
 // keyValueFromDoc returns a KeyValue that owns its memory. The byte slices are
@@ -202,27 +205,6 @@ func (s *storage) keyValueFromDoc(doc anystore.Doc) KeyValue {
 		Key:            doc.Value().GetString("k"),
 		DeletePrefix:   doc.Value().GetString("dp"),
 	}
-}
-
-func (s *storage) init(ctx context.Context) (err error) {
-	s.diff = ldiff.New(32, 256).(ldiff.CompareDiff)
-	iter, err := s.collection.Find(nil).Iter(ctx)
-	if err != nil {
-		return
-	}
-	defer func() {
-		_ = iter.Close()
-	}()
-	var doc anystore.Doc
-	var elements []ldiff.Element
-	for iter.Next() {
-		if doc, err = iter.Doc(); err != nil {
-			return
-		}
-		elements = append(elements, anyEncToElement(doc.Value()))
-	}
-	s.diff.Set(elements...)
-	return
 }
 
 func (s *storage) Set(ctx context.Context, values ...KeyValue) (result SetResult, err error) {
