@@ -226,7 +226,7 @@ func TestAclService_AddRecordAfterValid(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, calls)
 
-		// the service's acl does not change until consensus delivers the record
+		// a record that comes back without the network's signature is not applied
 		require.NoError(t, c.ReadState(ctx, c.spaceId, func(s *list.AclState) error {
 			require.Equal(t, head, s.LastRecordId())
 			require.True(t, s.Permissions(c.pub("owner")).IsOwner())
