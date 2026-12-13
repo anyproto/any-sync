@@ -4,6 +4,7 @@ package acl
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -114,9 +115,6 @@ func (as *aclService) get(ctx context.Context, spaceId string) (list.AclList, er
 }
 
 func (as *aclService) AddRecord(ctx context.Context, spaceId string, rec *consensusproto.RawRecord, limits Limits, opts ...AddRecordOption) (result *consensusproto.RawRecordWithId, err error) {
-	if limits.ReadMembers <= 1 && limits.WriteMembers <= 1 {
-		return nil, ErrLimitExceed
-	}
 	var options addRecordOptions
 	for _, opt := range opts {
 		opt(&options)
@@ -144,6 +142,10 @@ func (as *aclService) AddRecord(ctx context.Context, spaceId string, rec *consen
 	}
 
 	checkLimits := func(state *list.AclState) error {
+		// limits that allow no second member let no account and no invite in
+		if limits.ReadMembers <= 1 && limits.WriteMembers <= 1 && bringsIn(acl.AclState(), state) {
+			return ErrLimitExceed
+		}
 		newOwner, err := state.OwnerPubKey()
 		if err != nil {
 			return err
@@ -269,4 +271,17 @@ func (as *aclService) Run(ctx context.Context) (err error) {
 
 func (as *aclService) Close(ctx context.Context) (err error) {
 	return as.cache.Close()
+}
+
+// bringsIn tells whether the record gave permissions to an account that had none or added an invite
+func bringsIn(before, after *list.AclState) bool {
+	for _, acc := range after.CurrentAccounts() {
+		if !acc.Permissions.NoPermissions() && before.Permissions(acc.PubKey).NoPermissions() {
+			return true
+		}
+	}
+	known := before.InviteIds()
+	return slices.ContainsFunc(after.InviteIds(), func(id string) bool {
+		return !slices.Contains(known, id)
+	})
 }

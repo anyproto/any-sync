@@ -9,6 +9,7 @@ import (
 	"go.uber.org/mock/gomock"
 
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
@@ -85,6 +86,37 @@ func (c *childSpace) ownershipChangeByParent(t *testing.T) *consensusproto.RawRe
 	})
 	require.NoError(t, err)
 	return rec
+}
+
+// joined makes one record of the account out of the contents of several
+func (c *childSpace) joined(t *testing.T, name string, recs ...*consensusproto.RawRecord) *consensusproto.RawRecord {
+	var (
+		joined = &consensusproto.Record{}
+		data   = &aclrecordproto.AclData{}
+	)
+	for _, raw := range recs {
+		rec := &consensusproto.Record{}
+		require.NoError(t, rec.UnmarshalVT(raw.Payload))
+		part := &aclrecordproto.AclData{}
+		require.NoError(t, part.UnmarshalVT(rec.Data))
+		data.AclContent = append(data.AclContent, part.AclContent...)
+		joined.PrevId, joined.Identity, joined.Timestamp = rec.PrevId, rec.Identity, rec.Timestamp
+	}
+	var err error
+	joined.Data, err = data.MarshalVT()
+	require.NoError(t, err)
+	payload, err := joined.MarshalVT()
+	require.NoError(t, err)
+	signature, err := c.keys[name].SignKey.Sign(payload)
+	require.NoError(t, err)
+	return &consensusproto.RawRecord{Payload: payload, Signature: signature}
+}
+
+// newKeys makes the keys a record that changes the read key carries
+func (c *childSpace) newKeys(t *testing.T) list.ReadKeyChangePayload {
+	metadataKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	return list.ReadKeyChangePayload{MetadataKey: metadataKey, ReadKey: crypto.NewAES()}
 }
 
 func (c *childSpace) expectSent(rec *consensusproto.RawRecord) *consensusproto.RawRecordWithId {
@@ -248,6 +280,120 @@ func TestAclService_AddRecordAfterValid(t *testing.T) {
 		c.expectSent(rec)
 		_, err := c.AddRecord(ctx, c.spaceId, rec, Limits{ReadMembers: 2, WriteMembers: 2}, c.grant("parent", removeMembersAuthority))
 		require.NoError(t, err)
+	})
+}
+
+// Limits that allow no second member let no account and no invite in, and admit the records that take
+// members away, change the key or change the owner.
+func TestAclService_AddRecordWithLimitsOfOneMember(t *testing.T) {
+	limits := Limits{ReadMembers: 1, WriteMembers: 1}
+
+	t.Run("an ownership change among the members is admitted", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		rec, err := c.builder(t, "owner").BuildOwnershipChange(list.OwnershipChangePayload{
+			NewOwner:            c.pub("member"),
+			OldOwnerPermissions: list.AclPermissionsAdmin,
+		})
+		require.NoError(t, err)
+		c.expectSent(rec)
+		_, err = c.AddRecord(ctx, c.spaceId, rec, limits)
+		require.NoError(t, err)
+	})
+
+	t.Run("a member that takes the place of another is refused", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		res, err := c.builder(t, "owner").BuildBatchRequest(list.BatchRequestPayload{
+			Removals:  list.AccountRemovePayload{Identities: []crypto.PubKey{c.pub("other")}, Change: c.newKeys(t)},
+			Additions: []list.AccountAdd{{Identity: c.pub("outsider"), Permissions: list.AclPermissionsWriter}},
+		})
+		require.NoError(t, err)
+		_, err = c.AddRecord(ctx, c.spaceId, res.Rec, limits)
+		require.ErrorIs(t, err, ErrLimitExceed)
+	})
+
+	t.Run("an invite that takes the place of another is refused", func(t *testing.T) {
+		c := newChildSpace(t)
+		inv, err := c.builder(t, "owner").BuildInvite()
+		require.NoError(t, err)
+		c.log = append(c.log, c.accept(t, inv.InviteRec))
+		c.watch(c.spaceId, c.log...)
+		res, err := c.builder(t, "owner").BuildBatchRequest(list.BatchRequestPayload{
+			InviteRevokes: []string{c.log[len(c.log)-1].Id},
+			NewInvites:    []list.AclPermissions{list.AclPermissionsReader},
+		})
+		require.NoError(t, err)
+		_, err = c.AddRecord(ctx, c.spaceId, res.Rec, limits)
+		require.ErrorIs(t, err, ErrLimitExceed)
+	})
+
+	t.Run("a member added in the record that changes the owner is refused", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		add, err := c.builder(t, "owner").BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{
+			{Identity: c.pub("outsider"), Permissions: list.AclPermissionsWriter},
+		}})
+		require.NoError(t, err)
+		change, err := c.builder(t, "owner").BuildOwnershipChange(list.OwnershipChangePayload{
+			NewOwner:            c.pub("member"),
+			OldOwnerPermissions: list.AclPermissionsAdmin,
+		})
+		require.NoError(t, err)
+		_, err = c.AddRecord(ctx, c.spaceId, c.joined(t, "owner", add, change), limits)
+		require.ErrorIs(t, err, ErrLimitExceed)
+	})
+
+	t.Run("a removal on the authority of the parent is admitted", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		rec := c.removal(t)
+		c.expectSent(rec)
+		_, err := c.AddRecord(ctx, c.spaceId, rec, limits, c.grant("parent", removeMembersAuthority))
+		require.NoError(t, err)
+	})
+
+	t.Run("a removal by the owner is admitted", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		rec, err := c.builder(t, "owner").BuildAccountRemove(list.AccountRemovePayload{
+			Identities: []crypto.PubKey{c.pub("other")},
+			Change:     c.newKeys(t),
+		})
+		require.NoError(t, err)
+		c.expectSent(rec)
+		_, err = c.AddRecord(ctx, c.spaceId, rec, limits)
+		require.NoError(t, err)
+	})
+
+	t.Run("a read key change is admitted", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		rec, err := c.builder(t, "owner").BuildReadKeyChange(c.newKeys(t))
+		require.NoError(t, err)
+		c.expectSent(rec)
+		_, err = c.AddRecord(ctx, c.spaceId, rec, limits)
+		require.NoError(t, err)
+	})
+
+	t.Run("an invite is refused", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		inv, err := c.builder(t, "owner").BuildInvite()
+		require.NoError(t, err)
+		_, err = c.AddRecord(ctx, c.spaceId, inv.InviteRec, limits)
+		require.ErrorIs(t, err, ErrLimitExceed)
+	})
+
+	t.Run("a new member is refused", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.watch(c.spaceId, c.log...)
+		add, err := c.builder(t, "owner").BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{
+			{Identity: c.pub("outsider"), Permissions: list.AclPermissionsReader},
+		}})
+		require.NoError(t, err)
+		_, err = c.AddRecord(ctx, c.spaceId, add, limits)
+		require.ErrorIs(t, err, ErrLimitExceed)
 	})
 }
 

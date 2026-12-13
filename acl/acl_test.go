@@ -91,6 +91,7 @@ func TestAclService_AddRecord(t *testing.T) {
 	t.Run("limit exceed", func(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.finish(t)
+		fx.watch(spaceId, ownerAcl.Root())
 		_, err := fx.AddRecord(ctx, spaceId, inv.InviteRec, Limits{
 			ReadMembers:  1,
 			WriteMembers: 1,
