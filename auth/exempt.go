@@ -15,6 +15,12 @@ import (
 // a node removed from the configuration goes on draining its spaces to the others.
 const historyEpochs = 5
 
+// drainedNodes is the tree nodes of one configuration.
+type drainedNodes struct {
+	confId  string
+	peerIds []string
+}
+
 // exemptPeers is the peers no grant is asked of: the peers of the network configuration
 // and the tree nodes of its recent past. Lookups take no lock and read no storage.
 type exemptPeers struct {
@@ -23,12 +29,6 @@ type exemptPeers struct {
 	// drained holds the tree nodes of past configurations, oldest first
 	drained []drainedNodes
 	mu      sync.Mutex
-}
-
-// drainedNodes is the tree nodes of one configuration.
-type drainedNodes struct {
-	confId  string
-	peerIds []string
 }
 
 // contains reports whether the peer is exempt.

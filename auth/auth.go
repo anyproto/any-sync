@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/util/periodicsync"
 )
 
+// CName is the name of the node service in the app.
 const CName = "common.auth"
 
 var log = logger.NewNamed(CName)
@@ -283,15 +284,6 @@ func (s *authService) evaluate(ctx context.Context, action Action, refresh bool)
 	return st
 }
 
-// ctxAccount returns the account the handshake of the connection behind ctx has proven.
-func ctxAccount(ctx context.Context) (account accountKey, ok bool) {
-	identity, err := peer.CtxIdentity(ctx)
-	if err != nil || len(identity) == 0 {
-		return account, false
-	}
-	return accountKeyOf(identity)
-}
-
 // cached returns what the cache holds for the account: the end of the grant that covers
 // the action and the end of the latest receipt.
 func (s *authService) cached(account accountKey, action Action) (grantUntil, receiptUntil uint64) {
@@ -417,6 +409,15 @@ func (s *authService) spendBudget(ctx context.Context) bool {
 	}
 	s.budgets[account] = spent + 1
 	return true
+}
+
+// ctxAccount returns the account the handshake of the connection behind ctx has proven.
+func ctxAccount(ctx context.Context) (account accountKey, ok bool) {
+	identity, err := peer.CtxIdentity(ctx)
+	if err != nil || len(identity) == 0 {
+		return account, false
+	}
+	return accountKeyOf(identity)
 }
 
 // rpcHandler serves Auth.CheckAuth.
