@@ -20,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/slice"
 )
@@ -46,6 +47,7 @@ func newDiffSyncer(hs *headSync) DiffSyncer {
 		deletionState:      hs.deletionState,
 		syncAcl:            hs.syncAcl,
 		treeSyncer:         hs.treeSyncer,
+		pushGate:           hs.pushGate,
 	}
 }
 
@@ -65,6 +67,8 @@ type diffSyncer struct {
 	credentialProvider credentialprovider.CredentialProvider
 	keyValue           kvinterfaces.KeyValueService
 	syncAcl            syncacl.SyncAcl
+	// pushGate is nil where every peer takes every write
+	pushGate syncdeps.PushGate
 }
 
 func (d *diffSyncer) Init() {
@@ -153,6 +157,10 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer) (err error) 
 // the peer: it routes the acl/storage roots to their dedicated syncers and hands
 // the remaining tree ids to treeSyncer.
 func (d *diffSyncer) applyDiff(ctx context.Context, p peer.Peer, newIds, changedIds, removedIds []string) (err error) {
+	if !d.pushAllowed(p.Id()) {
+		// the peer would refuse what only this side has
+		removedIds = nil
+	}
 	syncAclId := d.syncAcl.Id()
 	storageId := d.keyValue.DefaultStore().Id()
 	totalLen := len(newIds) + len(changedIds) + len(removedIds)
@@ -195,9 +203,18 @@ func (d *diffSyncer) applyDiff(ctx context.Context, p peer.Peer, newIds, changed
 	return
 }
 
+// pushAllowed reports whether the peer would take a write of this side to the space.
+func (d *diffSyncer) pushAllowed(peerId string) bool {
+	return d.pushGate == nil || d.pushGate.AllowPush(peerId, d.spaceId)
+}
+
 func (d *diffSyncer) onDiffError(ctx context.Context, p peer.Peer, cl spacesyncproto.DRPCSpaceSyncClient, err error) error {
 	if err != spacesyncproto.ErrSpaceMissing {
 		return err
+	}
+	if !d.pushAllowed(p.Id()) {
+		// the peer would refuse the space
+		return nil
 	}
 	// in case space is missing on peer, we should send push request
 	if err = d.sendPushSpaceRequest(ctx, p.Id(), cl); err != nil {
@@ -273,6 +290,9 @@ func (d *diffSyncer) sendPushSpaceRequest(ctx context.Context, peerId string, cl
 	})
 	if err != nil {
 		d.log.WarnCtx(ctx, "space push failed", zap.Error(err))
+		if d.pushGate != nil {
+			d.pushGate.PushFailed(peerId, d.spaceId, err)
+		}
 		return
 	}
 	d.log.InfoCtx(ctx, "space push completed successfully")

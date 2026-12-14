@@ -187,6 +187,55 @@ func TestKeyValueService_WriteGate(t *testing.T) {
 	})
 }
 
+func TestKeyValueService_PushGate(t *testing.T) {
+	// gated makes the client's gate answer once for the server
+	gated := func(t *testing.T, fxClient *fixture, serverPeer peer.Peer, allow bool) {
+		gate := mock_syncdeps.NewMockPushGate(gomock.NewController(t))
+		gate.EXPECT().AllowPush(serverPeer.Id(), fxClient.spaceId).Return(allow)
+		fxClient.pushGate = gate
+	}
+	// exchanged waits until the server is done with n store exchanges
+	exchanged := func(t *testing.T, fxServer *fixture, n int32) {
+		require.Eventually(t, func() bool { return fxServer.ts.handled.Load() == n }, 5*time.Second, time.Millisecond)
+	}
+	t.Run("a peer that takes writes gets the values", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		gated(t, fxClient, serverPeer, true)
+		fxClient.add(t, "key1", []byte("value1"))
+		fxServer.add(t, "key2", []byte("value2"))
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		exchanged(t, fxServer, 1)
+		assert.True(t, fxClient.check(t, "key2", []byte("value2")))
+		assert.True(t, fxServer.check(t, "key1", []byte("value1")))
+	})
+	t.Run("a peer that would refuse the values is only read", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		gated(t, fxClient, serverPeer, true)
+		fxClient.add(t, "key1", []byte("value1"))
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		exchanged(t, fxServer, 1)
+		require.True(t, fxServer.check(t, "key1", []byte("value1")))
+
+		gated(t, fxClient, serverPeer, false)
+		fxClient.add(t, "key1", []byte("newer"))
+		fxClient.add(t, "key3", []byte("value3"))
+		fxServer.add(t, "key2", []byte("value2"))
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		exchanged(t, fxServer, 2)
+		assert.True(t, fxClient.check(t, "key2", []byte("value2")))
+		assert.False(t, fxServer.check(t, "key1", []byte("newer")), "a value newer on this side")
+		assert.False(t, fxServer.check(t, "key3", []byte("value3")), "a value only this side has")
+	})
+	t.Run("with nothing to read no exchange is opened", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		gated(t, fxClient, serverPeer, false)
+		fxClient.add(t, "key1", []byte("value1"))
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		assert.Zero(t, fxServer.ts.opened.Load())
+		assert.False(t, fxServer.check(t, "key1", []byte("value1")))
+	})
+}
+
 // TestSetRawSkipsInvalidValues asserts a value that fails to decode or verify
 // poisons only itself: the rest of the batch still applies and the call
 // succeeds. Otherwise one bad element wedges every subsequent pull at the same
@@ -449,6 +498,8 @@ type testServer struct {
 	mu             sync.Mutex
 	sent           []string // KeyPeerIds the server streamed back, in send order
 	failTerminator bool
+	// opened counts the store exchanges that have begun
+	opened atomic.Int32
 	// handled counts the finished store exchanges
 	handled atomic.Int32
 }
@@ -473,6 +524,7 @@ func (t *testServer) StoreDiff(ctx context.Context, req *spacesyncproto.StoreDif
 }
 
 func (t *testServer) StoreElements(stream spacesyncproto.DRPCSpaceSync_StoreElementsStream) error {
+	t.opened.Add(1)
 	defer t.handled.Add(1)
 	msg, err := stream.Recv()
 	require.NoError(t.t, err)

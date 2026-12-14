@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"storj.io/drpc"
@@ -18,6 +19,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree/mock_objecttree"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 )
@@ -405,5 +408,91 @@ func TestDiffSyncer(t *testing.T) {
 		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
 
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
+	})
+}
+
+func TestDiffSyncer_PushGate(t *testing.T) {
+	ctx := context.Background()
+	const peerId = "peerId"
+
+	// gated returns a fixture whose app has a push gate, and the gate
+	gated := func(t *testing.T) (*headSyncFixture, *mock_syncdeps.MockPushGate) {
+		fx := newHeadSyncFixture(t)
+		gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
+		gate.EXPECT().Name().AnyTimes().Return(syncdeps.CNamePushGate)
+		fx.app.Register(gate)
+		fx.initDiffSyncer(t)
+		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
+		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true)
+		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{rpctest.MockPeer{}}, nil)
+		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
+		fx.diffMock.EXPECT().Hash().Return("aabbcc")
+		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+		return fx, gate
+	}
+	// differs makes the peer lack "removed", have "new" and differ in "changed"
+	differs := func(fx *headSyncFixture) {
+		fx.diffMock.EXPECT().
+			DiffBelowRoot(gomock.Any(), gomock.Eq(NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock))).
+			Return([]string{"new"}, []string{"changed"}, []string{"removed"}, nil)
+		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
+	}
+	// lacksSpace makes the peer answer that it has no such space
+	lacksSpace := func(fx *headSyncFixture) {
+		fx.diffMock.EXPECT().
+			DiffBelowRoot(gomock.Any(), gomock.Eq(NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock))).
+			Return(nil, nil, nil, spacesyncproto.ErrSpaceMissing)
+	}
+
+	t.Run("everything is offered to a peer that takes writes", func(t *testing.T) {
+		fx, gate := gated(t)
+		defer fx.stop()
+		differs(fx)
+		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(true)
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), rpctest.MockPeer{}, []string{"removed", "changed"}, []string{"new"}).Return(nil)
+
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+	})
+
+	t.Run("what only this side has is not offered to a peer that would refuse it", func(t *testing.T) {
+		fx, gate := gated(t)
+		defer fx.stop()
+		differs(fx)
+		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), rpctest.MockPeer{}, []string{"changed"}, []string{"new"}).Return(nil)
+
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+	})
+
+	t.Run("a space is not pushed to a peer that would refuse it", func(t *testing.T) {
+		fx, gate := gated(t)
+		defer fx.stop()
+		lacksSpace(fx)
+		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
+
+		// neither a credential nor a push is asked for: the mocks expect none
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+	})
+
+	t.Run("the gate is told of a push the peer has refused", func(t *testing.T) {
+		fx, gate := gated(t)
+		defer fx.stop()
+		lacksSpace(fx)
+		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(true)
+		aclStorageMock := mock_list.NewMockStorage(fx.ctrl)
+		settingsStorage := mock_objecttree.NewMockStorage(fx.ctrl)
+		fx.storageMock.EXPECT().AclStorage().Return(aclStorageMock, nil)
+		aclStorageMock.EXPECT().Root(gomock.Any()).Return(list.StorageRecord{Id: "aclRootId"}, nil)
+		fx.stateStorage.EXPECT().GetState(gomock.Any()).Return(statestorage.State{SettingsId: "settingsId", SpaceHeader: []byte{1}}, nil)
+		fx.storageMock.EXPECT().TreeStorage(gomock.Any(), "settingsId").Return(settingsStorage, nil)
+		settingsStorage.EXPECT().Root(gomock.Any()).Return(objecttree.StorageChange{Id: "settingsId"}, nil)
+		fx.credentialProviderMock.EXPECT().GetCredential(gomock.Any(), gomock.Any()).Return([]byte("credential"), nil)
+		refusal := fmt.Errorf("refused")
+		fx.clientMock.EXPECT().SpacePush(gomock.Any(), gomock.Any()).Return(nil, refusal)
+		var told error
+		gate.EXPECT().PushFailed(peerId, fx.spaceState.SpaceId, gomock.Any()).Do(func(_, _ string, err error) { told = err })
+
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.ErrorIs(t, told, refusal)
 	})
 }

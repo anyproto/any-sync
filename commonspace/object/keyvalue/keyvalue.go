@@ -51,6 +51,8 @@ type keyValueService struct {
 	clientFactory spacesyncproto.ClientFactory
 	// writeGate is nil where every peer may write
 	writeGate syncdeps.WriteGate
+	// pushGate is nil where every peer takes every write
+	pushGate syncdeps.PushGate
 }
 
 func New() kvinterfaces.KeyValueService {
@@ -88,6 +90,13 @@ func (k *keyValueService) syncWithPeer(ctx context.Context, p peer.Peer) (err er
 	err = rpcerr.Unwrap(err)
 	if err != nil {
 		return err
+	}
+	if k.pushGate != nil && !k.pushGate.AllowPush(p.Id(), k.spaceId) {
+		// the peer would refuse the values of this side: only its own are asked for
+		changedIds, removedIds = nil, nil
+		if len(theirChangedIds)+len(newIds) == 0 {
+			return nil
+		}
 	}
 	innerStorage := k.defaultStore.InnerStorage()
 	stream, err := client.StoreElements(ctx)
@@ -257,6 +266,7 @@ func (k *keyValueService) Init(a *app.App) (err error) {
 	spaceStorage := a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage)
 	syncService := a.MustComponent(sync.CName).(sync.SyncService)
 	k.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
+	k.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
 	k.storageId, err = storageIdFromSpace(k.spaceId)
 	if err != nil {
 		return err
