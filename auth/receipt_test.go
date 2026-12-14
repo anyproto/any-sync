@@ -228,6 +228,28 @@ func TestIssueAndVerifyReceipt(t *testing.T) {
 		_, err = ParseReceipt([]byte{0xff, 0xff, 0xff})
 		assert.ErrorIs(t, err, ErrReceiptMalformed)
 	})
+	t.Run("empty bytes are no receipt", func(t *testing.T) {
+		noPayload, err := (&authproto.SignedReceipt{Signature: []byte("sig")}).MarshalVT()
+		require.NoError(t, err)
+		noSignature, err := (&authproto.SignedReceipt{Payload: []byte("payload")}).MarshalVT()
+		require.NoError(t, err)
+		zeroPayload, err := (&authproto.ReceiptPayload{IssuedAt: 1}).MarshalVT()
+		require.NoError(t, err)
+		zeroVersion, err := (&authproto.SignedReceipt{Payload: zeroPayload, Signature: []byte("sig")}).MarshalVT()
+		require.NoError(t, err)
+		for name, data := range map[string][]byte{
+			"nil":          nil,
+			"empty":        {},
+			"no payload":   noPayload,
+			"no signature": noSignature,
+			"zero version": zeroVersion,
+		} {
+			_, err := ParseReceipt(data)
+			assert.ErrorIs(t, err, ErrReceiptMalformed, name)
+			_, err = VerifyReceipt(fx.networkId, data)
+			assert.Error(t, err, name)
+		}
+	})
 }
 
 func TestSignReceiptRejects(t *testing.T) {
@@ -243,6 +265,12 @@ func TestSignReceiptRejects(t *testing.T) {
 	t.Run("no account", func(t *testing.T) {
 		_, err := IssueReceipt(fx.networkKey, ReceiptParams{})
 		assert.ErrorIs(t, err, ErrReceiptMalformed)
+	})
+	t.Run("no network key", func(t *testing.T) {
+		_, err := IssueReceipt(nil, fx.params())
+		assert.ErrorIs(t, err, ErrReceiptNetwork)
+		_, err = SignReceipt(nil, &authproto.ReceiptPayload{Version: ReceiptVersion})
+		assert.ErrorIs(t, err, ErrReceiptNetwork)
 	})
 }
 

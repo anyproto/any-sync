@@ -36,6 +36,9 @@ type ReceiptParams struct {
 
 // IssueReceipt builds a receipt for the account and signs it with the network key.
 func IssueReceipt(networkKey crypto.PrivKey, p ReceiptParams) (raw []byte, err error) {
+	if networkKey == nil {
+		return nil, ErrReceiptNetwork
+	}
 	if p.Account == nil {
 		return nil, ErrReceiptMalformed
 	}
@@ -56,6 +59,9 @@ func IssueReceipt(networkKey crypto.PrivKey, p ReceiptParams) (raw []byte, err e
 // SignReceipt marshals the payload, signs it with the network key and returns a raw SignedReceipt.
 // The payload must carry ReceiptVersion and the network of the key.
 func SignReceipt(networkKey crypto.PrivKey, payload *authproto.ReceiptPayload) (raw []byte, err error) {
+	if networkKey == nil {
+		return nil, ErrReceiptNetwork
+	}
 	if payload.GetVersion() != ReceiptVersion {
 		return nil, ErrReceiptVersion
 	}
@@ -84,26 +90,39 @@ func VerifyReceipt(networkId string, raw []byte) (payload *authproto.ReceiptPayl
 }
 
 // ParseReceipt returns the payload of a raw SignedReceipt without verifying it.
-// Clients use it to read the fields they act on.
+// Clients use it to read the fields they act on, so it accepts any version above zero.
 func ParseReceipt(raw []byte) (payload *authproto.ReceiptPayload, err error) {
-	signed := &authproto.SignedReceipt{}
-	if err = signed.UnmarshalVT(raw); err != nil {
-		return nil, ErrReceiptMalformed
+	signed, err := unmarshalSigned(raw)
+	if err != nil {
+		return nil, err
 	}
 	payload = &authproto.ReceiptPayload{}
 	if err = payload.UnmarshalVT(signed.Payload); err != nil {
 		return nil, ErrReceiptMalformed
 	}
+	if payload.Version == 0 || len(payload.AccountIdentity) == 0 {
+		return nil, ErrReceiptMalformed
+	}
 	return payload, nil
 }
 
-func verifyReceipt(networkKey crypto.PubKey, networkId string, raw []byte) (payload *authproto.ReceiptPayload, err error) {
-	if len(raw) == 0 {
-		return nil, ErrReceiptMalformed
-	}
-	signed := &authproto.SignedReceipt{}
+// unmarshalSigned reads the envelope. Empty bytes are a valid encoding of an empty
+// message, so a receipt without a payload or a signature is refused here.
+func unmarshalSigned(raw []byte) (signed *authproto.SignedReceipt, err error) {
+	signed = &authproto.SignedReceipt{}
 	if err = signed.UnmarshalVT(raw); err != nil {
 		return nil, ErrReceiptMalformed
+	}
+	if len(signed.Payload) == 0 || len(signed.Signature) == 0 {
+		return nil, ErrReceiptMalformed
+	}
+	return signed, nil
+}
+
+func verifyReceipt(networkKey crypto.PubKey, networkId string, raw []byte) (payload *authproto.ReceiptPayload, err error) {
+	signed, err := unmarshalSigned(raw)
+	if err != nil {
+		return nil, err
 	}
 	// the signature covers the payload bytes as received, so it is checked before they are parsed
 	ok, err := networkKey.Verify(signedBytes(signed.Payload), signed.Signature)
@@ -119,6 +138,9 @@ func verifyReceipt(networkKey crypto.PubKey, networkId string, raw []byte) (payl
 	}
 	if payload.NetworkId != networkId {
 		return nil, ErrReceiptNetwork
+	}
+	if len(payload.AccountIdentity) == 0 {
+		return nil, ErrReceiptMalformed
 	}
 	return payload, nil
 }

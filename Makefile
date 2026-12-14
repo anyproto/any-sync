@@ -71,7 +71,8 @@ proto:
 
 deps:
 	go mod download
-	go build -o deps storj.io/drpc/cmd/protoc-gen-go-drpc
+	@# pinned: a newer generator calls MarshalAppend, which the vtprotobuf codec does not have
+	GOBIN=$(CURDIR)/deps go install storj.io/drpc/cmd/protoc-gen-go-drpc@v1.0.0
 	go build -o deps google.golang.org/protobuf/cmd/protoc-gen-go
 	go build -o deps github.com/planetscale/vtprotobuf/cmd/protoc-gen-go-vtproto
 	go build -o deps go.uber.org/mock/mockgen
