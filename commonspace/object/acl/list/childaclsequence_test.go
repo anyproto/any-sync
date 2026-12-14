@@ -3,6 +3,7 @@ package list
 import (
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -294,5 +295,53 @@ func TestChildAclSequence_RemovedAccountAfterRemoval(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, perms.CanWrite(), viewer)
 		}
+	}
+}
+
+// An account that is removed and added back holds, at each record, the permissions it had there.
+func TestChildAclSequence_RemovedAccountAddedBack(t *testing.T) {
+	for name, remove := range map[string]func(t *testing.T, c *childAcl) []string{
+		"removed by the owner with a read key change": func(t *testing.T, c *childAcl) []string {
+			rec, err := c.builder(t, "owner").BuildAccountRemove(AccountRemovePayload{
+				Identities: c.pubs("writer"),
+				Change:     newTestReadKeyChangePayload(),
+			})
+			require.NoError(t, err)
+			return []string{c.add(t, rec, nil)}
+		},
+		"removed by the parent without the read key": func(t *testing.T, c *childAcl) []string {
+			return []string{c.removeNoRotate(t, "writer"), c.rotate(t, "owner")}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChildAcl(t, map[string]AclPermissions{"writer": AclPermissionsWriter})
+			asWriter := c.head()
+			removed := remove(t, c)
+			rec, err := c.builder(t, "owner").BuildAccountsAdd(AccountsAddPayload{Additions: []AccountAdd{{
+				Identity:    c.pub("writer"),
+				Permissions: AclPermissionsReader,
+				Metadata:    mockMetadata,
+			}}})
+			require.NoError(t, err)
+			addedBack := c.add(t, rec, nil)
+
+			for _, viewer := range []string{"owner", "writer", "coordinator"} {
+				st := c.state(t, viewer)
+				assert.Equal(t, AclPermissionsReader, st.Permissions(c.pub("writer")), viewer)
+				assert.Equal(t, StatusActive, c.status(st, "writer"), viewer)
+
+				perms, err := st.PermissionsAtRecord(asWriter, c.pub("writer"))
+				require.NoError(t, err)
+				assert.Equal(t, AclPermissionsWriter, perms, viewer)
+				for _, id := range removed {
+					perms, err = st.PermissionsAtRecord(id, c.pub("writer"))
+					require.NoError(t, err)
+					assert.Equal(t, AclPermissionsNone, perms, viewer)
+				}
+				perms, err = st.PermissionsAtRecord(addedBack, c.pub("writer"))
+				require.NoError(t, err)
+				assert.Equal(t, AclPermissionsReader, perms, viewer)
+			}
+		})
 	}
 }

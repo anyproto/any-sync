@@ -651,18 +651,20 @@ func (st *AclState) applyAccountsAdd(ch *aclrecordproto.AclAccountsAdd, record *
 		if err != nil {
 			return err
 		}
-		st.accountStates[mapKeyFromPubKey(identity)] = AccountState{
-			PubKey:          identity,
-			Permissions:     AclPermissions(acc.Permissions),
-			Status:          StatusActive,
-			RequestMetadata: acc.Metadata,
-			KeyRecordId:     st.CurrentReadKeyId(),
-			PermissionChanges: []PermissionChange{
-				{
-					Permission: AclPermissions(acc.Permissions),
-					RecordId:   record.Id,
-				},
-			},
+		pKeyString := mapKeyFromPubKey(identity)
+		state, exists := st.accountStates[pKeyString]
+		permissions := AclPermissions(acc.Permissions)
+		permissionChanges := []PermissionChange{{Permission: permissions, RecordId: record.Id}}
+		if exists {
+			permissionChanges = append(state.PermissionChanges, permissionChanges[0])
+		}
+		st.accountStates[pKeyString] = AccountState{
+			PubKey:            identity,
+			Permissions:       permissions,
+			Status:            StatusActive,
+			RequestMetadata:   acc.Metadata,
+			KeyRecordId:       st.CurrentReadKeyId(),
+			PermissionChanges: permissionChanges,
 		}
 
 		// If the current account is the one being added, then decrypt the read key using its private key
