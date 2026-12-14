@@ -1,0 +1,589 @@
+// Package authclient keeps the sync receipt of the local account: it fetches the receipt
+// from the coordinator, renews it, keeps it on the device and presents it to the nodes.
+//
+//go:generate mockgen -destination mock_authclient/mock_authclient.go github.com/anyproto/any-sync/auth/authclient Client
+package authclient
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/cheggaaa/mb/v3"
+	"go.uber.org/zap"
+	"storj.io/drpc/drpcerr"
+
+	"github.com/anyproto/any-sync/accountservice"
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth"
+	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/coordinator/coordinatorclient"
+	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/net/secureservice"
+	"github.com/anyproto/any-sync/net/secureservice/handshake"
+	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/any-sync/util/crypto"
+)
+
+const (
+	CName = "common.auth.client"
+	// CNameStore is the name the client looks its Store up by.
+	CNameStore = "common.auth.client.store"
+)
+
+var log = logger.NewNamed(CName)
+
+var errOtherAccount = errors.New("sync receipt is issued to another account")
+
+// Saved is what a Store keeps.
+type Saved struct {
+	// Receipt is the raw receipt as the coordinator returned it.
+	Receipt []byte
+	// Enforced is the last word of the coordinator on whether the nodes deny writes without a grant.
+	Enforced bool
+}
+
+// Store keeps the receipt state of an account on the device: with the data of the account,
+// never synced, gone when the account is removed. Without one the client starts every run
+// knowing nothing.
+type Store interface {
+	app.Component
+	// LoadReceipt returns what is saved for the account in the network, a zero Saved if nothing is.
+	LoadReceipt(ctx context.Context, networkId, account string) (saved Saved, err error)
+	// SaveReceipt replaces what is saved in one step.
+	SaveReceipt(ctx context.Context, networkId, account string, saved Saved) (err error)
+}
+
+// State is what the client knows about the receipt of the account.
+type State struct {
+	// Receipt is the raw receipt the client presents to the nodes, nil when it has none.
+	Receipt []byte
+	// ValidUntil is the end of the receipt, in unix seconds of the coordinator's clock.
+	ValidUntil uint64
+	// Enforced tells whether the nodes deny writes without a grant, as the coordinator last
+	// said. It is false until the coordinator or the Store says otherwise.
+	Enforced bool
+	// Fetched tells whether the coordinator has answered since the start.
+	Fetched bool
+}
+
+// Client keeps the sync receipt of the local account and tells whether its writes are worth
+// sending to the nodes. A peer of the network configuration needs no receipt: there the
+// client does nothing and allows everything.
+type Client interface {
+	// CanWrite reports whether a write with the permission to the space is worth sending
+	// to the nodes; an empty space id is a write that belongs to no space. It is false
+	// only on a conclusive no: the nodes deny writes without a grant and no grant of the
+	// receipt could cover this one, or a node has refused such a write and still does.
+	// Reads and exchanges between devices never depend on it.
+	CanWrite(perm authproto.Permission, spaceId string) bool
+	// State returns what the client knows now.
+	State() State
+	// Refresh fetches a receipt now, whatever the schedule says.
+	Refresh()
+	// ExpectGrants fetches now and goes on asking until the receipt gives other rights,
+	// for 15 minutes at most. It is for the time after a purchase: grants reach the
+	// coordinator with a delay.
+	ExpectGrants()
+	// WriteDenied tells the client that the node peer refused a write: by an error that
+	// auth.IsGrantDenied knows or by a notice on the sync stream. The client asks the
+	// node, which also presents the receipt again, and CanWrite turns false if it confirms.
+	WriteDenied(peerId string, perm authproto.Permission, spaceId string)
+	// Observe calls fn after every change of what State and CanWrite return, until
+	// cancel is called. fn runs on the worker of the client and must not block.
+	Observe(fn func(State)) (cancel func())
+	peer.HeaderProvider
+	app.ComponentRunnable
+}
+
+// New creates the client. It is registered after the account service, nodeconf, the pool,
+// the coordinator client and the secure service, which takes it as its header provider,
+// and uses the Store registered under CNameStore, if there is one.
+func New() Client {
+	return &client{
+		now:       time.Now,
+		jitter:    randomUpTo,
+		wake:      mb.New[struct{}](1),
+		observers: map[uint64]func(State){},
+	}
+}
+
+// receiptSource is the part of the coordinator client the receipt comes from.
+type receiptSource interface {
+	GetSyncReceipt(ctx context.Context) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
+}
+
+// headerSetter is the part of the secure service that takes the receipt for the handshakes.
+type headerSetter interface {
+	SetHeaderProvider(hp peer.HeaderProvider)
+}
+
+var (
+	_ receiptSource = coordinatorclient.CoordinatorClient(nil)
+	_ headerSetter  = secureservice.SecureService(nil)
+)
+
+// snapshot is what the callers read. It never changes after it is published.
+type snapshot struct {
+	receipt *receipt
+	// headers is the set presented to the nodes, nil without a receipt
+	headers map[string][]byte
+	// denied holds the writes a node has refused in answer to CheckAuth, by the peer that did
+	denied   map[write]string
+	gen      uint64
+	enforced bool
+	fetched  bool
+}
+
+func (s *snapshot) state() (st State) {
+	if s == nil {
+		return st
+	}
+	st.Enforced, st.Fetched = s.enforced, s.fetched
+	if s.receipt != nil {
+		st.Receipt, st.ValidUntil = s.receipt.raw, s.receipt.validUntil
+	}
+	return st
+}
+
+// plan is what the worker does next. Callers change it under the lock of the client.
+type plan struct {
+	// fetchAt is when the next fetch is due
+	fetchAt time.Time
+	// attemptAt is when the last fetch started
+	attemptAt time.Time
+	// checkAt is when the next round with the nodes is due, zero when none is
+	checkAt time.Time
+	// expectSince is when the wait for other rights began, zero when there is none
+	expectSince time.Time
+	// expectRights is the rights of the receipt when the wait began
+	expectRights map[string]struct{}
+	// pushes counts the attempts made per node peer that has not confirmed the receipt
+	pushes map[string]int
+	// suspects is the refusals nodes have signalled and CheckAuth has not confirmed yet
+	suspects map[write]suspect
+	// verifiedAt is when a node last confirmed a refusal
+	verifiedAt map[write]time.Time
+	fails      int
+	force      bool
+	// signalled tells that a refusal was signalled after the last round with the nodes began
+	signalled bool
+}
+
+// suspect is a refusal a node has signalled.
+type suspect struct {
+	peerId   string
+	attempts int
+}
+
+type client struct {
+	source    receiptSource
+	nodeConf  nodeconf.Service
+	pool      pool.Pool
+	store     Store
+	headers   headerSetter
+	account   *accountdata.AccountKeys
+	now       func() time.Time
+	jitter    func(d time.Duration) time.Duration
+	wake      *mb.MB[struct{}]
+	cancel    context.CancelFunc
+	done      chan struct{}
+	observers map[uint64]func(State)
+	snap      atomic.Pointer[snapshot]
+	plan      plan
+	networkId string
+	accountId string
+	// wakeAt is the time the worker means to wake at, in unix nanoseconds; zero when it has
+	// been woken or waits for a trigger only
+	wakeAt       atomic.Int64
+	lastObserver uint64
+	mu           sync.Mutex
+	disabled     bool
+}
+
+func (c *client) Name() string {
+	return CName
+}
+
+func (c *client) Init(a *app.App) (err error) {
+	c.source = a.MustComponent(coordinatorclient.CName).(receiptSource)
+	c.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
+	c.pool = a.MustComponent(pool.CName).(pool.Pool)
+	c.account = a.MustComponent(accountservice.CName).(accountservice.Service).Account()
+	c.store, _ = a.Component(CNameStore).(Store)
+	c.networkId = c.nodeConf.Configuration().NetworkId
+	c.accountId = c.account.SignKey.GetPublic().Account()
+	// a peer of the network needs no receipt and never asks for one
+	if c.disabled = len(c.nodeConf.NodeTypes(c.account.PeerId)) > 0; c.disabled {
+		return nil
+	}
+	if c.headers, _ = a.Component(secureservice.CName).(headerSetter); c.headers != nil {
+		c.headers.SetHeaderProvider(c)
+	}
+	return nil
+}
+
+func (c *client) Run(ctx context.Context) (err error) {
+	if c.disabled {
+		return nil
+	}
+	c.load(ctx)
+	runCtx, cancel := context.WithCancel(context.Background())
+	c.cancel = cancel
+	c.done = make(chan struct{})
+	go c.loop(runCtx)
+	return nil
+}
+
+// load takes the saved state as the one to start with and plans the first fetch for now.
+func (c *client) load(ctx context.Context) {
+	snap := &snapshot{}
+	if c.store != nil {
+		saved, err := c.store.LoadReceipt(ctx, c.networkId, c.accountId)
+		if err != nil {
+			log.Warn("can't load the saved sync receipt", zap.Error(err))
+		}
+		snap.enforced = saved.Enforced
+		// the clock offset of a saved receipt is not known: it is judged by the local clock
+		if snap.receipt, err = c.read(saved.Receipt, time.Time{}); err != nil {
+			log.Warn("the saved sync receipt is not usable", zap.Error(err))
+		}
+	}
+	if snap.receipt != nil {
+		snap.gen = 1
+		snap.headers = map[string][]byte{auth.HeaderSyncReceipt: snap.receipt.raw}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.snap.Store(snap)
+	c.plan = plan{
+		fetchAt:    c.now(),
+		pushes:     map[string]int{},
+		suspects:   map[write]suspect{},
+		verifiedAt: map[write]time.Time{},
+	}
+}
+
+func (c *client) Close(ctx context.Context) (err error) {
+	if c.headers != nil {
+		c.headers.SetHeaderProvider(nil)
+	}
+	if c.cancel == nil {
+		return nil
+	}
+	c.cancel()
+	_ = c.wake.Close()
+	<-c.done
+	return nil
+}
+
+func (c *client) CanWrite(perm authproto.Permission, spaceId string) bool {
+	snap := c.snap.Load()
+	if snap == nil {
+		return true
+	}
+	w := write{spaceId: spaceId, perm: perm}
+	if _, denied := snap.denied[w]; denied {
+		return false
+	}
+	if !snap.enforced {
+		return true
+	}
+	return snap.receipt != nil && snap.receipt.mayCover(w, c.now())
+}
+
+func (c *client) State() State {
+	return c.snap.Load().state()
+}
+
+func (c *client) Refresh() {
+	c.mu.Lock()
+	c.plan.force = true
+	c.mu.Unlock()
+	c.signal()
+}
+
+func (c *client) ExpectGrants() {
+	snap := c.snap.Load()
+	if snap == nil {
+		return
+	}
+	c.mu.Lock()
+	c.plan.expectSince = c.now()
+	c.plan.expectRights = snap.receipt.rights()
+	c.plan.force = true
+	c.mu.Unlock()
+	c.signal()
+}
+
+func (c *client) WriteDenied(peerId string, perm authproto.Permission, spaceId string) {
+	if c.snap.Load() == nil || !c.presentsTo(peerId) {
+		return
+	}
+	w := write{spaceId: spaceId, perm: perm}
+	c.mu.Lock()
+	denied := c.snap.Load().denied
+	_, suspected := c.plan.suspects[w]
+	// a refusal the node has confirmed is asked about again on its own schedule
+	_, confirmed := denied[w]
+	if suspected || confirmed || len(c.plan.suspects)+len(denied) >= maxRefusals {
+		c.mu.Unlock()
+		return
+	}
+	c.plan.suspects[w] = suspect{peerId: peerId}
+	c.plan.checkAt = c.now()
+	c.plan.signalled = true
+	c.mu.Unlock()
+	c.signal()
+}
+
+func (c *client) Observe(fn func(State)) (cancel func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastObserver++
+	id := c.lastObserver
+	c.observers[id] = fn
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.observers, id)
+	}
+}
+
+// ProtoHeaders presents the receipt to the sync and file nodes of the network and to no
+// other peer.
+func (c *client) ProtoHeaders(peerId string) (headers map[string][]byte, gen uint64) {
+	snap := c.snap.Load()
+	if snap == nil {
+		return nil, 0
+	}
+	// a device that slept wakes the worker late: a connection that sees it wakes it now
+	if at := c.wakeAt.Load(); at != 0 && c.now().UnixNano() > at+int64(lateSlack) && c.wakeAt.CompareAndSwap(at, 0) {
+		c.signal()
+	}
+	if snap.headers == nil || !c.presentsTo(peerId) {
+		return nil, 0
+	}
+	return snap.headers, snap.gen
+}
+
+// presentsTo reports whether the peer is a sync or file node of the network.
+func (c *client) presentsTo(peerId string) bool {
+	return slices.ContainsFunc(c.nodeConf.NodeTypes(peerId), receiptNode)
+}
+
+// signal wakes the worker; a wake that is pending already covers this one.
+func (c *client) signal() {
+	_ = c.wake.TryAdd(struct{}{})
+}
+
+// notify tells the observers that the snapshot has changed.
+func (c *client) notify() {
+	c.mu.Lock()
+	fns := slices.Collect(maps.Values(c.observers))
+	c.mu.Unlock()
+	st := c.State()
+	for _, fn := range fns {
+		fn(st)
+	}
+}
+
+// loop is the one worker of the client: every fetch and every question to a node runs here.
+func (c *client) loop(ctx context.Context) {
+	defer close(c.done)
+	for {
+		next := c.step(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		waitCtx, cancel := ctx, context.CancelFunc(func() {})
+		if next.IsZero() {
+			c.wakeAt.Store(0)
+		} else {
+			c.wakeAt.Store(next.UnixNano())
+			waitCtx, cancel = context.WithTimeout(ctx, max(next.Sub(c.now()), 0))
+		}
+		_, err := c.wake.WaitOne(waitCtx)
+		cancel()
+		if ctx.Err() != nil || errors.Is(err, mb.ErrClosed) {
+			return
+		}
+	}
+}
+
+// step does what is due and returns the time the next thing is.
+func (c *client) step(ctx context.Context) (next time.Time) {
+	// a new receipt asks for a round with the nodes, and a round may ask for a fetch
+	for range 2 {
+		if c.fetchDue() {
+			c.fetch(ctx)
+		}
+		if !c.checkDue() {
+			break
+		}
+		c.checkNodes(ctx)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	next = c.plan.fetchAt
+	if at := c.plan.checkAt; !at.IsZero() && at.Before(next) {
+		next = at
+	}
+	if c.plan.force {
+		next = c.now()
+	}
+	return next
+}
+
+func (c *client) fetchDue() bool {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.plan.force && c.plan.fetchAt.After(now) {
+		return false
+	}
+	c.plan.force = false
+	c.plan.attemptAt = now
+	return true
+}
+
+// fetch asks the coordinator for the receipt. A failure changes nothing but the time of
+// the next attempt: what the client knew stays.
+func (c *client) fetch(ctx context.Context) {
+	fetchCtx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	resp, err := c.source.GetSyncReceipt(fetchCtx)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	now := c.now()
+	var rc *receipt
+	switch {
+	case err == nil:
+		rc, err = c.read(resp.Receipt, now)
+	case isUnknownRPC(err):
+		// a coordinator without the call serves a network without grants
+		resp, err = &coordinatorproto.GetSyncReceiptResponse{}, nil
+	}
+	if err != nil {
+		c.failed(now, err)
+		return
+	}
+	if c.apply(now, rc, resp) {
+		c.save(ctx)
+		c.notify()
+	}
+}
+
+// read takes the base fields of a receipt, once. It checks that the receipt is for this
+// account in this network and nothing else: the nodes verify it. arrived is the local
+// time a fresh receipt came, zero for a saved one.
+func (c *client) read(raw []byte, arrived time.Time) (rc *receipt, err error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	payload, err := auth.ParseReceipt(raw)
+	if err != nil {
+		return nil, err
+	}
+	if c.networkId != "" && payload.NetworkId != c.networkId {
+		return nil, auth.ErrReceiptNetwork
+	}
+	account, err := crypto.UnmarshalEd25519PublicKeyProto(payload.AccountIdentity)
+	if err != nil || !account.Equals(c.account.SignKey.GetPublic()) {
+		return nil, errOtherAccount
+	}
+	rc = &receipt{raw: raw, grants: payload.Grants, issuedAt: payload.IssuedAt, validUntil: payload.ValidUntil}
+	if !arrived.IsZero() {
+		rc.offset = int64(payload.IssuedAt) - arrived.Unix()
+	}
+	return rc, nil
+}
+
+// apply takes the answer of the coordinator and plans the next fetch. It reports whether
+// the snapshot has changed.
+func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyncReceiptResponse) (changed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prev := c.snap.Load()
+	next := &snapshot{receipt: rc, headers: prev.headers, denied: prev.denied, gen: prev.gen, enforced: resp.Enforced, fetched: true}
+	switch {
+	case rc == nil:
+		next.headers = nil
+	case prev.receipt != nil && bytes.Equal(prev.receipt.raw, rc.raw):
+		// the same receipt again: it arrived when it first came
+		next.receipt = prev.receipt
+	default:
+		next.gen++
+		next.headers = map[string][]byte{auth.HeaderSyncReceipt: rc.raw}
+		if !handshake.HeadersFit(next.headers) {
+			log.Warn("the sync receipt is too large for a handshake: the nodes will not get it", zap.Int("size", len(rc.raw)))
+		}
+		c.planNodeRound(now)
+	}
+	c.plan.fails = 0
+	c.plan.fetchAt = now.Add(c.fetchDelay(now, next.receipt, resp.RetryAfter))
+	c.snap.Store(next)
+	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched
+}
+
+// fetchDelay returns the time to the next fetch after an answer. The lock is held.
+func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32) time.Duration {
+	if !c.plan.expectSince.IsZero() {
+		if delay, more := expectAfter(now.Sub(c.plan.expectSince)); more && maps.Equal(rc.rights(), c.plan.expectRights) {
+			return delay
+		}
+		c.plan.expectSince, c.plan.expectRights = time.Time{}, nil
+	}
+	switch {
+	case rc == nil:
+		return retryAfter(retrySeconds)
+	case len(rc.grants) == 0:
+		return emptyAfter(retrySeconds, rc.remaining(now))
+	}
+	return renewAfter(rc.remaining(now))
+}
+
+// failed plans the next attempt after a fetch that gave nothing.
+func (c *client) failed(now time.Time, err error) {
+	c.mu.Lock()
+	c.plan.fails++
+	delay := backoff(c.plan.fails, c.jitter)
+	if !c.plan.expectSince.IsZero() {
+		// the wait for new grants keeps its pace
+		if expect, more := expectAfter(now.Sub(c.plan.expectSince)); more {
+			delay = min(delay, expect)
+		} else {
+			c.plan.expectSince, c.plan.expectRights = time.Time{}, nil
+		}
+	}
+	c.plan.fetchAt = now.Add(delay)
+	fails := c.plan.fails
+	c.mu.Unlock()
+	log.Info("can't fetch the sync receipt", zap.Error(err), zap.Int("fails", fails), zap.Duration("retryIn", delay))
+}
+
+// save keeps the receipt and the enforcement state for the next run.
+func (c *client) save(ctx context.Context) {
+	if c.store == nil {
+		return
+	}
+	st := c.State()
+	if err := c.store.SaveReceipt(ctx, c.networkId, c.accountId, Saved{Receipt: st.Receipt, Enforced: st.Enforced}); err != nil {
+		log.Warn("can't save the sync receipt", zap.Error(err))
+	}
+}
+
+// isUnknownRPC reports whether the remote does not have the call.
+func isUnknownRPC(err error) bool {
+	return drpcerr.Code(err) == drpcerr.Unimplemented
+}

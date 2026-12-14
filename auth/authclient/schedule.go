@@ -1,0 +1,84 @@
+package authclient
+
+import (
+	"math/rand/v2"
+	"time"
+)
+
+const (
+	// renewFloor is the shortest time between a fetch and the renewal that follows it
+	renewFloor = 15 * time.Minute
+	// a receipt without grants is asked for again after the time the coordinator names
+	defaultRetryAfter = 6 * time.Hour
+	minRetryAfter     = 5 * time.Minute
+	maxRetryAfter     = 24 * time.Hour
+	// a failed fetch is tried again after a pause that doubles up to its limit
+	minBackoff = 30 * time.Second
+	maxBackoff = 15 * time.Minute
+	// after a purchase the grants are asked for often at first, then slower, then no more
+	expectFast       = 10 * time.Second
+	expectFastWindow = 2 * time.Minute
+	expectSlow       = time.Minute
+	expectWindow     = 15 * time.Minute
+
+	fetchTimeout = 30 * time.Second
+	checkTimeout = 10 * time.Second
+	// checkRetry is the pause before a node that did not answer is asked again
+	checkRetry    = 30 * time.Second
+	checkAttempts = 3
+	// denialRecheck is how often a node is asked whether it still refuses a write
+	denialRecheck = 15 * time.Minute
+	// refetchPause is the shortest time between fetches that a refusal causes
+	refetchPause = time.Minute
+	// lateSlack is how late the worker may wake before a connection wakes it
+	lateSlack = 5 * time.Second
+	// maxRefusals bounds the refusals the client keeps track of
+	maxRefusals = 1024
+)
+
+// renewAfter returns the time to the renewal of a receipt with grants: half its remaining
+// life, so a receipt whose grant ends soon causes no burst of renewals.
+func renewAfter(remaining time.Duration) time.Duration {
+	return max(remaining/2, renewFloor)
+}
+
+// retryAfter returns the time the coordinator asks to wait, in its bounds.
+func retryAfter(seconds uint32) time.Duration {
+	d := time.Duration(seconds) * time.Second
+	if d == 0 {
+		d = defaultRetryAfter
+	}
+	return min(max(d, minRetryAfter), maxRetryAfter)
+}
+
+// emptyAfter returns the time to the next fetch of a receipt without grants: what the
+// coordinator asks for, and no later than the end of the receipt.
+func emptyAfter(seconds uint32, remaining time.Duration) time.Duration {
+	return min(retryAfter(seconds), max(remaining, renewFloor))
+}
+
+// backoff returns the pause after the given number of failed fetches in a row.
+func backoff(fails int, jitter func(time.Duration) time.Duration) time.Duration {
+	base := min(minBackoff<<min(max(fails-1, 0), 16), maxBackoff)
+	return min(max(base*3/4+jitter(base/2), minBackoff), maxBackoff)
+}
+
+// expectAfter returns the time to the next fetch while new grants are awaited, and
+// whether the wait goes on.
+func expectAfter(waited time.Duration) (delay time.Duration, more bool) {
+	switch {
+	case waited < expectFastWindow:
+		return expectFast, true
+	case waited < expectWindow:
+		return expectSlow, true
+	}
+	return 0, false
+}
+
+// randomUpTo returns a random duration below d.
+func randomUpTo(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return rand.N(d)
+}
