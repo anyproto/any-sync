@@ -211,6 +211,8 @@ func (h *handshake) readMsg(allowedTypes ...byte) (msg message, err error) {
 	return
 }
 
+// release returns the handshake to the pool with nothing of the messages it has read:
+// unmarshalling sets only the fields a message carries and appends the ones it does not know.
 func (h *handshake) release() {
 	h.buf = h.buf[:0]
 	h.conn = nil
@@ -218,9 +220,14 @@ func (h *handshake) release() {
 	h.abandoned = nil
 	h.localAck.Error = 0
 	h.remoteAck.Error = 0
+	h.remoteAck.ProtoReflect().SetUnknown(nil)
 	h.remoteCred.Type = 0
 	h.remoteCred.Payload = h.remoteCred.Payload[:0]
+	h.remoteCred.Version = 0
+	h.remoteCred.ClientVersion = ""
+	h.remoteCred.ProtoReflect().SetUnknown(nil)
 	h.remoteProto.Proto = 0
 	h.remoteProto.Encodings = h.remoteProto.Encodings[:0]
+	h.remoteProto.ProtoReflect().SetUnknown(nil)
 	handshakePool.Put(h)
 }

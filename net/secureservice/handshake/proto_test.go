@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anyproto/any-sync/net/secureservice/handshake/handshakeproto"
 )
@@ -471,4 +473,30 @@ func TestHandshake_ReleaseClearsCloser(t *testing.T) {
 	assert.Nil(t, h.closeConn)
 	assert.Nil(t, h.abandoned)
 	assert.Nil(t, h.conn)
+}
+
+// A pooled handshake keeps nothing of the messages it has read.
+func TestHandshake_ReleaseResetsMessages(t *testing.T) {
+	// a field of a later version of the messages
+	unknown := protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 64))
+	withUnknown := func(msg interface{ MarshalVT() ([]byte, error) }) []byte {
+		data, err := msg.MarshalVT()
+		require.NoError(t, err)
+		return append(data, unknown...)
+	}
+	h := newHandshake()
+	require.NoError(t, h.remoteCred.UnmarshalVT(withUnknown(&handshakeproto.Credentials{
+		Type: handshakeproto.CredentialsType_SignedPeerIds, Payload: []byte("payload"), Version: 7, ClientVersion: "client",
+	})))
+	require.NoError(t, h.remoteProto.UnmarshalVT(withUnknown(&handshakeproto.Proto{
+		Proto: handshakeproto.ProtoType_DRPC, Encodings: []handshakeproto.Encoding{handshakeproto.Encoding_Snappy},
+	})))
+	require.NoError(t, h.remoteAck.UnmarshalVT(withUnknown(&handshakeproto.Ack{Error: handshakeproto.Error_Unexpected})))
+	require.NotEmpty(t, h.remoteCred.ProtoReflect().GetUnknown())
+	remoteCred, remoteProto, remoteAck := h.remoteCred, h.remoteProto, h.remoteAck
+	h.release()
+
+	assert.True(t, proto.Equal(&handshakeproto.Credentials{}, remoteCred), "credentials: %v", remoteCred)
+	assert.True(t, proto.Equal(&handshakeproto.Proto{}, remoteProto), "proto: %v", remoteProto)
+	assert.True(t, proto.Equal(&handshakeproto.Ack{}, remoteAck), "ack: %v", remoteAck)
 }
