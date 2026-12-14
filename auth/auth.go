@@ -3,6 +3,7 @@ package auth
 
 import (
 	"context"
+	"crypto/ed25519"
 	"maps"
 	"sync"
 	"time"
@@ -33,6 +34,13 @@ const (
 	sweepPeriod = time.Minute
 	// checkAuthBudget is how many CheckAuth calls an account has per sweepPeriod
 	checkAuthBudget = 60
+	// maxAccounts bounds the cache. Past it a receipt still counts on its own connection.
+	maxAccounts = 1 << 20
+	// maxBudgets bounds the accounts that call CheckAuth within one sweepPeriod. Past it
+	// an account that has not called yet is refused until the budgets start over.
+	maxBudgets = 1 << 16
+	// budgetsKeep is the size up to which the budget map is reused
+	budgetsKeep = 1 << 10
 )
 
 // Action is a write that needs a grant.
@@ -78,14 +86,39 @@ type AuthService interface {
 	app.ComponentRunnable
 }
 
-// New creates the service. Register it after nodeconf. It takes its Config from a config
-// component that has GetAuth and mounts Auth.CheckAuth when the app has a dRPC server.
+// New creates the service. Register it after nodeconf, metric and the dRPC server: it
+// registers its metrics and mounts Auth.CheckAuth in Init, when the app has them. It takes
+// its Config from a config component that has GetAuth.
 func New() AuthService {
 	return &authService{
-		accounts: map[string]*accountGrants{},
-		budgets:  map[string]int{},
-		now:      time.Now,
+		accounts:    map[accountKey]*accountGrants{},
+		budgets:     map[accountKey]int{},
+		now:         time.Now,
+		maxAccounts: maxAccounts,
+		maxBudgets:  maxBudgets,
 	}
+}
+
+// accountKey is the raw Ed25519 public key of an account: one key for every encoding of it.
+type accountKey [ed25519.PublicKeySize]byte
+
+// accountKeyOf reads the key of an account from its marshalled public key.
+func accountKeyOf(identity []byte) (key accountKey, ok bool) {
+	// the canonical encoding is the data field alone: tag, length, 32 bytes
+	if len(identity) == len(key)+2 && identity[0] == 0x12 && identity[1] == byte(len(key)) {
+		copy(key[:], identity[2:])
+		return key, true
+	}
+	pub, err := crypto.UnmarshalEd25519PublicKeyProto(identity)
+	if err != nil {
+		return key, false
+	}
+	raw, err := pub.Raw()
+	if err != nil || len(raw) != len(key) {
+		return key, false
+	}
+	copy(key[:], raw)
+	return key, true
 }
 
 // accountGrants is what the valid receipts of an account add up to.
@@ -97,9 +130,9 @@ type accountGrants struct {
 
 // receipt is a verified receipt in the form the checks need.
 type receipt struct {
-	// account is the raw identity the receipt is issued to
-	account    string
-	grants     grantSet
+	grants grantSet
+	// account is the account the receipt is issued to
+	account    accountKey
 	issuedAt   uint64
 	validUntil uint64
 }
@@ -113,11 +146,13 @@ type authService struct {
 	now        func() time.Time
 	// verifyHeader is verify, bound once so a check passes it on without allocating
 	verifyHeader func(raw []byte) any
-	accounts     map[string]*accountGrants
-	budgets      map[string]int
+	accounts     map[accountKey]*accountGrants
+	budgets      map[accountKey]int
 	networkId    string
 	exempt       exemptPeers
 	maxPeriod    uint64
+	maxAccounts  int
+	maxBudgets   int
 	mu           sync.RWMutex
 	budgetMu     sync.Mutex
 	enforced     bool
@@ -144,8 +179,12 @@ func (s *authService) Init(a *app.App) (err error) {
 
 	// the checks work from here on: a request may come before Run
 	s.networkId = s.nodeConf.Configuration().NetworkId
-	if s.networkKey, err = crypto.DecodeNetworkId(s.networkId); err != nil {
-		return err
+	// without a network id no receipt verifies. That is a configuration to start with
+	// only while nothing is denied.
+	if s.networkId != "" || s.enforced {
+		if s.networkKey, err = crypto.DecodeNetworkId(s.networkId); err != nil {
+			return err
+		}
 	}
 	s.exempt.nodeConf = s.nodeConf
 	s.nodeConf.ObserveChanges(s.exempt.update)
@@ -203,14 +242,14 @@ func (s *authService) evaluate(ctx context.Context, action Action, refresh bool)
 		st.Allowed = true
 		return st
 	}
-	identity, err := peer.CtxIdentity(ctx)
-	if err != nil || len(identity) == 0 {
+	account, ok := ctxAccount(ctx)
+	if !ok {
 		st.Status = authproto.TokenStatus_TokenMissing
 		return st
 	}
 	now := uint64(s.now().Unix())
 
-	grantUntil, receiptUntil := s.cached(identity, action)
+	grantUntil, receiptUntil := s.cached(account, action)
 	if grantUntil > now && !refresh {
 		return State{ValidUntil: grantUntil, Status: authproto.TokenStatus_TokenValid, Enforced: st.Enforced, Allowed: true}
 	}
@@ -218,36 +257,47 @@ func (s *authService) evaluate(ctx context.Context, action Action, refresh bool)
 	st.Status = authproto.TokenStatus_TokenMissing
 	if rc, sent := s.receiptOf(ctx); sent {
 		switch {
-		case rc == nil || rc.account != string(identity) || rc.issuedAt > now+uint64(clockLeeway/time.Second):
+		case rc == nil || rc.account != account || rc.issuedAt > now+uint64(clockLeeway/time.Second):
 			st.Status = authproto.TokenStatus_TokenInvalid
 		case rc.validUntil <= now:
 			st.Status = authproto.TokenStatus_TokenExpired
 		default:
-			s.remember(identity, rc)
+			s.remember(account, rc)
 			grantUntil = max(grantUntil, rc.grants.end(action.Perm, action.SpaceId))
 			receiptUntil = max(receiptUntil, rc.validUntil)
 		}
 	}
 	switch {
+	case grantUntil > now:
+		st.Status = authproto.TokenStatus_TokenValid
+		st.ValidUntil = grantUntil
+		st.Allowed = true
+	case st.Status == authproto.TokenStatus_TokenInvalid:
+		// the receipt of this connection is bad and nothing else allows the action
 	case receiptUntil > now:
 		// a receipt of the account still runs, on this connection or on another one
 		st.Status = authproto.TokenStatus_TokenValid
 	case receiptUntil != 0 && st.Status == authproto.TokenStatus_TokenMissing:
 		st.Status = authproto.TokenStatus_TokenExpired
 	}
-	if grantUntil > now {
-		st.ValidUntil = grantUntil
-		st.Allowed = true
-	}
 	return st
+}
+
+// ctxAccount returns the account the handshake of the connection behind ctx has proven.
+func ctxAccount(ctx context.Context) (account accountKey, ok bool) {
+	identity, err := peer.CtxIdentity(ctx)
+	if err != nil || len(identity) == 0 {
+		return account, false
+	}
+	return accountKeyOf(identity)
 }
 
 // cached returns what the cache holds for the account: the end of the grant that covers
 // the action and the end of the latest receipt.
-func (s *authService) cached(identity []byte, action Action) (grantUntil, receiptUntil uint64) {
+func (s *authService) cached(account accountKey, action Action) (grantUntil, receiptUntil uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if acc := s.accounts[string(identity)]; acc != nil {
+	if acc := s.accounts[account]; acc != nil {
 		return acc.grants.end(action.Perm, action.SpaceId), acc.receiptUntil
 	}
 	return 0, 0
@@ -277,6 +327,9 @@ func (s *authService) verify(raw []byte) any {
 }
 
 func (s *authService) verifyReceipt(raw []byte) (rc *receipt, err error) {
+	if s.networkKey == nil {
+		return nil, ErrReceiptNetwork
+	}
 	payload, err := verifyReceipt(s.networkKey, s.networkId, raw)
 	if err != nil {
 		return nil, err
@@ -284,8 +337,12 @@ func (s *authService) verifyReceipt(raw []byte) (rc *receipt, err error) {
 	if payload.ValidUntil <= payload.IssuedAt || payload.ValidUntil-payload.IssuedAt > s.maxPeriod+uint64(clockLeeway/time.Second) {
 		return nil, ErrReceiptPeriod
 	}
+	account, ok := accountKeyOf(payload.AccountIdentity)
+	if !ok {
+		return nil, ErrReceiptMalformed
+	}
 	return &receipt{
-		account:    string(payload.AccountIdentity),
+		account:    account,
 		grants:     newGrantSet(payload.Grants, payload.ValidUntil),
 		issuedAt:   payload.IssuedAt,
 		validUntil: payload.ValidUntil,
@@ -294,10 +351,14 @@ func (s *authService) verifyReceipt(raw []byte) (rc *receipt, err error) {
 
 // remember merges a valid receipt into the grants of its account. Per permission and scope
 // the latest end wins, so the order receipts come in does not matter and sending one again
-// extends nothing.
-func (s *authService) remember(identity []byte, rc *receipt) {
+// extends nothing. A receipt without grants has nothing to share with the other connections
+// of the account and is not kept: the cache holds accounts with grants only.
+func (s *authService) remember(account accountKey, rc *receipt) {
+	if rc.grants.empty() {
+		return
+	}
 	s.mu.RLock()
-	acc := s.accounts[string(identity)]
+	acc := s.accounts[account]
 	known := acc != nil && acc.receiptUntil >= rc.validUntil && acc.grants.includes(&rc.grants)
 	s.mu.RUnlock()
 	if known {
@@ -305,9 +366,12 @@ func (s *authService) remember(identity []byte, rc *receipt) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if acc = s.accounts[string(identity)]; acc == nil {
+	if acc = s.accounts[account]; acc == nil {
+		if len(s.accounts) >= s.maxAccounts {
+			return
+		}
 		acc = &accountGrants{}
-		s.accounts[string(identity)] = acc
+		s.accounts[account] = acc
 	}
 	acc.grants.merge(&rc.grants)
 	acc.receiptUntil = max(acc.receiptUntil, rc.validUntil)
@@ -317,11 +381,16 @@ func (s *authService) remember(identity []byte, rc *receipt) {
 func (s *authService) sweep(context.Context) error {
 	now := uint64(s.now().Unix())
 	s.mu.Lock()
-	maps.DeleteFunc(s.accounts, func(_ string, acc *accountGrants) bool { return acc.receiptUntil <= now })
+	maps.DeleteFunc(s.accounts, func(_ accountKey, acc *accountGrants) bool { return acc.receiptUntil <= now })
 	s.mu.Unlock()
 
 	s.budgetMu.Lock()
-	clear(s.budgets)
+	if len(s.budgets) > budgetsKeep {
+		// a cleared map keeps the size of its peak
+		s.budgets = map[accountKey]int{}
+	} else {
+		clear(s.budgets)
+	}
 	s.budgetMu.Unlock()
 	return nil
 }
@@ -333,22 +402,20 @@ func (s *authService) accountCount() float64 {
 }
 
 // spendBudget takes one CheckAuth call from the budget of the caller and reports whether it had one.
-// Exempt peers have no budget to spend.
+// Exempt peers have no budget to spend. Callers without an account share one budget.
 func (s *authService) spendBudget(ctx context.Context) bool {
 	peerId, _ := peer.CtxPeerId(ctx)
 	if s.exempt.contains(peerId) {
 		return true
 	}
-	key := peerId
-	if identity, err := peer.CtxIdentity(ctx); err == nil && len(identity) > 0 {
-		key = string(identity)
-	}
+	account, _ := ctxAccount(ctx)
 	s.budgetMu.Lock()
 	defer s.budgetMu.Unlock()
-	if s.budgets[key] >= checkAuthBudget {
+	spent, known := s.budgets[account]
+	if spent >= checkAuthBudget || (!known && len(s.budgets) >= s.maxBudgets) {
 		return false
 	}
-	s.budgets[key]++
+	s.budgets[account] = spent + 1
 	return true
 }
 

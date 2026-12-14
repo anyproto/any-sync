@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 	"sync"
@@ -305,6 +306,103 @@ func TestAuth_DrainedTreeNodes(t *testing.T) {
 		before := len(fx.exempt.drained)
 		fx.changeConf(t, fx.conf)
 		assert.Len(t, fx.exempt.drained, before)
+	})
+}
+
+// The store retains the configuration in use too: it takes no place among the past ones.
+func TestAuth_DrainedTreeNodes_CurrentInHistory(t *testing.T) {
+	var confs []nodeconf.Configuration
+	for epoch := uint64(1); epoch <= 6; epoch++ {
+		confs = append(confs, nodeconf.Configuration{
+			Id:    "old" + strconv.FormatUint(epoch, 10),
+			Epoch: epoch,
+			Nodes: []nodeconf.Node{{PeerId: "tree" + strconv.FormatUint(epoch, 10), Types: []nodeconf.NodeType{nodeconf.NodeTypeTree}}},
+		})
+	}
+	// the configuration of the fixture, as the store saved it
+	confs = append(confs, nodeconf.Configuration{Id: "conf1", Epoch: 10})
+	fx := newFixture(t, fixtureParams{history: &testHistory{confs: confs}, conf: Config{Enforced: true}})
+
+	assert.False(t, fx.exempt.contains("tree1"), "out of the window")
+	for _, peerId := range []string{"tree2", "tree3", "tree4", "tree5", "tree6"} {
+		assert.True(t, fx.exempt.contains(peerId), peerId)
+	}
+	assert.Len(t, fx.exempt.drained, historyEpochs)
+}
+
+// respell returns other encodings of a marshalled public key.
+func respell(identity []byte) map[string][]byte {
+	return map[string][]byte{
+		"explicit type": append([]byte{0x08, 0x00}, identity...),
+		"unknown field": append(bytes.Clone(identity), 0x7a, 0x04, 'j', 'u', 'n', 'k'),
+	}
+}
+
+// An account is its key, whatever bytes spell it on the connection or in the receipt.
+func TestAuth_AccountSpelling(t *testing.T) {
+	day := testNow - 3600 + 86400
+	fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+	canonical := fx.identity(t, fx.account)
+	raw := fx.receipt(t, allSpaces(day, authproto.Permission_SyncWrite))
+	withReceipt := func(identity, raw []byte) context.Context {
+		ctx := peer.CtxWithIdentity(peer.CtxWithPeerId(context.Background(), clientPeer), identity)
+		return peer.CtxWithHeaders(ctx, map[string][]byte{HeaderSyncReceipt: raw})
+	}
+
+	t.Run("on the connection", func(t *testing.T) {
+		for name, identity := range respell(canonical) {
+			st := fx.Inspect(withReceipt(identity, raw), syncWrite)
+			assert.Equal(t, authproto.TokenStatus_TokenValid, st.Status, name)
+			assert.True(t, st.Allowed, name)
+		}
+		assert.Equal(t, float64(1), fx.accountCount(), "one account, however spelled")
+	})
+	t.Run("in the receipt", func(t *testing.T) {
+		for name, identity := range respell(canonical) {
+			// a cache that knows nothing: the receipt alone decides
+			other := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+			payload, err := (&authproto.ReceiptPayload{
+				Version:         ReceiptVersion,
+				NetworkId:       other.conf.NetworkId,
+				AccountIdentity: identity,
+				IssuedAt:        testNow - 3600,
+				ValidUntil:      day,
+				Grants:          []*authproto.Grant{allSpaces(day, authproto.Permission_SyncWrite)},
+			}).MarshalVT()
+			require.NoError(t, err)
+			spelled := signedRaw(t, other.networkKey, payload, signedBytes(payload))
+			st := other.Inspect(withReceipt(canonical, spelled), syncWrite)
+			assert.Equal(t, authproto.TokenStatus_TokenValid, st.Status, name)
+			assert.True(t, st.Allowed, name)
+
+			stranger := other.identity(t, other.account)
+			st = other.Inspect(withReceipt(stranger, spelled), Action{Perm: authproto.Permission_FileWrite})
+			assert.Equal(t, authproto.TokenStatus_TokenInvalid, st.Status, name+": another account")
+		}
+	})
+	t.Run("an identity that is no key is no account", func(t *testing.T) {
+		st := fx.Inspect(withReceipt([]byte("no key"), raw), syncWrite)
+		assert.Equal(t, authproto.TokenStatus_TokenMissing, st.Status)
+		assert.False(t, st.Allowed)
+	})
+	t.Run("one budget", func(t *testing.T) {
+		handler := rpcHandler{s: fx.authService}
+		req := &authproto.CheckAuthRequest{Perm: authproto.Permission_SyncWrite}
+		require.NoError(t, fx.sweep(context.Background()))
+		spellings := respell(canonical)
+		for i := range checkAuthBudget {
+			identity := canonical
+			if i%2 == 1 {
+				identity = spellings["unknown field"]
+			}
+			_, err := handler.CheckAuth(withReceipt(identity, raw), req)
+			require.NoError(t, err)
+		}
+		_, err := handler.CheckAuth(withReceipt(spellings["explicit type"], raw), req)
+		assert.ErrorIs(t, err, limiterproto.ErrLimitExceeded)
+		fx.budgetMu.Lock()
+		assert.Len(t, fx.budgets, 1)
+		fx.budgetMu.Unlock()
 	})
 }
 
@@ -692,21 +790,146 @@ func TestAuth_CheckAuth(t *testing.T) {
 	})
 }
 
+// The receipt of the connection is bad: other receipts of the account still count for
+// what they allow, and for the rest the verdict names the bad receipt.
+func TestAuth_InvalidReceiptNextToCachedGrants(t *testing.T) {
+	day := testNow - 3600 + 86400
+	fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+	fileWrite := Action{SpaceId: testSpace, Op: "test", Perm: authproto.Permission_FileWrite}
+	require.True(t, fx.IsAllow(fx.conn(t, fx.receipt(t, allSpaces(day, authproto.Permission_FileWrite))), fileWrite))
+
+	bad := fx.conn(t, []byte("garbage"))
+	st := fx.Inspect(bad, fileWrite)
+	assert.Equal(t, authproto.TokenStatus_TokenValid, st.Status)
+	assert.True(t, st.Allowed)
+
+	st = fx.Inspect(bad, syncWrite)
+	assert.Equal(t, authproto.TokenStatus_TokenInvalid, st.Status)
+	assert.False(t, st.Allowed)
+	assert.False(t, fx.IsAllow(bad, syncWrite))
+	assert.Equal(t, float64(1), fx.denied("test", reasonInvalid, true))
+
+	// no receipt on the connection: the account has one that runs and allows no sync write
+	st = fx.Inspect(fx.conn(t, nil), syncWrite)
+	assert.Equal(t, authproto.TokenStatus_TokenValid, st.Status)
+	assert.False(t, st.Allowed)
+}
+
+// The cache holds accounts with grants and never more than its limit.
+func TestAuth_CacheBounds(t *testing.T) {
+	day := testNow - 3600 + 86400
+	fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+	connOf := func(t *testing.T, raw []byte) (ctx context.Context, bare context.Context) {
+		key, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		if raw == nil {
+			raw = fx.issue(t, ReceiptParams{Account: key.GetPublic(), Grants: []*authproto.Grant{allSpaces(day, authproto.Permission_SyncWrite)}, IssuedAt: testNow - 3600, ValidUntil: day})
+		}
+		bare = peer.CtxWithIdentity(peer.CtxWithPeerId(context.Background(), clientPeer), fx.identity(t, key))
+		return peer.CtxWithHeaders(bare, map[string][]byte{HeaderSyncReceipt: raw}), bare
+	}
+
+	t.Run("a receipt without grants is not kept", func(t *testing.T) {
+		ctx := fx.conn(t, fx.receipt(t))
+		st := fx.Inspect(ctx, syncWrite)
+		assert.Equal(t, authproto.TokenStatus_TokenValid, st.Status)
+		assert.False(t, st.Allowed)
+		assert.Zero(t, fx.accountCount())
+		// grants of kinds this version does not know are no grants to it
+		unknown := &authproto.Grant{Perms: []authproto.Permission{authproto.Permission_SyncWrite}, ValidUntil: day}
+		fx.Inspect(fx.conn(t, fx.receipt(t, unknown, allSpaces(day, authproto.Permission(99)), inSpaces(day, authproto.Permission_SyncWrite, ""))), syncWrite)
+		assert.Zero(t, fx.accountCount())
+	})
+	t.Run("past the limit a receipt counts on its own connection", func(t *testing.T) {
+		fx.maxAccounts = 2
+		first, firstBare := connOf(t, nil)
+		second, _ := connOf(t, nil)
+		third, thirdBare := connOf(t, nil)
+		for _, ctx := range []context.Context{first, second, third} {
+			assert.True(t, fx.IsAllow(ctx, syncWrite))
+		}
+		assert.Equal(t, float64(2), fx.accountCount())
+		assert.True(t, fx.IsAllow(firstBare, syncWrite), "a kept account covers its other connections")
+		assert.False(t, fx.IsAllow(thirdBare, syncWrite))
+		assert.True(t, fx.IsAllow(third, syncWrite))
+	})
+	t.Run("budgets", func(t *testing.T) {
+		handler := rpcHandler{s: fx.authService}
+		req := &authproto.CheckAuthRequest{Perm: authproto.Permission_SyncWrite}
+		require.NoError(t, fx.sweep(context.Background()))
+		fx.maxBudgets = 2
+		_, first := connOf(t, nil)
+		_, second := connOf(t, nil)
+		_, third := connOf(t, nil)
+		for _, ctx := range []context.Context{first, second} {
+			_, err := handler.CheckAuth(ctx, req)
+			require.NoError(t, err)
+		}
+		_, err := handler.CheckAuth(third, req)
+		assert.ErrorIs(t, err, limiterproto.ErrLimitExceeded, "no room for another account")
+		_, err = handler.CheckAuth(first, req)
+		assert.NoError(t, err, "an account that has a budget keeps it")
+
+		require.NoError(t, fx.sweep(context.Background()))
+		_, err = handler.CheckAuth(third, req)
+		assert.NoError(t, err)
+	})
+	t.Run("a budget map that grew is not kept", func(t *testing.T) {
+		fx.budgetMu.Lock()
+		for i := range budgetsKeep + 1 {
+			var key accountKey
+			key[0], key[1], key[2] = byte(i), byte(i>>8), 1
+			fx.budgets[key] = 1
+		}
+		grown := fx.budgets
+		fx.budgetMu.Unlock()
+		require.NoError(t, fx.sweep(context.Background()))
+		fx.budgetMu.Lock()
+		assert.Empty(t, fx.budgets)
+		assert.NotEmpty(t, grown, "a new map took its place")
+		fx.budgetMu.Unlock()
+	})
+}
+
 func TestAuth_Init(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{})
 		assert.Equal(t, uint64(86400), fx.maxPeriod)
 		assert.False(t, fx.enforced)
 	})
-	t.Run("a network id that is no key", func(t *testing.T) {
-		svc := New().(*authService)
+	// start runs the service on a configuration with the network id
+	start := func(t *testing.T, networkId string, conf Config) (svc *authService, err error) {
+		svc = New().(*authService)
 		nodeConf := mock_nodeconf.NewMockService(gomock.NewController(t))
 		nodeConf.EXPECT().Name().Return(nodeconf.CName).AnyTimes()
 		nodeConf.EXPECT().Init(gomock.Any()).AnyTimes()
+		nodeConf.EXPECT().Run(gomock.Any()).AnyTimes()
 		nodeConf.EXPECT().Close(gomock.Any()).AnyTimes()
-		nodeConf.EXPECT().Configuration().Return(nodeconf.Configuration{NetworkId: "not a key"}).AnyTimes()
+		nodeConf.EXPECT().ObserveChanges(gomock.Any()).AnyTimes()
+		nodeConf.EXPECT().Configuration().Return(nodeconf.Configuration{NetworkId: networkId}).AnyTimes()
 		a := new(app.App)
-		a.Register(nodeConf).Register(svc)
-		require.Error(t, a.Start(context.Background()))
+		a.Register(&testConfig{conf: conf}).Register(nodeConf).Register(svc)
+		if err = a.Start(context.Background()); err == nil {
+			t.Cleanup(func() { require.NoError(t, a.Close(context.Background())) })
+		}
+		return svc, err
+	}
+	t.Run("a network id that is no key", func(t *testing.T) {
+		_, err := start(t, "not a key", Config{})
+		require.Error(t, err)
+	})
+	t.Run("no network id: nothing verifies, nothing is denied", func(t *testing.T) {
+		svc, err := start(t, "", Config{})
+		require.NoError(t, err)
+		fx := newFixture(t, fixtureParams{})
+		ctx := fx.conn(t, fx.receipt(t, allSpaces(testNow+86400, authproto.Permission_SyncWrite)))
+		st := svc.Inspect(ctx, syncWrite)
+		assert.Equal(t, authproto.TokenStatus_TokenInvalid, st.Status)
+		assert.False(t, st.Allowed)
+		assert.True(t, svc.IsAllow(ctx, syncWrite))
+	})
+	t.Run("no network id and enforcement do not start", func(t *testing.T) {
+		_, err := start(t, "", Config{Enforced: true})
+		require.Error(t, err)
 	})
 }

@@ -197,3 +197,18 @@ func TestGrantSet(t *testing.T) {
 	assert.True(t, set.includes(&first))
 	assert.True(t, set.includes(&longer))
 }
+
+// An empty space id names no space: it gives no right and takes no place.
+func TestGrants_EmptySpaceId(t *testing.T) {
+	set := newGrantSet([]*authproto.Grant{inSpaces(2000, permSync, "", "a")}, 9000)
+	assert.Len(t, set.spaces, 1)
+	assert.Equal(t, uint64(2000), set.end(permSync, "a"))
+	assert.Zero(t, set.end(permSync, ""))
+
+	onlyEmpty := newGrantSet([]*authproto.Grant{inSpaces(2000, permSync, "")}, 9000)
+	assert.True(t, onlyEmpty.empty())
+
+	merged := MergeGrants([]*authproto.Grant{inSpaces(2000, permSync, "", "a"), inSpaces(2000, permSync, "")}, 1000, 9000)
+	require.Len(t, merged, 1)
+	assert.Equal(t, []string{"a"}, merged[0].GetSpaces().SpaceIds)
+}

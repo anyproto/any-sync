@@ -26,6 +26,9 @@ func MergeGrants(grants []*authproto.Grant, now, limit uint64) []*authproto.Gran
 			raiseEnds(all, g.Perms, until)
 		case g.GetSpaces() != nil:
 			for _, spaceId := range g.GetSpaces().SpaceIds {
+				if spaceId == "" {
+					continue
+				}
 				ends := spaces[spaceId]
 				if ends == nil {
 					ends = map[authproto.Permission]uint64{}
@@ -167,7 +170,9 @@ func newGrantSet(grants []*authproto.Grant, limit uint64) (set grantSet) {
 			set.all.raise(ends)
 		case g.GetSpaces() != nil:
 			for _, spaceId := range g.GetSpaces().SpaceIds {
-				set.raiseSpace(spaceId, ends)
+				if spaceId != "" {
+					set.raiseSpace(spaceId, ends)
+				}
 			}
 		}
 	}
@@ -195,6 +200,11 @@ func (s *grantSet) merge(other *grantSet) (changed bool) {
 		}
 	}
 	return changed
+}
+
+// empty reports whether the set holds no right.
+func (s *grantSet) empty() bool {
+	return s.all == permEnds{} && len(s.spaces) == 0
 }
 
 // includes reports whether every right of other lasts at least as long here.

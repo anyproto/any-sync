@@ -51,14 +51,16 @@ func (e *exemptPeers) refresh() {
 // loadHistory adds the tree nodes of the retained configurations. They are older than
 // the ones a change has added since the start.
 func (e *exemptPeers) loadHistory(ctx context.Context, history nodeconf.HistoryStore) {
-	netId := e.nodeConf.Configuration().NetworkId
+	current := e.nodeConf.Configuration()
+	netId := current.NetworkId
 	epochs, err := history.Epochs(ctx, netId)
 	if err != nil {
 		log.Warn("can't read the configuration history", zap.Error(err))
 		return
 	}
-	if len(epochs) > historyEpochs {
-		epochs = epochs[len(epochs)-historyEpochs:]
+	// the store retains the configuration in use too, and it is no past one
+	if len(epochs) > historyEpochs+1 {
+		epochs = epochs[len(epochs)-historyEpochs-1:]
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -66,7 +68,7 @@ func (e *exemptPeers) loadHistory(ctx context.Context, history nodeconf.HistoryS
 	e.drained = nil
 	for _, epoch := range epochs {
 		conf, err := history.GetByEpoch(ctx, netId, epoch)
-		if err != nil {
+		if err != nil || conf.Id == current.Id {
 			continue
 		}
 		e.addDrained(conf)
