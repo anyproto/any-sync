@@ -153,6 +153,8 @@ func newFixture(t *testing.T, p fixtureParams) *fixture {
 	}
 	fx.a.Register(fx.authService)
 	require.NoError(t, fx.a.Start(context.Background()))
+	// the tests sweep by hand: the sweep the service starts with would fall among their calls
+	fx.sweeper.Close()
 	// the metric component needs a whole node; the service counts the same with a bare registry
 	fx.metrics, err = newMetrics(fx.registry, fx.accountCount)
 	require.NoError(t, err)
