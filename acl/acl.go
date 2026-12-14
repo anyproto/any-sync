@@ -142,7 +142,7 @@ func (as *aclService) AddRecord(ctx context.Context, spaceId string, rec *consen
 	}
 
 	checkLimits := func(state *list.AclState) error {
-		// limits that allow no second member let no account and no invite in
+		// limits that allow no second member let no account, no invite and no request to join in
 		if limits.ReadMembers <= 1 && limits.WriteMembers <= 1 && bringsIn(acl.AclState(), state) {
 			return ErrLimitExceed
 		}
@@ -273,15 +273,24 @@ func (as *aclService) Close(ctx context.Context) (err error) {
 	return as.cache.Close()
 }
 
-// bringsIn tells whether the record gave permissions to an account that had none or added an invite
+// bringsIn tells whether the record gave permissions to an account that had none, added an invite or
+// added a request to join
 func bringsIn(before, after *list.AclState) bool {
 	for _, acc := range after.CurrentAccounts() {
 		if !acc.Permissions.NoPermissions() && before.Permissions(acc.PubKey).NoPermissions() {
 			return true
 		}
 	}
-	known := before.InviteIds()
-	return slices.ContainsFunc(after.InviteIds(), func(id string) bool {
-		return !slices.Contains(known, id)
+	knownInvites := before.InviteIds()
+	if slices.ContainsFunc(after.InviteIds(), func(id string) bool {
+		return !slices.Contains(knownInvites, id)
+	}) {
+		return true
+	}
+	knownRequests := before.RequestIds()
+	// JoinRecords fails only when it decrypts
+	joins, _ := after.JoinRecords(false)
+	return slices.ContainsFunc(joins, func(rec list.RequestRecord) bool {
+		return !slices.Contains(knownRequests, rec.RecordId)
 	})
 }

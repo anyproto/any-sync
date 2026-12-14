@@ -125,6 +125,27 @@ func (c *childSpace) expectSent(rec *consensusproto.RawRecord) *consensusproto.R
 	return res
 }
 
+// invite appends an invite of the owner to the log and returns its key
+func (c *childSpace) invite(t *testing.T) crypto.PrivKey {
+	inv, err := c.builder(t, "owner").BuildInvite()
+	require.NoError(t, err)
+	c.log = append(c.log, c.accept(t, inv.InviteRec))
+	return inv.InviteKey
+}
+
+// requestJoin builds the request of the account to join through the invite
+func (c *childSpace) requestJoin(t *testing.T, name string, inviteKey crypto.PrivKey) *consensusproto.RawRecord {
+	rec, err := c.builder(t, name).BuildRequestJoin(list.RequestJoinPayload{InviteKey: inviteKey})
+	require.NoError(t, err)
+	return rec
+}
+
+// pendingJoin appends the request of "outsider" to join to the log and returns its id
+func (c *childSpace) pendingJoin(t *testing.T) string {
+	c.log = append(c.log, c.accept(t, c.requestJoin(t, "outsider", c.invite(t))))
+	return c.log[len(c.log)-1].Id
+}
+
 var (
 	removeMembersAuthority = list.ParentAuthority{RemoveMembers: true}
 	changeOwnerAuthority   = list.ParentAuthority{ChangeOwner: true}
@@ -283,8 +304,8 @@ func TestAclService_AddRecordAfterValid(t *testing.T) {
 	})
 }
 
-// Limits that allow no second member let no account and no invite in, and admit the records that take
-// members away, change the key or change the owner.
+// Limits that allow no second member let no account, no invite and no request to join in, and admit the
+// records that take members away, change the key or change the owner.
 func TestAclService_AddRecordWithLimitsOfOneMember(t *testing.T) {
 	limits := Limits{ReadMembers: 1, WriteMembers: 1}
 
@@ -394,6 +415,47 @@ func TestAclService_AddRecordWithLimitsOfOneMember(t *testing.T) {
 		require.NoError(t, err)
 		_, err = c.AddRecord(ctx, c.spaceId, add, limits)
 		require.ErrorIs(t, err, ErrLimitExceed)
+	})
+
+	t.Run("a request to join through an invite of the child is refused", func(t *testing.T) {
+		c := newChildSpace(t)
+		inviteKey := c.invite(t)
+		c.watch(c.spaceId, c.log...)
+		_, err := c.AddRecord(ctx, c.spaceId, c.requestJoin(t, "outsider", inviteKey), limits)
+		require.ErrorIs(t, err, ErrLimitExceed)
+	})
+
+	t.Run("a request to leave is admitted next to a pending request to join", func(t *testing.T) {
+		c := newChildSpace(t)
+		c.pendingJoin(t)
+		c.watch(c.spaceId, c.log...)
+		rec, err := c.builder(t, "member").BuildRequestRemove()
+		require.NoError(t, err)
+		c.expectSent(rec)
+		_, err = c.AddRecord(ctx, c.spaceId, rec, limits)
+		require.NoError(t, err)
+	})
+
+	t.Run("a decline of a request to join is admitted", func(t *testing.T) {
+		c := newChildSpace(t)
+		requestId := c.pendingJoin(t)
+		c.watch(c.spaceId, c.log...)
+		rec, err := c.builder(t, "owner").BuildRequestDecline(requestId)
+		require.NoError(t, err)
+		c.expectSent(rec)
+		_, err = c.AddRecord(ctx, c.spaceId, rec, limits)
+		require.NoError(t, err)
+	})
+
+	t.Run("a cancel of a request to join is admitted", func(t *testing.T) {
+		c := newChildSpace(t)
+		requestId := c.pendingJoin(t)
+		c.watch(c.spaceId, c.log...)
+		rec, err := c.builder(t, "outsider").BuildRequestCancel(requestId)
+		require.NoError(t, err)
+		c.expectSent(rec)
+		_, err = c.AddRecord(ctx, c.spaceId, rec, limits)
+		require.NoError(t, err)
 	})
 }
 
