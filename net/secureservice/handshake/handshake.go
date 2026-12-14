@@ -5,10 +5,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
-
-	"golang.org/x/exp/slices"
 
 	"github.com/anyproto/any-sync/net/secureservice/handshake/handshakeproto"
 )

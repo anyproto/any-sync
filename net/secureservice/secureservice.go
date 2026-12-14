@@ -63,7 +63,8 @@ type SecureService interface {
 	HandshakeInbound(ctx context.Context, conn io.ReadWriteCloser, remotePeerId string) (cctx context.Context, err error)
 	TlsConfig(serverName string) (*tls.Config, <-chan crypto.PubKey, error)
 	// SetHeaderProvider sets the source of the proto-handshake headers that connections
-	// to the peers of the network configuration send. No other peer gets headers.
+	// to the peers of the network configuration send, the ones already open included.
+	// No other peer gets headers. A provider that replaces another goes on from its generations.
 	SetHeaderProvider(hp peer.HeaderProvider)
 	app.Component
 }
@@ -233,8 +234,8 @@ func (s *secureService) HandshakeOutbound(ctx context.Context, conn io.ReadWrite
 	cctx = peer.CtxWithClientVersion(cctx, res.ClientVersion)
 	cctx = peer.CtxWithProtoVersion(cctx, res.ProtoVersion)
 	// only the peers of the network configuration get headers: a p2p peer never sees them
-	if hp := s.headerProvider.Load(); hp != nil && len(confTypes) > 0 {
-		cctx = peer.CtxWithHeaderProvider(cctx, *hp)
+	if len(confTypes) > 0 {
+		cctx = peer.CtxWithHeaderProvider(cctx, currentHeaderProvider{s: s})
 	}
 	return cctx, nil
 }
@@ -259,4 +260,18 @@ func (s *secureService) sniServerName(serverName string) string {
 		return ""
 	}
 	return serverName
+}
+
+// currentHeaderProvider hands out the headers of the provider that is set when a
+// connection asks, so a provider set after the dial still reaches the connection.
+type currentHeaderProvider struct {
+	s *secureService
+}
+
+func (p currentHeaderProvider) ProtoHeaders(peerId string) (headers map[string][]byte, gen uint64) {
+	hp := p.s.headerProvider.Load()
+	if hp == nil {
+		return nil, 0
+	}
+	return (*hp).ProtoHeaders(peerId)
 }

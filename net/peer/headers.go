@@ -26,11 +26,8 @@ type Headers struct {
 	values map[string][]byte
 	memo   sync.Map
 	gen    uint64
-}
-
-type headerMemo struct {
-	val  any
-	once sync.Once
+	// order places the set among the sets of its connection
+	order uint64
 }
 
 // Get returns the value of a header. The caller must not change it.
@@ -56,12 +53,20 @@ func (h *Headers) Memo(key string, compute func(val []byte) any) any {
 	if h == nil {
 		return compute(nil)
 	}
-	entry, _ := h.memo.LoadOrStore(key, &headerMemo{})
+	entry, ok := h.memo.Load(key)
+	if !ok {
+		entry, _ = h.memo.LoadOrStore(key, &headerMemo{})
+	}
 	m := entry.(*headerMemo)
 	m.once.Do(func() {
 		m.val = compute(h.values[key])
 	})
 	return m.val
+}
+
+type headerMemo struct {
+	val  any
+	once sync.Once
 }
 
 // PeerHeaders holds the latest headers a peer has sent on one connection.
@@ -77,6 +82,16 @@ func NewPeerHeaders() *PeerHeaders {
 // Store replaces the held set with a copy of headers. An empty set changes nothing:
 // a handshake without headers repeats the generation the peer has sent before.
 func (h *PeerHeaders) Store(headers map[string][]byte) {
+	h.store(headers, 0, false)
+}
+
+// StoreOrdered is Store for sets that can arrive out of order: a set whose order is
+// below the order of the held one is dropped.
+func (h *PeerHeaders) StoreOrdered(headers map[string][]byte, order uint64) {
+	h.store(headers, order, true)
+}
+
+func (h *PeerHeaders) store(headers map[string][]byte, order uint64, ordered bool) {
 	if len(headers) == 0 {
 		return
 	}
@@ -84,7 +99,21 @@ func (h *PeerHeaders) Store(headers map[string][]byte) {
 	for k, v := range headers {
 		values[k] = slices.Clone(v)
 	}
-	h.cur.Store(&Headers{values: values, gen: headersGen.Add(1)})
+	set := &Headers{values: values, gen: headersGen.Add(1), order: order}
+	for {
+		cur := h.cur.Load()
+		if cur != nil {
+			switch {
+			case !ordered:
+				set.order = cur.order
+			case cur.order > order:
+				return
+			}
+		}
+		if h.cur.CompareAndSwap(cur, set) {
+			return
+		}
+	}
 }
 
 // Load returns the held set, nil if the peer has sent none.

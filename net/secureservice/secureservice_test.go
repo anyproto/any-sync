@@ -314,9 +314,20 @@ func TestHandshakeOutbound_HeaderProvider(t *testing.T) {
 	}
 	networkPeer := []nodeconf.NodeType{nodeconf.NodeTypeTree}
 
+	headersOf := func(ctx context.Context) (headers map[string][]byte, gen uint64) {
+		hp := peer.CtxHeaderProvider(ctx)
+		if hp == nil {
+			return nil, 0
+		}
+		return hp.ProtoHeaders("peer")
+	}
+	expected, expectedGen := testHeaderProvider{}.ProtoHeaders("peer")
+
 	t.Run("a peer of the network configuration", func(t *testing.T) {
 		dialCtx, acceptCtx := handshakePair(t, networkPeer, testHeaderProvider{})
-		assert.Equal(t, testHeaderProvider{}, peer.CtxHeaderProvider(dialCtx))
+		headers, gen := headersOf(dialCtx)
+		assert.Equal(t, expected, headers)
+		assert.Equal(t, expectedGen, gen)
 		assert.Nil(t, peer.CtxHeaderProvider(acceptCtx))
 	})
 	t.Run("any other peer", func(t *testing.T) {
@@ -326,6 +337,35 @@ func TestHandshakeOutbound_HeaderProvider(t *testing.T) {
 	})
 	t.Run("no provider", func(t *testing.T) {
 		dialCtx, _ := handshakePair(t, networkPeer, nil)
-		assert.Nil(t, peer.CtxHeaderProvider(dialCtx))
+		headers, gen := headersOf(dialCtx)
+		assert.Empty(t, headers)
+		assert.Zero(t, gen)
 	})
+}
+
+// A provider set after the dial reaches the connection, and one taken away stops.
+func TestSetHeaderProvider_AfterDial(t *testing.T) {
+	nc := testnodeconf.GenNodeConfig(2)
+	acceptor := newFixture(t, nc, nc.GetAccountService(0), 0, nil)
+	defer acceptor.Finish(t)
+	dialer := newFixture(t, nc, nc.GetAccountService(1), 0, nil)
+	defer dialer.Finish(t)
+
+	sc, cc := net.Pipe()
+	go func() { _, _ = acceptor.SecureInbound(ctx, sc) }()
+	dialCtx, err := dialer.SecureOutbound(ctx, cc, "")
+	require.NoError(t, err)
+	hp := peer.CtxHeaderProvider(dialCtx)
+	require.NotNil(t, hp)
+	_, gen := hp.ProtoHeaders("peer")
+	require.Zero(t, gen)
+
+	dialer.SetHeaderProvider(testHeaderProvider{})
+	headers, gen := hp.ProtoHeaders("peer")
+	assert.Equal(t, uint64(1), gen)
+	assert.Equal(t, map[string][]byte{"header": []byte("value")}, headers)
+
+	dialer.SetHeaderProvider(nil)
+	_, gen = hp.ProtoHeaders("peer")
+	assert.Zero(t, gen)
 }
