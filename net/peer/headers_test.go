@@ -643,7 +643,8 @@ func TestPeer_NewGenerationDuringDelivery(t *testing.T) {
 		_, err := fx.AcquireDrpcConn(ctx)
 		waited <- err
 	}()
-	remote.hold.Store(nil)
+	// the second caller has seen v2 while v1 is on its way
+	require.Eventually(t, func() bool { return provider.asks() == 3 }, time.Second, time.Millisecond)
 	close(hold)
 	require.NoError(t, <-delivered)
 	require.NoError(t, <-waited)
