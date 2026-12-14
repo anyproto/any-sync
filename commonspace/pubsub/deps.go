@@ -50,13 +50,21 @@ type Relay interface {
 // StatusHandler observes Status frames received from serving peers (rejections).
 type StatusHandler func(peerId string, status *pubsubproto.Status)
 
+// PublishGate decides whether the peer behind ctx may publish to a space. A refused
+// message is not relayed and its publisher gets ErrGrantRequired; subscriptions stay.
+type PublishGate interface {
+	AllowPublish(ctx context.Context, spaceId string) bool
+}
+
 // Deps carries the pluggable pieces wired by the node or client host.
 type Deps struct {
 	Membership MembershipChecker
 	Crypto     Crypto
 	Peers      PeerProvider // client side; may be nil on nodes
 	Relay      Relay        // node side; nil on clients
-	OnStatus   StatusHandler
+	// PublishGate, if set on a node, decides whether a client may publish to a space.
+	PublishGate PublishGate
+	OnStatus    StatusHandler
 	// Metric, if set, registers the private pool's prometheus metrics so a node
 	// relaying at scale is observable. Optional.
 	Metric metric.Metric

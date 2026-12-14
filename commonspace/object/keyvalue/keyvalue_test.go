@@ -16,7 +16,9 @@ import (
 	"time"
 
 	anystore "github.com/anyproto/any-store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
@@ -27,6 +29,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -148,6 +152,45 @@ func TestKeyValueService(t *testing.T) {
 // poisons only itself: the rest of the batch still applies and the call
 // succeeds. Otherwise one bad element wedges every subsequent pull at the same
 // deterministic point, since the stream order is stable.
+func TestKeyValueService_WriteGate(t *testing.T) {
+	// exchange syncs the client with the server and waits until the server is done with it
+	exchange := func(t *testing.T, fxClient, fxServer *fixture, serverPeer peer.Peer) {
+		require.NoError(t, fxClient.SyncWithPeer(serverPeer))
+		fxClient.limiter.Close(ctx)
+		require.Eventually(t, func() bool { return fxServer.ts.handled.Load() == 1 }, 5*time.Second, time.Millisecond)
+	}
+	gated := func(t *testing.T, fxServer *fixture) *mock_syncdeps.MockWriteGate {
+		gate := mock_syncdeps.NewMockWriteGate(gomock.NewController(t))
+		fxServer.writeGate = gate
+		return gate
+	}
+	t.Run("the values of an allowed peer are stored", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		gated(t, fxServer).EXPECT().AllowPeerWrite(gomock.Any(), fxServer.spaceId, syncdeps.WriteStoreElements).Return(true)
+		fxClient.add(t, "key1", []byte("value1"))
+		fxServer.add(t, "key2", []byte("value2"))
+		exchange(t, fxClient, fxServer, serverPeer)
+		assert.True(t, fxClient.check(t, "key2", []byte("value2")))
+		assert.True(t, fxServer.check(t, "key1", []byte("value1")))
+	})
+	t.Run("a refused peer reads and its values are left out", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		gated(t, fxServer).EXPECT().AllowPeerWrite(gomock.Any(), fxServer.spaceId, syncdeps.WriteStoreElements).Return(false)
+		fxClient.add(t, "key1", []byte("value1"))
+		fxServer.add(t, "key2", []byte("value2"))
+		exchange(t, fxClient, fxServer, serverPeer)
+		assert.True(t, fxClient.check(t, "key2", []byte("value2")))
+		assert.False(t, fxServer.check(t, "key1", []byte("value1")))
+	})
+	t.Run("a peer that only reads is not asked about", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		gated(t, fxServer)
+		fxServer.add(t, "key2", []byte("value2"))
+		exchange(t, fxClient, fxServer, serverPeer)
+		assert.True(t, fxClient.check(t, "key2", []byte("value2")))
+	})
+}
+
 func TestSetRawSkipsInvalidValues(t *testing.T) {
 	fxClient, fxServer, _ := prepareFixtures(t)
 	for _, k := range []string{"good1", "poisoned", "good2"} {
@@ -406,6 +449,8 @@ type testServer struct {
 	mu             sync.Mutex
 	sent           []string // KeyPeerIds the server streamed back, in send order
 	failTerminator bool
+	// handled counts the finished store exchanges
+	handled atomic.Int32
 }
 
 // setFailTerminator makes the server's terminator send fail, simulating a
@@ -428,6 +473,7 @@ func (t *testServer) StoreDiff(ctx context.Context, req *spacesyncproto.StoreDif
 }
 
 func (t *testServer) StoreElements(stream spacesyncproto.DRPCSpaceSync_StoreElementsStream) error {
+	defer t.handled.Add(1)
 	msg, err := stream.Recv()
 	require.NoError(t.t, err)
 	require.NotEmpty(t.t, msg.SpaceId)

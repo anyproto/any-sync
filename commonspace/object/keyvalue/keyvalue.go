@@ -24,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/util/cidutil"
@@ -48,6 +49,8 @@ type keyValueService struct {
 	limiter       *concurrentLimiter
 	defaultStore  keyvaluestorage.Storage
 	clientFactory spacesyncproto.ClientFactory
+	// writeGate is nil where every peer may write
+	writeGate syncdeps.WriteGate
 }
 
 func New() kvinterfaces.KeyValueService {
@@ -195,6 +198,10 @@ func (k *keyValueService) HandleStoreElementsRequest(ctx context.Context, stream
 	if sendErr == nil {
 		sendErr = stream.Send(&spacesyncproto.StoreKeyValue{})
 	}
+	// a peer that may not write still gets everything it asked for: only its values are left out
+	if k.writeGate != nil && len(messagesToSave) > 0 && !k.writeGate.AllowPeerWrite(ctx, k.spaceId, syncdeps.WriteStoreElements) {
+		return sendErr
+	}
 	// Persist the peer's pushed values regardless of any send error above: they
 	// were already received and are independent of streaming our response.
 	if err = k.defaultStore.SetRaw(ctx, messagesToSave...); err != nil {
@@ -249,6 +256,7 @@ func (k *keyValueService) Init(a *app.App) (err error) {
 	aclList := a.MustComponent(syncacl.CName).(list.AclList)
 	spaceStorage := a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage)
 	syncService := a.MustComponent(sync.CName).(sync.SyncService)
+	k.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
 	k.storageId, err = storageIdFromSpace(k.spaceId)
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 	"storj.io/drpc"
@@ -20,6 +21,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/anyproto/any-sync/testutil/accounttest"
@@ -154,6 +157,34 @@ func TestSyncService(t *testing.T) {
 	})
 }
 
+func TestSyncService_WriteGate(t *testing.T) {
+	peerCtx := peer.CtxWithPeerId(ctx, "peerId")
+	t.Run("an allowed head update is handled", func(t *testing.T) {
+		f := newGatedFixture(t)
+		f.syncHandler.headUpdateExist = true
+		f.writeGate.EXPECT().AllowPeerWrite(peerCtx, "spaceId", syncdeps.WriteHeadUpdate).Return(true)
+		headUpdate := &testMessage{objectId: "objectId"}
+		require.NoError(t, f.HandleMessage(peerCtx, headUpdate))
+		f.Close(t)
+		assert.Equal(t, []*testMessage{headUpdate}, f.syncHandler.headUpdates)
+	})
+	t.Run("a refused head update is dropped, the next one is asked about again", func(t *testing.T) {
+		f := newGatedFixture(t)
+		f.syncHandler.headUpdateExist = true
+		gomock.InOrder(
+			f.writeGate.EXPECT().AllowPeerWrite(peerCtx, "spaceId", syncdeps.WriteHeadUpdate).Return(false),
+			f.writeGate.EXPECT().AllowPeerWrite(peerCtx, "spaceId", syncdeps.WriteHeadUpdate).Return(true),
+		)
+		// one object: the two updates are handled in the order they came
+		refused := &testMessage{objectId: "objectId", objectType: spacesyncproto.ObjectType_Acl}
+		allowed := &testMessage{objectId: "objectId"}
+		require.NoError(t, f.HandleMessage(peerCtx, refused))
+		require.NoError(t, f.HandleMessage(peerCtx, allowed))
+		f.Close(t)
+		assert.Equal(t, []*testMessage{allowed}, f.syncHandler.headUpdates)
+	})
+}
+
 type fixture struct {
 	*syncService
 	a           *app.App
@@ -161,6 +192,7 @@ type fixture struct {
 	syncHandler *testSyncHandler
 	spaceState  *spacestate.SpaceState
 	peerManager *mock_peermanager.MockPeerManager
+	writeGate   *mock_syncdeps.MockWriteGate
 	syncQueues  syncqueues.SyncQueues
 	ctrl        *gomock.Controller
 }
@@ -171,9 +203,23 @@ func (fx *fixture) Close(t *testing.T) {
 }
 
 func newFixture(t *testing.T) *fixture {
+	return newFixtureGated(t, false)
+}
+
+// newGatedFixture is a fixture with a write gate in the app.
+func newGatedFixture(t *testing.T) *fixture {
+	return newFixtureGated(t, true)
+}
+
+func newFixtureGated(t *testing.T, gated bool) *fixture {
 	f := &fixture{}
 	f.a = &app.App{}
 	f.ctrl = gomock.NewController(t)
+	if gated {
+		f.writeGate = mock_syncdeps.NewMockWriteGate(f.ctrl)
+		anymock.ExpectComp(f.writeGate.EXPECT(), syncdeps.CNameWriteGate)
+		f.a.Register(f.writeGate)
+	}
 	f.nodeConf = mock_nodeconf.NewMockService(f.ctrl)
 	f.syncHandler = &testSyncHandler{
 		toReceiveData: map[string][]*testResponse{},
@@ -208,6 +254,7 @@ type testSyncHandler struct {
 	collector       *testResponseCollector
 	returnRequest   syncdeps.Request
 	headUpdate      *testMessage
+	headUpdates     []*testMessage
 }
 
 func (m *testSyncHandler) Run(ctx context.Context) (err error) {
@@ -259,6 +306,7 @@ func (m *testSyncHandler) HandleHeadUpdate(ctx context.Context, headUpdate drpc.
 	m.collector.Lock()
 	defer m.collector.Unlock()
 	m.headUpdate = headUpdate.(*testMessage)
+	m.headUpdates = append(m.headUpdates, m.headUpdate)
 	return m.returnRequest, nil
 }
 

@@ -38,6 +38,8 @@ type objectSync struct {
 	status     syncstatus.StatusUpdater
 	keyValue   kvinterfaces.KeyValueService
 	pullFilter treesyncer.PullFilter
+	// writeGate is nil where every peer may write
+	writeGate syncdeps.WriteGate
 }
 
 func New() syncdeps.SyncHandler {
@@ -52,6 +54,7 @@ func (o *objectSync) Init(a *app.App) (err error) {
 	o.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
 	// optional extension of the registered tree syncer
 	o.pullFilter, _ = a.Component(treesyncer.CName).(treesyncer.PullFilter)
+	o.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
 	return
 }
 
@@ -147,6 +150,14 @@ func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request,
 	if err != nil {
 		return err
 	}
+	// every request to a peer goes through here, and what comes back is the peer's write.
+	// ctx may be a worker's; the connection holds the account and the headers of the peer.
+	allowed := func() bool {
+		return o.writeGate == nil || o.writeGate.AllowPeerWrite(pr.Context(), o.spaceId, syncdeps.WritePull)
+	}
+	if !allowed() {
+		return syncdeps.ErrPeerWriteDenied
+	}
 	err = pr.DoDrpc(ctx, func(conn drpc.Conn) error {
 		cl := spacesyncproto.NewDRPCSpaceSyncClient(conn)
 		res, err := rq.Proto()
@@ -161,6 +172,9 @@ func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request,
 		if err != nil {
 			return err
 		}
+		if o.writeGate != nil {
+			return receive(gatedStream{Stream: stream, allowed: allowed})
+		}
 		return receive(stream)
 	})
 	if err != nil {
@@ -168,4 +182,21 @@ func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request,
 		return
 	}
 	return
+}
+
+// gatedStream asks again for every message of a response, before the receiver applies it:
+// a long response does not outlive the right to write.
+type gatedStream struct {
+	drpc.Stream
+	allowed func() bool
+}
+
+func (s gatedStream) MsgRecv(msg drpc.Message, enc drpc.Encoding) error {
+	if err := s.Stream.MsgRecv(msg, enc); err != nil {
+		return err
+	}
+	if !s.allowed() {
+		return syncdeps.ErrPeerWriteDenied
+	}
+	return nil
 }

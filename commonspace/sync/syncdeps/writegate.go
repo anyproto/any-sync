@@ -1,0 +1,35 @@
+package syncdeps
+
+import (
+	"context"
+	"errors"
+
+	"github.com/anyproto/any-sync/app"
+)
+
+// CNameWriteGate is the name the sync components look a WriteGate up by.
+const CNameWriteGate = "common.sync.writegate"
+
+// The writes a peer makes to a space, as a WriteGate is told of them.
+const (
+	// WriteHeadUpdate is a head update the peer sent: tree changes, acl records, key-value values.
+	WriteHeadUpdate = "headUpdate"
+	// WritePull is a request for the peer's changes and every batch of its response.
+	WritePull = "pull"
+	// WriteStoreElements is the key-value values the peer uploads in a store exchange.
+	WriteStoreElements = "storeElements"
+)
+
+// ErrPeerWriteDenied is returned instead of pulling from a peer a WriteGate refuses.
+var ErrPeerWriteDenied = errors.New("peer is not allowed to write to the space")
+
+// WriteGate decides whether a peer may write to a space. A node registers one in its
+// root app; without one every write goes through. A refused write is dropped and the
+// connection, the stream and everything the peer reads stay as they are.
+type WriteGate interface {
+	app.Component
+	// AllowPeerWrite reports whether the peer behind peerCtx may make the write op to the
+	// space. peerCtx is the context of the peer's connection: it carries the peer id, the
+	// account and the headers the peer has sent. It is called for every write, so it must be cheap.
+	AllowPeerWrite(peerCtx context.Context, spaceId, op string) bool
+}

@@ -2,12 +2,17 @@ package objectsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"google.golang.org/protobuf/proto"
+	"io"
+	"sync/atomic"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
+	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/kvinterfaces"
@@ -18,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
 	"github.com/anyproto/any-sync/commonspace/objectmanager/mock_objectmanager"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
@@ -25,6 +31,7 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/pool/mock_pool"
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/net/secureservice"
 	"github.com/anyproto/any-sync/testutil/anymock"
 )
@@ -238,9 +245,110 @@ func TestObjectSync_ApplyRequest(t *testing.T) {
 	})
 }
 
+func TestObjectSync_SendStreamRequest_WriteGate(t *testing.T) {
+	rq := synctree.NewRequest("peerId", "spaceId", "objectId", nil, nil, nil)
+	// receiver counts the messages it takes from a response
+	receiver := func(received *int) func(stream drpc.Stream) error {
+		return func(stream drpc.Stream) error {
+			for {
+				err := stream.MsgRecv(&spacesyncproto.ObjectSyncMessage{}, nil)
+				if errors.Is(err, io.EOF) {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				*received++
+			}
+		}
+	}
+	t.Run("no gate", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.close(t)
+		pr, _ := pullPeer(t, 3)
+		fx.pool.EXPECT().GetOneOf(ctx, []string{"peerId"}).Return(pr, nil)
+		var received int
+		require.NoError(t, fx.SendStreamRequest(ctx, rq, receiver(&received)))
+		assert.Equal(t, 3, received)
+	})
+	t.Run("an allowed peer is asked about before the request and for every message", func(t *testing.T) {
+		fx := newGatedFixture(t)
+		defer fx.close(t)
+		pr, server := pullPeer(t, 3)
+		fx.pool.EXPECT().GetOneOf(ctx, []string{"peerId"}).Return(pr, nil)
+		// the context of the connection, not the caller's
+		fx.writeGate.EXPECT().AllowPeerWrite(pr.Context(), "spaceId", syncdeps.WritePull).Return(true).Times(4)
+		var received int
+		require.NoError(t, fx.SendStreamRequest(ctx, rq, receiver(&received)))
+		assert.Equal(t, 3, received)
+		assert.Equal(t, int32(1), server.requests.Load())
+	})
+	t.Run("a refused peer gets no request", func(t *testing.T) {
+		fx := newGatedFixture(t)
+		defer fx.close(t)
+		pr, server := pullPeer(t, 3)
+		fx.pool.EXPECT().GetOneOf(ctx, []string{"peerId"}).Return(pr, nil)
+		fx.writeGate.EXPECT().AllowPeerWrite(pr.Context(), "spaceId", syncdeps.WritePull).Return(false)
+		var received int
+		err := fx.SendStreamRequest(ctx, rq, receiver(&received))
+		require.ErrorIs(t, err, syncdeps.ErrPeerWriteDenied)
+		assert.Zero(t, received)
+		assert.Zero(t, server.requests.Load())
+	})
+	t.Run("a peer refused in the middle of a response gives no more of it", func(t *testing.T) {
+		fx := newGatedFixture(t)
+		defer fx.close(t)
+		pr, _ := pullPeer(t, 3)
+		fx.pool.EXPECT().GetOneOf(ctx, []string{"peerId"}).Return(pr, nil)
+		gomock.InOrder(
+			fx.writeGate.EXPECT().AllowPeerWrite(pr.Context(), "spaceId", syncdeps.WritePull).Return(true).Times(2),
+			fx.writeGate.EXPECT().AllowPeerWrite(pr.Context(), "spaceId", syncdeps.WritePull).Return(false),
+		)
+		var received int
+		err := fx.SendStreamRequest(ctx, rq, receiver(&received))
+		require.ErrorIs(t, err, syncdeps.ErrPeerWriteDenied)
+		assert.Equal(t, 1, received)
+	})
+}
+
+// pullServer answers every object sync request with a number of messages.
+type pullServer struct {
+	spacesyncproto.DRPCSpaceSyncUnimplementedServer
+	messages int
+	requests atomic.Int32
+}
+
+func (s *pullServer) ObjectSyncRequestStream(_ *spacesyncproto.ObjectSyncMessage, stream spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
+	s.requests.Add(1)
+	for range s.messages {
+		if err := stream.Send(&spacesyncproto.ObjectSyncMessage{ObjectId: "objectId"}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pullPeer returns the peer "peerId" and the server that answers its requests.
+func pullPeer(t *testing.T, messages int) (pr peer.Peer, server *pullServer) {
+	server = &pullServer{messages: messages}
+	ts := rpctest.NewTestServer()
+	require.NoError(t, spacesyncproto.DRPCRegisterSpaceSync(ts, server))
+	local, remote := rpctest.MultiConnPair("peerId", "localId")
+	pr, err := peer.NewPeer(local, rpctest.NewTestServer())
+	require.NoError(t, err)
+	remotePeer, err := peer.NewPeer(remote, ts)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = remotePeer.Close()
+	})
+	return pr, server
+}
+
 type fixture struct {
 	*objectSync
 	objectManager *mock_objectmanager.MockObjectManager
+	writeGate     *mock_syncdeps.MockWriteGate
 	keyValue      *mock_kvinterfaces.MockKeyValueService
 	pool          *mock_pool.MockService
 	a             *app.App
@@ -249,6 +357,11 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	return newFixtureWithPullFilter(t, nil)
+}
+
+// newGatedFixture is a fixture with a write gate in the app.
+func newGatedFixture(t *testing.T) *fixture {
+	return newFixtureWith(t, nil, true)
 }
 
 // filteringTreeSyncer is a minimal TreeSyncer that also implements the
@@ -273,10 +386,19 @@ func (f *filteringTreeSyncer) ShouldPull(ctx context.Context, objectId string, r
 }
 
 func newFixtureWithPullFilter(t *testing.T, shouldPull func(ctx context.Context, objectId string, rootChange *treechangeproto.RawTreeChangeWithId, heads []string) bool) *fixture {
+	return newFixtureWith(t, shouldPull, false)
+}
+
+func newFixtureWith(t *testing.T, shouldPull func(ctx context.Context, objectId string, rootChange *treechangeproto.RawTreeChangeWithId, heads []string) bool, gated bool) *fixture {
 	fx := &fixture{
 		a: &app.App{},
 	}
 	fx.ctrl = gomock.NewController(t)
+	if gated {
+		fx.writeGate = mock_syncdeps.NewMockWriteGate(fx.ctrl)
+		anymock.ExpectComp(fx.writeGate.EXPECT(), syncdeps.CNameWriteGate)
+		fx.a.Register(fx.writeGate)
+	}
 	fx.objectManager = mock_objectmanager.NewMockObjectManager(fx.ctrl)
 	fx.pool = mock_pool.NewMockService(fx.ctrl)
 	fx.keyValue = mock_kvinterfaces.NewMockKeyValueService(fx.ctrl)

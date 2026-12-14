@@ -682,6 +682,10 @@ func (s *service) relayPublish(ctx context.Context, peerId string, p *pubsubprot
 			return
 		}
 	}
+	if s.deps.PublishGate != nil && !s.deps.PublishGate.AllowPublish(ctx, p.SpaceId) {
+		s.sendPubStatus(ctx, peerId, p, pubsubproto.ErrCodes_GrantRequired)
+		return
+	}
 	if !s.rate.allow(peerId) {
 		s.sendPubStatus(ctx, peerId, p, pubsubproto.ErrCodes_RateLimited)
 		return

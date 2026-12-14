@@ -41,6 +41,8 @@ type syncService struct {
 	peerManager  peermanager.PeerManager
 	nodeConf     nodeconf.NodeConf
 	handler      syncdeps.SyncHandler
+	// writeGate is nil where every peer may write
+	writeGate    syncdeps.WriteGate
 	spaceId      string
 	metric       *syncMetric
 	commonMetric metric.Metric
@@ -69,6 +71,7 @@ func (s *syncService) Init(a *app.App) (err error) {
 	s.metric = &syncMetric{}
 	s.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
 	s.handler = a.MustComponent(syncdeps.CName).(syncdeps.SyncHandler)
+	s.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
 	s.receiveQueue = multiqueue.New[msgCtx](s.handleIncomingMessage, s.metric, syncdeps.MsgTypeIncoming, 100)
 	s.peerManager = a.MustComponent(peermanager.CName).(peermanager.PeerManager)
 	s.commonMetric, _ = a.Component(metric.CName).(metric.Metric)
@@ -99,6 +102,10 @@ func (s *syncService) BroadcastMessage(ctx context.Context, msg drpc.Message) er
 }
 
 func (s *syncService) handleIncomingMessage(msg msgCtx) {
+	// asked when the update is applied, not when it is queued: the answer may change in between
+	if s.writeGate != nil && !s.writeGate.AllowPeerWrite(msg.ctx, s.spaceId, syncdeps.WriteHeadUpdate) {
+		return
+	}
 	req, err := s.handler.HandleHeadUpdate(msg.ctx, msg.Sizeable)
 	if err != nil {
 		log.Error("failed to handle head update", zap.Error(err))
