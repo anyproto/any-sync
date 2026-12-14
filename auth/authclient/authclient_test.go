@@ -550,7 +550,7 @@ func TestClient_Renewal(t *testing.T) {
 		assert.Equal(t, 2, fx.source.called())
 	})
 
-	t.Run("a receipt that has ended is not asked for in a loop", func(t *testing.T) {
+	t.Run("a receipt that has ended is asked for at a growing pause", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{})
 		end := testStart.Add(time.Minute)
 		answer(t, fx, time.Minute, allSpaces(end, syncWrite))
@@ -558,11 +558,150 @@ func TestClient_Renewal(t *testing.T) {
 		fx.clock.add(30 * time.Second)
 		answer(t, fx, 30*time.Second, allSpaces(end, syncWrite))
 		require.Equal(t, 30*time.Second, fx.stepAfter(0), "at the end")
-		// the coordinator is a second behind and signs up to the same end, twice
-		raw := fx.issue(t, end.Add(-time.Second), end, allSpaces(end, syncWrite))
+		// the coordinator answers from its cache, then is stuck with the receipt
+		var pauses []time.Duration
+		for next := 30 * time.Second; next < renewFloor; {
+			next = fx.stepAfter(next)
+			pauses = append(pauses, next)
+			require.Less(t, len(pauses), 20)
+		}
+		assert.Equal(t, []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, renewFloor}, pauses,
+			"no sooner than the receipt is old")
+		assert.False(t, fx.canSync(testSpace))
+	})
+
+	t.Run("receipts signed with no time left are not asked for in a loop", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		for range 3 {
+			answer(t, fx, 0, allSpaces(testStart.Add(time.Hour), syncWrite))
+			assert.Equal(t, renewFloor, fx.stepAfter(0))
+			assert.False(t, fx.canSync(testSpace))
+			fx.clock.add(renewFloor)
+		}
+	})
+
+	t.Run("a receipt of the same second tells nothing of the end", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		const life = 10 * time.Minute
+		answer(t, fx, life)
+		fx.stepAfter(0)
+		// the grant comes within the second: the same times, other bytes
+		raw := answer(t, fx, life, allSpaces(testStart.Add(time.Hour), syncWrite))
+		fx.Refresh()
+		assert.Equal(t, life/2, fx.stepAfter(0))
+		assert.Equal(t, raw, fx.State().Receipt)
+	})
+
+	t.Run("a start with the saved receipt, answered again by the coordinator", func(t *testing.T) {
+		const life = 10 * time.Minute
+		account, err := accountdata.NewRandom()
+		require.NoError(t, err)
+		networkKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		params := fixtureParams{store: &memStore{}, account: account, networkKey: networkKey}
+		first := newFixture(t, params)
+		raw := answer(t, first, life, allSpaces(testStart.Add(time.Hour), syncWrite))
+		first.stepAfter(0)
+
+		params.now = testStart.Add(10 * time.Second)
+		fx := newFixture(t, params)
+		require.Equal(t, raw, fx.State().Receipt)
 		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: raw, Enforced: true}, nil)
-		assert.Equal(t, minRenew, fx.stepAfter(30*time.Second))
-		assert.Equal(t, renewFloor, fx.stepAfter(minRenew))
+		assert.Equal(t, life/2, fx.stepAfter(0), "before it ends, as far as the client can tell")
+	})
+
+	t.Run("the cache of the coordinator is not asked over and over", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		end := testStart.Add(20 * time.Second)
+		answer(t, fx, 20*time.Second, allSpaces(end, syncWrite))
+		// the same receipt comes back until the cache lets it go, 40 seconds after it was signed
+		var asked []time.Duration
+		next := fx.stepAfter(0)
+		for fx.clock.Now().Add(next).Before(testStart.Add(40 * time.Second)) {
+			asked = append(asked, next)
+			next = fx.stepAfter(next)
+			require.Less(t, len(asked), 10)
+		}
+		assert.Equal(t, []time.Duration{10 * time.Second, 10 * time.Second}, asked, "half the time, then the end")
+		assert.Equal(t, 20*time.Second, next, "then as long as the receipt is old")
+	})
+
+	t.Run("a grant that ends in a receipt the cache still answers", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		day := testStart.Add(24 * time.Hour)
+		end := testStart.Add(30*time.Minute + 40*time.Second)
+		grants := func() []*authproto.Grant {
+			return []*authproto.Grant{allSpaces(end, syncWrite), allSpaces(day, fileWrite)}
+		}
+		answer(t, fx, 24*time.Hour, grants()...)
+		require.Equal(t, 15*time.Minute+20*time.Second, fx.stepAfter(0))
+		fx.clock.add(15*time.Minute + 20*time.Second)
+		answer(t, fx, 24*time.Hour, grants()...)
+		require.Equal(t, renewFloor, fx.stepAfter(0))
+		fx.clock.add(renewFloor)
+		answer(t, fx, 24*time.Hour, grants()...)
+		require.Equal(t, 20*time.Second, fx.stepAfter(0), "at the end of the grant")
+
+		// the grant was extended at another replica: this one still answers from its cache
+		assert.Equal(t, 20*time.Second, fx.stepAfter(20*time.Second), "not at the next end, ten hours away")
+		assert.False(t, fx.canSync(testSpace))
+		fx.clock.add(20 * time.Second)
+		answer(t, fx, 24*time.Hour, allSpaces(day, syncWrite), allSpaces(day, fileWrite))
+		fx.stepAfter(0)
+		assert.True(t, fx.canSync(testSpace))
+	})
+
+	t.Run("receipts that end together are not asked for together", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			left   time.Duration
+			spread time.Duration
+		}{
+			"by as long as the wait for the end": {2 * time.Minute, 2 * time.Minute},
+			"by no more than the spread":         {12 * time.Minute, endSpread},
+		} {
+			fx := newFixture(t, fixtureParams{})
+			fx.client.jitter = func(d time.Duration) time.Duration { return d }
+			var calls int
+			fx.Observe(func(State) { calls++ })
+			end := testStart.Add(2 * tc.left)
+			answer(t, fx, 2*tc.left, allSpaces(end, syncWrite))
+			require.Equal(t, tc.left, fx.stepAfter(0), name)
+			fx.clock.add(tc.left)
+			answer(t, fx, tc.left, allSpaces(end, syncWrite))
+			require.Equal(t, tc.left, fx.stepAfter(0), name)
+			require.Equal(t, 2, calls, name)
+
+			asked := fx.source.called()
+			assert.Equal(t, tc.spread, fx.stepAfter(tc.left), name)
+			assert.Equal(t, asked, fx.source.called(), "no fetch at the end, %s", name)
+			assert.Equal(t, 3, calls, "the end is told at once, %s", name)
+			assert.False(t, fx.canSync(testSpace), name)
+		}
+	})
+
+	t.Run("an answer signed before the receipt held", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		day := testStart.Add(24 * time.Hour)
+		fx.clock.add(time.Hour)
+		held := answer(t, fx, 24*time.Hour, allSpaces(day.Add(time.Hour), syncWrite))
+		fx.stepAfter(0)
+		require.True(t, fx.canSync(testSpace))
+
+		// a replica that has not heard of the grant yet answers from its cache
+		now := fx.clock.Now()
+		stale := fx.issue(t, now.Add(-20*time.Second), now.Add(24*time.Hour))
+		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: stale, Enforced: true}, nil)
+		fx.Refresh()
+		fx.stepAfter(time.Second)
+		assert.Equal(t, held, fx.State().Receipt)
+		assert.True(t, fx.canSync(testSpace))
+
+		// a receipt signed long before is no cache: the coordinator is taken at its word
+		old := fx.issue(t, now.Add(-2*cacheAge), now.Add(24*time.Hour))
+		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: old, Enforced: true}, nil)
+		fx.Refresh()
+		fx.stepAfter(time.Second)
+		assert.Equal(t, old, fx.State().Receipt)
 		assert.False(t, fx.canSync(testSpace))
 	})
 }
@@ -1217,6 +1356,21 @@ func TestSchedule(t *testing.T) {
 		{-time.Hour, false, renewFloor},
 	} {
 		assert.Equal(t, tc.expected, renewAfter(tc.remaining, tc.slides), "%s %v", tc.remaining, tc.slides)
+	}
+	for _, tc := range []struct {
+		remaining, age time.Duration
+		slides, ended  bool
+		expected       time.Duration
+	}{
+		{24 * time.Hour, 10 * time.Second, true, false, 12 * time.Hour},
+		{20 * time.Second, 15 * time.Second, true, false, 15 * time.Second},
+		{10 * time.Second, 30 * time.Second, true, false, 10 * time.Second},
+		{time.Millisecond, 0, true, false, minRenew},
+		{10 * time.Hour, 20 * time.Second, false, true, 20 * time.Second},
+		{-time.Second, 0, false, false, minRenew},
+		{-time.Second, time.Hour, false, true, renewFloor},
+	} {
+		assert.Equal(t, tc.expected, againAfter(tc.remaining, tc.age, tc.slides, tc.ended), "%s %s", tc.remaining, tc.age)
 	}
 
 	assert.Equal(t, defaultRetryAfter, retryAfter(0))

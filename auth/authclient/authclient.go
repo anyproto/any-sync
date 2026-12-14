@@ -173,7 +173,8 @@ type plan struct {
 	expectRights map[string]struct{}
 	// endAt is when the next grant, or the receipt, ends; zero when none does
 	endAt time.Time
-	// horizon is that end of the last new receipt, by the coordinator's clock
+	// horizon is the end the client has planned to: that of the last new receipt when it
+	// came, by the coordinator's clock
 	horizon uint64
 	// pushes holds the connected node peers that have not got the receipt yet
 	pushes map[string]struct{}
@@ -183,7 +184,8 @@ type plan struct {
 	verifiedAt map[write]time.Time
 	fails      int
 	force      bool
-	// slides tells that the last new receipt ends later than the one before it did
+	// slides tells that a receipt signed later ends later, as far as the client has seen;
+	// it is taken so until two receipts show an end that stays
 	slides bool
 	// signalled tells that a refusal was signalled after the last round with the nodes began
 	signalled bool
@@ -281,6 +283,8 @@ func (c *client) load(ctx context.Context) {
 	c.plan = plan{
 		fetchAt:    now,
 		endAt:      snap.receipt.nextEnd(now),
+		horizon:    snap.receipt.horizon(now),
+		slides:     true,
 		pushes:     map[string]struct{}{},
 		suspects:   map[write]suspect{},
 		verifiedAt: map[write]time.Time{},
@@ -546,6 +550,10 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev := c.snap.Load()
+	if rc.signedBefore(prev.receipt) {
+		// the newer receipt stays: it may give what the older one does not yet
+		rc = prev.receipt
+	}
 	next := &snapshot{receipt: rc, headers: prev.headers, denied: prev.denied, gen: prev.gen, enforced: resp.Enforced, fetched: true}
 	replaced := !sameReceipt(prev.receipt, rc)
 	switch {
@@ -568,7 +576,14 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 		c.planNodeRound(now, rc != nil)
 		c.plan.endAt = rc.nextEnd(now)
 		end := rc.horizon(now)
-		c.plan.slides, c.plan.horizon = end > c.plan.horizon, end
+		switch {
+		case rc == nil || prev.receipt == nil:
+			c.plan.slides = true
+		case rc.issuedAt > prev.receipt.issuedAt:
+			// only a receipt signed later shows whether the end moves with the signing
+			c.plan.slides = end > c.plan.horizon
+		}
+		c.plan.horizon = end
 	}
 	if !c.plan.expectSince.IsZero() {
 		// a right that has ended during the wait is a new one when it comes back
@@ -579,14 +594,15 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 		})
 	}
 	c.plan.fails = 0
-	c.plan.fetchAt = now.Add(c.fetchDelay(now, next.receipt, resp.RetryAfter))
+	c.plan.fetchAt = now.Add(c.fetchDelay(now, next.receipt, resp.RetryAfter, replaced))
 	c.snap.Store(next)
 	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched ||
 		len(next.denied) != len(prev.denied)
 }
 
-// fetchDelay returns the time to the next fetch after an answer. The lock is held.
-func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32) time.Duration {
+// fetchDelay returns the time to the next fetch after an answer; fresh tells that the
+// answer is another receipt than the one held before it. The lock is held.
+func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32, fresh bool) time.Duration {
 	if !c.plan.expectSince.IsZero() {
 		_, gained := firstMissing(rc.rights(now), c.plan.expectRights)
 		if delay, more := expectAfter(now.Sub(c.plan.expectSince)); more && !gained {
@@ -600,7 +616,17 @@ func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32) tim
 	case len(rc.grants) == 0:
 		return emptyAfter(retrySeconds, rc.remaining(now))
 	}
-	return renewAfter(rc.until(rc.horizon(now), now), c.plan.slides)
+	remaining := rc.until(rc.horizon(now), now)
+	var delay time.Duration
+	if fresh {
+		delay = renewAfter(remaining, c.plan.slides)
+	} else {
+		delay = againAfter(remaining, rc.age(now), c.plan.slides, c.plan.horizon <= rc.clock(now))
+	}
+	if remaining > 0 && delay >= remaining {
+		delay += c.jitter(min(remaining, endSpread))
+	}
+	return delay
 }
 
 // failed plans the next attempt after a fetch that gave nothing.

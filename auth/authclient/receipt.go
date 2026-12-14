@@ -46,6 +46,17 @@ func (r *receipt) until(end uint64, local time.Time) time.Duration {
 	return -time.Duration(min(now-end, maxSeconds-1))*time.Second - gone
 }
 
+// age returns the time since the coordinator signed the receipt, at the local time.
+func (r *receipt) age(local time.Time) time.Duration {
+	return -r.until(r.issuedAt, local)
+}
+
+// signedBefore reports whether the coordinator signed the receipt shortly before the held
+// one: the answer of a replica that still has the older receipt in its cache.
+func (r *receipt) signedBefore(held *receipt) bool {
+	return r != nil && held != nil && r.issuedAt < held.issuedAt && held.issuedAt-r.issuedAt <= uint64(cacheAge/time.Second)
+}
+
 // remaining returns the life the receipt has left at the local time.
 func (r *receipt) remaining(local time.Time) time.Duration {
 	return r.until(r.validUntil, local)

@@ -11,6 +11,11 @@ const (
 	renewFloor = 15 * time.Minute
 	// minRenew is the shortest time to a renewal of any receipt
 	minRenew = time.Second
+	// cacheAge is how long the coordinator may answer with a receipt it has signed before
+	cacheAge = time.Minute
+	// endSpread is the most the fetch at the end of a receipt is put off by: receipts that
+	// end together are not asked for together
+	endSpread = 5 * time.Minute
 	// a receipt without grants is asked for again after the time the coordinator names
 	defaultRetryAfter = 6 * time.Hour
 	minRetryAfter     = 5 * time.Minute
@@ -52,6 +57,18 @@ func renewAfter(remaining time.Duration, slides bool) time.Duration {
 		return max(remaining/2, minRenew)
 	}
 	return max(min(max(remaining/2, renewFloor), remaining), minRenew)
+}
+
+// againAfter returns the time to the next fetch when the coordinator has answered with the
+// receipt the client holds, as its cache does for a short time. Asking sooner than the
+// receipt is old would get it again, so the pause grows with its age. Once the end the
+// client had planned to has passed, only a new receipt tells more; before it, the fetch
+// does not pass that end.
+func againAfter(remaining, age time.Duration, slides, ended bool) time.Duration {
+	if ended {
+		return min(max(age, minRenew), renewFloor)
+	}
+	return max(min(max(renewAfter(remaining, slides), age), remaining), minRenew)
 }
 
 // retryAfter returns the time the coordinator asks to wait, in its bounds.
