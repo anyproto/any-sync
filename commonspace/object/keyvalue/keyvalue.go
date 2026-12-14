@@ -53,6 +53,8 @@ type keyValueService struct {
 	writeGate syncdeps.WriteGate
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
+	// reads is nil where nobody asks what was read from a peer
+	reads syncdeps.PeerReads
 }
 
 func New() kvinterfaces.KeyValueService {
@@ -86,15 +88,26 @@ func (k *keyValueService) syncWithPeer(ctx context.Context, p peer.Peer) (err er
 		rdiff  = NewRemoteDiff(k.spaceId, client)
 		diff   = k.defaultStore.InnerStorage().Diff()
 	)
+	refuses := k.pushGate != nil && !k.pushGate.AllowPush(p.Id(), k.spaceId)
+	var mark string
+	if refuses && k.reads != nil {
+		// marked before the comparison: what the peer has from here on is compared
+		mark = k.reads.ReadStarted(p.Id(), k.defaultStore.Id())
+	}
 	newIds, changedIds, theirChangedIds, removedIds, err := diff.CompareDiff(ctx, rdiff)
 	err = rpcerr.Unwrap(err)
 	if err != nil {
 		return err
 	}
-	if k.pushGate != nil && !k.pushGate.AllowPush(p.Id(), k.spaceId) {
+	if refuses {
 		// the peer would refuse the values of this side: only its own are asked for
 		changedIds, removedIds = nil, nil
 		if len(theirChangedIds)+len(newIds) == 0 {
+			if k.reads != nil {
+				// a value asked for may not arrive or apply: only a comparison that
+				// asks for none tells that the store is read
+				k.reads.ReadDone(p.Id(), k.defaultStore.Id(), mark)
+			}
 			return nil
 		}
 	}
@@ -267,6 +280,7 @@ func (k *keyValueService) Init(a *app.App) (err error) {
 	syncService := a.MustComponent(sync.CName).(sync.SyncService)
 	k.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
 	k.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
+	k.reads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	k.storageId, err = storageIdFromSpace(k.spaceId)
 	if err != nil {
 		return err

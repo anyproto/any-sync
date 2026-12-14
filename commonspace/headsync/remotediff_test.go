@@ -3,6 +3,7 @@ package headsync
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"testing"
 
@@ -101,10 +102,11 @@ func TestRemoteDiffTypeCheck(t *testing.T) {
 		mockClient := &mockClientWithDiffType{t: t, l: contRemote, diffType: spacesyncproto.DiffType_V3}
 		rd := NewRemoteDiff("space1", mockClient)
 
-		needsSync, err := rd.DiffTypeCheck(ctx, contLocal)
+		remoteHash, needsSync, err := rd.DiffTypeCheck(ctx, contLocal)
 
 		require.NoError(t, err)
 		require.False(t, needsSync)
+		require.Equal(t, contRemote.Hash(), hex.EncodeToString(remoteHash))
 	})
 
 	t.Run("diff type check with V2", func(t *testing.T) {
@@ -115,7 +117,7 @@ func TestRemoteDiffTypeCheck(t *testing.T) {
 		mockClient := &mockClientWithDiffType{t: t, l: contRemote, diffType: spacesyncproto.DiffType_V2}
 		rd := NewRemoteDiff("space1", mockClient)
 
-		_, err := rd.DiffTypeCheck(ctx, contLocal)
+		_, _, err := rd.DiffTypeCheck(ctx, contLocal)
 
 		require.Error(t, err)
 		require.Equal(t, spacesyncproto.ErrUnexpected, err)
@@ -129,7 +131,7 @@ func TestRemoteDiffTypeCheck(t *testing.T) {
 		mockClient := &mockClientWithDiffType{t: t, l: contRemote, diffType: spacesyncproto.DiffType_V1}
 		rd := NewRemoteDiff("space1", mockClient)
 
-		_, err := rd.DiffTypeCheck(ctx, contLocal)
+		_, _, err := rd.DiffTypeCheck(ctx, contLocal)
 
 		require.Error(t, err)
 		require.Equal(t, spacesyncproto.ErrUnexpected, err)
@@ -146,10 +148,11 @@ func TestRemoteDiffTypeCheck(t *testing.T) {
 		mockClient := &mockClientWithDiffType{t: t, l: contRemote, diffType: spacesyncproto.DiffType_V3}
 		rd := NewRemoteDiff("space1", mockClient)
 
-		needsSync, err := rd.DiffTypeCheck(ctx, contLocal)
+		remoteHash, needsSync, err := rd.DiffTypeCheck(ctx, contLocal)
 
 		require.NoError(t, err)
 		require.True(t, needsSync)
+		require.Equal(t, contRemote.Hash(), hex.EncodeToString(remoteHash))
 	})
 
 	t.Run("head sync request fails", func(t *testing.T) {
@@ -159,10 +162,11 @@ func TestRemoteDiffTypeCheck(t *testing.T) {
 		mockClient := &mockClientWithError{err: fmt.Errorf("network error")}
 		rd := NewRemoteDiff("space1", mockClient)
 
-		needsSync, err := rd.DiffTypeCheck(ctx, contLocal)
+		remoteHash, needsSync, err := rd.DiffTypeCheck(ctx, contLocal)
 
 		require.Error(t, err)
 		require.False(t, needsSync)
+		require.Nil(t, remoteHash)
 	})
 }
 

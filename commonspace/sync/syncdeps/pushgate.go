@@ -8,11 +8,15 @@ const CNamePushGate = "common.sync.pushgate"
 // PushGate knows which peers would refuse the writes of this account. A client of a
 // network that grants writes registers one in its root app; without one everything is
 // offered to every peer. What a peer would refuse is not offered to it: its changes
-// are still read, and the connection and the stream stay as they are.
+// are still read, and the connection and the stream stay as they are. A tree does not
+// ask such a peer only to be asked back, and where the tree syncer of the space is a
+// treesyncer.GatedSyncer a periodic head sync round compares the objects with the peer
+// only while it may have something to read.
 type PushGate interface {
 	app.Component
 	// AllowPush reports whether the peer would take a write of this account to the space.
-	// It is called in every sync round with the peer.
+	// It is called in every sync round with the peer and for the head updates and
+	// responses of a peer, so it must be cheap.
 	AllowPush(peerId, spaceId string) bool
 	// PushFailed tells of a write to the space that the peer has answered with err.
 	PushFailed(peerId, spaceId string, err error)

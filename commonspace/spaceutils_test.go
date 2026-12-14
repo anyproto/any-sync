@@ -574,7 +574,8 @@ type spaceFixture struct {
 	cancelFunc           context.CancelFunc
 }
 
-func newFixture(t *testing.T) *spaceFixture {
+// newFixture returns a fixture whose app has comps besides its own components.
+func newFixture(t *testing.T, comps ...app.Component) *spaceFixture {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	fx := &spaceFixture{
 		ctx:                  ctx,
@@ -606,6 +607,9 @@ func newFixture(t *testing.T) *spaceFixture {
 		Register(fx.treeManager).
 		Register(fx.spaceService).
 		Register(NewRpcServer())
+	for _, comp := range comps {
+		fx.app.Register(comp)
+	}
 	err := fx.app.Start(ctx)
 	if err != nil {
 		fx.cancelFunc()

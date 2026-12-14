@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -214,7 +215,7 @@ func TestHeadSync(t *testing.T) {
 		fx.diffMock.EXPECT().Hash().Return("hash")
 		fx.stateStorage.EXPECT().SetHash(gomock.Any(), "hash").Return(nil)
 		fx.diffSyncerMock.EXPECT().Run()
-		fx.diffSyncerMock.EXPECT().Sync(gomock.Any()).Return(nil)
+		fx.diffSyncerMock.EXPECT().SyncPeriodic(gomock.Any()).Return(nil)
 		fx.diffSyncerMock.EXPECT().Close()
 		err := fx.headSync.Run(ctx)
 		require.NoError(t, err)
@@ -264,11 +265,41 @@ func TestHeadSync(t *testing.T) {
 		fx.diffMock.EXPECT().Hash().Return("hash")
 		fx.stateStorage.EXPECT().SetHash(gomock.Any(), "hash").Return(nil)
 		fx.diffSyncerMock.EXPECT().Run()
-		fx.diffSyncerMock.EXPECT().Sync(gomock.Any()).Return(nil)
+		fx.diffSyncerMock.EXPECT().SyncPeriodic(gomock.Any()).Return(nil)
 		fx.diffSyncerMock.EXPECT().Close()
 		err := fx.headSync.Run(ctx)
 		require.NoError(t, err)
 		err = fx.headSync.Close(ctx)
 		require.NoError(t, err)
+	})
+}
+
+func TestHeadSync_DiffSync(t *testing.T) {
+	fx := newHeadSyncFixture(t)
+	fx.initDiffSyncer(t)
+	defer fx.stop()
+	// a round that is asked for is not the round of the periodic loop
+	fx.diffSyncerMock.EXPECT().Sync(gomock.Any()).Return(nil)
+
+	require.NoError(t, fx.headSync.DiffSync(context.Background()))
+}
+
+func TestHeadSync_PeerReads(t *testing.T) {
+	t.Run("the diff syncer has the reads of the space", func(t *testing.T) {
+		fx := newHeadSyncFixture(t)
+		reads := NewPeerReads()
+		fx.app.Register(reads)
+		fx.initDiffSyncer(t)
+		defer fx.stop()
+		assert.Same(t, reads, fx.headSync.reads)
+		assert.Same(t, reads, fx.diffSyncer.reads)
+	})
+
+	t.Run("a space without reads has none", func(t *testing.T) {
+		fx := newHeadSyncFixture(t)
+		fx.initDiffSyncer(t)
+		defer fx.stop()
+		assert.Nil(t, fx.headSync.reads)
+		assert.Nil(t, fx.diffSyncer.reads)
 	})
 }

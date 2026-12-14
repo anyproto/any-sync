@@ -89,3 +89,17 @@ func (mr *MockDiffSyncerMockRecorder) Sync(ctx any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Sync", reflect.TypeOf((*MockDiffSyncer)(nil).Sync), ctx)
 }
+
+// SyncPeriodic mocks base method.
+func (m *MockDiffSyncer) SyncPeriodic(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SyncPeriodic", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SyncPeriodic indicates an expected call of SyncPeriodic.
+func (mr *MockDiffSyncerMockRecorder) SyncPeriodic(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncPeriodic", reflect.TypeOf((*MockDiffSyncer)(nil).SyncPeriodic), ctx)
+}

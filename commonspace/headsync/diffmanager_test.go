@@ -254,16 +254,17 @@ func TestDiffManager_FillDiff(t *testing.T) {
 }
 
 type fakeRemoteDiff struct {
-	needsSync bool
-	err       error
+	remoteHash []byte
+	needsSync  bool
+	err        error
 }
 
 func (f *fakeRemoteDiff) Ranges(ctx context.Context, ranges []ldiff.Range, resBuf []ldiff.RangeResult) ([]ldiff.RangeResult, error) {
 	return nil, nil
 }
 
-func (f *fakeRemoteDiff) DiffTypeCheck(ctx context.Context, diff ldiff.Diff) (bool, error) {
-	return f.needsSync, f.err
+func (f *fakeRemoteDiff) DiffTypeCheck(ctx context.Context, diff ldiff.Diff) ([]byte, bool, error) {
+	return f.remoteHash, f.needsSync, f.err
 }
 
 func TestDiffManager_TryDiff(t *testing.T) {
@@ -309,6 +310,105 @@ func TestDiffManager_TryDiff(t *testing.T) {
 
 		_, _, _, err := fx.diffManager.TryDiff(ctx, remoteDiff)
 		require.ErrorIs(t, err, expectedErr)
+	})
+
+	t.Run("a walk is left out for the hash of the remote", func(t *testing.T) {
+		fx := newDiffManagerFixture(t)
+		defer fx.stop()
+		remoteDiff := &fakeRemoteDiff{needsSync: true, remoteHash: []byte{1, 2}}
+		var asked [][]byte
+
+		// the diff mock expects no walk
+		ids, err := fx.diffManager.tryDiff(ctx, remoteDiff, walkOpts{heads: true, skip: func(remoteHash []byte) bool {
+			asked = append(asked, remoteHash)
+			return true
+		}})
+		require.NoError(t, err)
+		require.Equal(t, diffIds{remoteHash: []byte{1, 2}, differs: true, skipped: true}, ids)
+		require.Equal(t, [][]byte{{1, 2}}, asked)
+	})
+
+	t.Run("a walk that is not left out gives the ids and the hash of the remote", func(t *testing.T) {
+		fx := newDiffManagerFixture(t)
+		defer fx.stop()
+		remoteDiff := &fakeRemoteDiff{needsSync: true, remoteHash: []byte{1, 2}}
+		fx.diffMock.EXPECT().DiffBelowRoot(ctx, remoteDiff).Return([]string{"new"}, []string{"changed"}, []string{"removed"}, nil)
+
+		ids, err := fx.diffManager.tryDiff(ctx, remoteDiff, walkOpts{skip: func([]byte) bool { return false }})
+		require.NoError(t, err)
+		require.Equal(t, diffIds{
+			newIds:     []string{"new"},
+			changedIds: []string{"changed"},
+			removedIds: []string{"removed"},
+			remoteHash: []byte{1, 2},
+			differs:    true,
+		}, ids)
+	})
+
+	t.Run("a walk that is asked for the heads gives those of the remote", func(t *testing.T) {
+		fx := newDiffManagerFixture(t)
+		defer fx.stop()
+		remoteDiff := &fakeRemoteDiff{needsSync: true, remoteHash: []byte{1, 2}}
+		fx.diffMock.EXPECT().DiffBelowRootWithHeads(ctx, remoteDiff).Return(ldiff.Differing{
+			NewIds:      []string{"new"},
+			ChangedIds:  []string{"changed", "other"},
+			RemovedIds:  []string{"removed"},
+			RemoteHeads: []string{"head", "otherHead"},
+		}, nil)
+
+		ids, err := fx.diffManager.tryDiff(ctx, remoteDiff, walkOpts{heads: true})
+		require.NoError(t, err)
+		require.Equal(t, diffIds{
+			newIds:      []string{"new"},
+			changedIds:  []string{"changed", "other"},
+			removedIds:  []string{"removed"},
+			remoteHeads: []string{"head", "otherHead"},
+			remoteHash:  []byte{1, 2},
+			differs:     true,
+		}, ids)
+		require.Equal(t, map[string]string{"changed": "head", "other": "otherHead"}, ids.headsOfChanged())
+	})
+
+	t.Run("a failed walk for the heads gives no ids", func(t *testing.T) {
+		fx := newDiffManagerFixture(t)
+		defer fx.stop()
+		expectedErr := fmt.Errorf("walk error")
+		remoteDiff := &fakeRemoteDiff{needsSync: true, remoteHash: []byte{1, 2}}
+		fx.diffMock.EXPECT().DiffBelowRootWithHeads(ctx, remoteDiff).Return(ldiff.Differing{NewIds: []string{"new"}}, expectedErr)
+
+		ids, err := fx.diffManager.tryDiff(ctx, remoteDiff, walkOpts{heads: true})
+		require.ErrorIs(t, err, expectedErr)
+		require.Equal(t, diffIds{}, ids)
+	})
+
+	t.Run("changed ids without a head of the remote have none", func(t *testing.T) {
+		ids := diffIds{changedIds: []string{"changed", "other"}, remoteHeads: []string{"head"}}
+		require.Equal(t, map[string]string{"changed": "head"}, ids.headsOfChanged())
+	})
+
+	t.Run("equal hashes leave nothing to leave out", func(t *testing.T) {
+		fx := newDiffManagerFixture(t)
+		defer fx.stop()
+		remoteDiff := &fakeRemoteDiff{remoteHash: []byte{1, 2}}
+
+		ids, err := fx.diffManager.tryDiff(ctx, remoteDiff, walkOpts{heads: true, skip: func([]byte) bool {
+			require.Fail(t, "asked to leave a walk out with equal hashes")
+			return true
+		}})
+		require.NoError(t, err)
+		require.Equal(t, diffIds{remoteHash: []byte{1, 2}}, ids)
+	})
+
+	t.Run("a failed walk gives no ids", func(t *testing.T) {
+		fx := newDiffManagerFixture(t)
+		defer fx.stop()
+		expectedErr := fmt.Errorf("walk error")
+		remoteDiff := &fakeRemoteDiff{needsSync: true, remoteHash: []byte{1, 2}}
+		fx.diffMock.EXPECT().DiffBelowRoot(ctx, remoteDiff).Return([]string{"new"}, nil, nil, expectedErr)
+
+		ids, err := fx.diffManager.tryDiff(ctx, remoteDiff, walkOpts{})
+		require.ErrorIs(t, err, expectedErr)
+		require.Equal(t, diffIds{}, ids)
 	})
 }
 

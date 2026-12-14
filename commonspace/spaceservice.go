@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/sync"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
@@ -239,6 +240,10 @@ func (s *spaceService) NewSpace(ctx context.Context, id string, deps Deps) (Spac
 	}
 	if deps.recordVerifier != nil {
 		recordVerifier = deps.recordVerifier
+	}
+	if s.app.Component(syncdeps.CNamePushGate) != nil {
+		// some peers may refuse the writes of this account: what is read from them is kept
+		spaceApp.Register(headsync.NewPeerReads())
 	}
 	spaceApp.Register(state).
 		Register(deps.SyncStatus).

@@ -245,6 +245,48 @@ func TestObjectSync_ApplyRequest(t *testing.T) {
 	})
 }
 
+func TestObjectSync_ApplyRequest_PeerReads(t *testing.T) {
+	rq := synctree.NewRequest("peerId", "spaceId", "objectId", nil, nil, nil)
+	peerCtx := peer.CtxWithPeerId(ctx, "peerId")
+	// sent returns a fixture with the reads of the space, whose request for an object
+	// with the mark ends with sendErr
+	sent := func(t *testing.T, mark string, sendErr error) (*fixture, *mock_syncdeps.MockRequestSender) {
+		fx := newFixtureWithReads(t)
+		requestSender := mock_syncdeps.NewMockRequestSender(fx.ctrl)
+		objHandler := mock_syncdeps.NewMockObjectSyncHandler(fx.ctrl)
+		responseCollector := mock_syncdeps.NewMockResponseCollector(fx.ctrl)
+		fx.objectManager.EXPECT().GetObject(context.Background(), "objectId").Return(syncGetter{objHandler}, nil)
+		objHandler.EXPECT().ResponseCollector().Return(responseCollector)
+		gomock.InOrder(
+			fx.reads.EXPECT().ReadStarted("peerId", "objectId").Return(mark),
+			requestSender.EXPECT().SendRequest(peerCtx, rq, responseCollector).Return(sendErr),
+		)
+		return fx, requestSender
+	}
+
+	t.Run("a request the peer answers with nothing has read the object", func(t *testing.T) {
+		fx, requestSender := sent(t, "mark", io.EOF)
+		defer fx.close(t)
+		fx.reads.EXPECT().ReadDone("peerId", "objectId", "mark")
+		require.ErrorIs(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender), io.EOF)
+	})
+	t.Run("a request with responses tells nothing: the handler of the object does", func(t *testing.T) {
+		fx, requestSender := sent(t, "mark", nil)
+		defer fx.close(t)
+		require.NoError(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
+	})
+	t.Run("a request that fails has read nothing", func(t *testing.T) {
+		fx, requestSender := sent(t, "mark", fmt.Errorf("failed"))
+		defer fx.close(t)
+		require.Error(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
+	})
+	t.Run("a request for an object nobody waits for tells nothing", func(t *testing.T) {
+		fx, requestSender := sent(t, "", io.EOF)
+		defer fx.close(t)
+		require.ErrorIs(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender), io.EOF)
+	})
+}
+
 func TestObjectSync_SendStreamRequest_WriteGate(t *testing.T) {
 	rq := synctree.NewRequest("peerId", "spaceId", "objectId", nil, nil, nil)
 	// receiver counts the messages it takes from a response
@@ -370,6 +412,7 @@ type fixture struct {
 	*objectSync
 	objectManager *mock_objectmanager.MockObjectManager
 	writeGate     *mock_syncdeps.MockWriteGate
+	reads         *mock_syncdeps.MockPeerReads
 	keyValue      *mock_kvinterfaces.MockKeyValueService
 	pool          *mock_pool.MockService
 	a             *app.App
@@ -410,6 +453,15 @@ func newFixtureWithPullFilter(t *testing.T, shouldPull func(ctx context.Context,
 	return newFixtureWith(t, shouldPull, false)
 }
 
+// newFixtureWithReads is a fixture with the reads of a space in the app.
+func newFixtureWithReads(t *testing.T) *fixture {
+	fx := &fixture{a: &app.App{}, ctrl: gomock.NewController(t)}
+	fx.reads = mock_syncdeps.NewMockPeerReads(fx.ctrl)
+	anymock.ExpectComp(fx.reads.EXPECT(), syncdeps.CNamePeerReads)
+	fx.a.Register(fx.reads)
+	return fx.start(t, nil)
+}
+
 func newFixtureWith(t *testing.T, shouldPull func(ctx context.Context, objectId string, rootChange *treechangeproto.RawTreeChangeWithId, heads []string) bool, gated bool) *fixture {
 	fx := &fixture{
 		a: &app.App{},
@@ -420,6 +472,11 @@ func newFixtureWith(t *testing.T, shouldPull func(ctx context.Context, objectId 
 		anymock.ExpectComp(fx.writeGate.EXPECT(), syncdeps.CNameWriteGate)
 		fx.a.Register(fx.writeGate)
 	}
+	return fx.start(t, shouldPull)
+}
+
+// start registers the components of the fixture besides those its app has, and starts the app.
+func (fx *fixture) start(t *testing.T, shouldPull func(ctx context.Context, objectId string, rootChange *treechangeproto.RawTreeChangeWithId, heads []string) bool) *fixture {
 	fx.objectManager = mock_objectmanager.NewMockObjectManager(fx.ctrl)
 	fx.pool = mock_pool.NewMockService(fx.ctrl)
 	fx.keyValue = mock_kvinterfaces.NewMockKeyValueService(fx.ctrl)

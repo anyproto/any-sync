@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"google.golang.org/protobuf/proto"
+	"io"
 
 	"go.uber.org/zap"
 	"storj.io/drpc"
@@ -40,6 +41,8 @@ type objectSync struct {
 	pullFilter treesyncer.PullFilter
 	// writeGate is nil where every peer may write
 	writeGate syncdeps.WriteGate
+	// reads is nil where nobody asks what was read from a peer
+	reads syncdeps.PeerReads
 }
 
 func New() syncdeps.SyncHandler {
@@ -55,6 +58,7 @@ func (o *objectSync) Init(a *app.App) (err error) {
 	// optional extension of the registered tree syncer
 	o.pullFilter, _ = a.Component(treesyncer.CName).(treesyncer.PullFilter)
 	o.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
+	o.reads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	return
 }
 
@@ -139,7 +143,17 @@ func (o *objectSync) ApplyRequest(ctx context.Context, rq syncdeps.Request, requ
 			return fmt.Errorf("object %s does not support sync", obj.Id())
 		}
 		collector := objHandler.ResponseCollector()
-		return requestSender.SendRequest(ctx, rq, collector)
+		if o.reads == nil {
+			return requestSender.SendRequest(ctx, rq, collector)
+		}
+		mark := o.reads.ReadStarted(rq.PeerId(), rq.ObjectId())
+		err = requestSender.SendRequest(ctx, rq, collector)
+		if mark != "" && errors.Is(err, io.EOF) {
+			// no response: the peer has nothing this side lacks. A response tells the
+			// heads of the peer, and the handler of the object notes them.
+			o.reads.ReadDone(rq.PeerId(), rq.ObjectId(), mark)
+		}
+		return err
 	}
 	_, err = o.manager.GetObject(ctx, rq.ObjectId())
 	return err

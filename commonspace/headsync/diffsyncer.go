@@ -26,7 +26,11 @@ import (
 )
 
 type DiffSyncer interface {
+	// Sync runs a round with every responsible peer now
 	Sync(ctx context.Context) error
+	// SyncPeriodic runs the round of the periodic loop: it leaves the walk of the diff
+	// out for a peer that is known to have nothing this side lacks
+	SyncPeriodic(ctx context.Context) error
 	Init()
 	Run()
 	Close()
@@ -48,6 +52,7 @@ func newDiffSyncer(hs *headSync) DiffSyncer {
 		syncAcl:            hs.syncAcl,
 		treeSyncer:         hs.treeSyncer,
 		pushGate:           hs.pushGate,
+		reads:              hs.reads,
 	}
 }
 
@@ -69,6 +74,8 @@ type diffSyncer struct {
 	syncAcl            syncacl.SyncAcl
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
+	// reads is nil where no round is left out
+	reads *peerReads
 }
 
 func (d *diffSyncer) Init() {
@@ -101,6 +108,14 @@ func (d *diffSyncer) updateHeads(update headstorage.HeadsEntry) {
 }
 
 func (d *diffSyncer) Sync(ctx context.Context) error {
+	return d.sync(ctx, false)
+}
+
+func (d *diffSyncer) SyncPeriodic(ctx context.Context) error {
+	return d.sync(ctx, true)
+}
+
+func (d *diffSyncer) sync(ctx context.Context, periodic bool) error {
 	// TODO: split diffsyncer into components
 	st := time.Now()
 	// diffing with responsible peers according to configuration
@@ -114,7 +129,7 @@ func (d *diffSyncer) Sync(ctx context.Context) error {
 	}
 	d.log.DebugCtx(ctx, "start diffsync", zap.Strings("peerIds", peerIds))
 	for _, p := range peers {
-		if err = d.syncWithPeer(peer.CtxWithPeerAddr(ctx, p.Id()), p); err != nil {
+		if err = d.syncWithPeer(peer.CtxWithPeerAddr(ctx, p.Id()), p, periodic); err != nil {
 			// suppress benign transient failures: a closed/idle connection
 			// (normalized to transport.ErrConnClosed, which unwraps to
 			// net.ErrClosed) or a sync deadline
@@ -133,7 +148,7 @@ func (d *diffSyncer) Close() {
 	d.headUpdater.Close()
 }
 
-func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer) (err error) {
+func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic bool) (err error) {
 	if !d.treeSyncer.ShouldSync(p.Id()) {
 		return
 	}
@@ -144,19 +159,46 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer) (err error) 
 	}
 	defer p.ReleaseDrpcConn(ctx, conn)
 
-	cl := d.clientFactory.Client(conn)
-	rdiff := NewRemoteDiff(d.spaceId, cl)
-	newIds, changedIds, removedIds, err := d.diffManager.TryDiff(ctx, rdiff)
-	if err != nil {
-		return d.onDiffError(ctx, p, cl, err)
+	round := d.newRound(p, d.clientFactory.Client(conn))
+	opts := walkOpts{heads: round.tracked}
+	if round.tracked && periodic {
+		opts.skip = func(remoteHash []byte) bool {
+			return d.reads.skip(p, totalHashes{local: round.localHash, remote: remoteHash}, round.startedAt)
+		}
 	}
-	return d.applyDiff(ctx, p, newIds, changedIds, removedIds)
+	ids, err := d.diffManager.tryDiff(ctx, NewRemoteDiff(d.spaceId, round.client), opts)
+	if err != nil {
+		return d.onDiffError(ctx, round, err)
+	}
+	if d.reads != nil && !round.refuses {
+		d.reads.forget(p.Id())
+	}
+	if ids.skipped {
+		return round.gated.SyncUnchanged(ctx, p)
+	}
+	return d.applyDiff(ctx, round, ids)
 }
 
-// applyDiff syncs the divergent ids resolved by a successful TryDiff round with
-// the peer: it routes the acl/storage roots to their dedicated syncers and hands
-// the remaining tree ids to treeSyncer.
-func (d *diffSyncer) applyDiff(ctx context.Context, p peer.Peer, newIds, changedIds, removedIds []string) (err error) {
+// newRound starts a round with the peer.
+func (d *diffSyncer) newRound(p peer.Peer, client spacesyncproto.DRPCSpaceSyncClient) (round peerRound) {
+	round = peerRound{peer: p, client: client, startedAt: time.Now(), refuses: !d.pushAllowed(p.Id())}
+	if round.refuses {
+		round.gated, _ = d.treeSyncer.(treesyncer.GatedSyncer)
+		round.tracked = round.gated != nil && d.reads != nil
+	}
+	if round.tracked {
+		round.number = d.reads.startRound()
+		// a change on this side after this point brings the next comparison forward
+		round.localHash = d.diffManager.diff.Hash()
+	}
+	return round
+}
+
+// applyDiff syncs the divergent ids a walk has found with the peer: it routes the
+// acl/storage roots to their dedicated syncers and hands the remaining tree ids to
+// treeSyncer.
+func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds) (err error) {
+	p, newIds, changedIds, removedIds := round.peer, ids.newIds, ids.changedIds, ids.removedIds
 	syncAclId := d.syncAcl.Id()
 	storageId := d.keyValue.DefaultStore().Id()
 	totalLen := len(newIds) + len(changedIds) + len(removedIds)
@@ -178,27 +220,58 @@ func (d *diffSyncer) applyDiff(ctx context.Context, p peer.Peer, newIds, changed
 			return false
 		})
 	}
+	var remoteHeads map[string]string
+	if round.tracked {
+		// before the lists are filtered in place
+		remoteHeads = ids.headsOfChanged()
+	}
 	// not syncing ids which were removed through settings document
 	missingIds := d.deletionState.Filter(newIds)
 	localIds := onlyTrees(d.deletionState.Filter(removedIds))
+	// the peer has no key-value store: nothing of it to read
+	storageOnlyLocal := isStorage
 	differIds := onlyTrees(d.deletionState.Filter(changedIds))
+	syncStorage := isStorage
+	gated := treesyncer.GatedRound{Existing: differIds, Missing: missingIds, Withheld: localIds}
+	if round.tracked {
+		unread := d.reads.unread(p.Id(), round.number, headsOf(remoteHeads, differIds, isStorage && !storageOnlyLocal, storageId))
+		_, syncStorage = unread[storageId]
+		// the objects that differ with nothing of the peer to read are withheld ones
+		gated.Existing = nil
+		for _, id := range differIds {
+			if _, ok := unread[id]; ok {
+				gated.Existing = append(gated.Existing, id)
+			} else {
+				gated.Withheld = append(gated.Withheld, id)
+			}
+		}
+	}
 	// if we removed acl head from the list
 	if isAcl {
 		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
 			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId))
 		}
 	}
-	if isStorage {
+	if syncStorage {
 		if err = d.keyValue.SyncWithPeer(p); err != nil {
 			log.Warn("failed to send storage sync message to peer", zap.String("storageId", storageId))
 		}
 	}
 
-	if gated, ok := d.treeSyncer.(treesyncer.GatedSyncer); ok && !d.pushAllowed(p.Id()) {
+	if round.gated != nil {
 		// the peer would refuse what only this side has: the tree syncer keeps it apart
-		err = gated.SyncGated(ctx, p, treesyncer.GatedRound{Existing: differIds, Missing: missingIds, Withheld: localIds})
+		err = round.gated.SyncGated(ctx, p, gated)
 	} else {
 		err = d.treeSyncer.SyncAll(ctx, p, append(localIds, differIds...), missingIds)
+	}
+	if round.tracked {
+		// complete: the handoff has left nothing to read but what the round has asked for
+		d.reads.compared(p, comparison{
+			at:       round.startedAt,
+			hashes:   totalHashes{local: round.localHash, remote: ids.remoteHash},
+			round:    round.number,
+			complete: err == nil && !isAcl && len(missingIds) == 0,
+		})
 	}
 	if err != nil {
 		return err
@@ -212,16 +285,16 @@ func (d *diffSyncer) pushAllowed(peerId string) bool {
 	return d.pushGate == nil || d.pushGate.AllowPush(peerId, d.spaceId)
 }
 
-func (d *diffSyncer) onDiffError(ctx context.Context, p peer.Peer, cl spacesyncproto.DRPCSpaceSyncClient, err error) error {
+func (d *diffSyncer) onDiffError(ctx context.Context, round peerRound, err error) error {
 	if err != spacesyncproto.ErrSpaceMissing {
 		return err
 	}
-	if !d.pushAllowed(p.Id()) {
+	if round.refuses {
 		// the peer would refuse the space
 		return nil
 	}
 	// in case space is missing on peer, we should send push request
-	if err = d.sendPushSpaceRequest(ctx, p.Id(), cl); err != nil {
+	if err = d.sendPushSpaceRequest(ctx, round.peer.Id(), round.client); err != nil {
 		return err
 	}
 	// SpacePush only registers the space on the peer (header + acl root + settings
@@ -236,7 +309,7 @@ func (d *diffSyncer) onDiffError(ctx context.Context, p peer.Peer, cl spacesyncp
 	// rare race), TryDiff returns ErrSpaceMissing again — we then fall back to the
 	// periodic round rather than pushing again (note we call applyDiff directly,
 	// not onDiffError, so a repeated ErrSpaceMissing cannot recurse).
-	newIds, changedIds, removedIds, err := d.diffManager.TryDiff(ctx, NewRemoteDiff(d.spaceId, cl))
+	ids, err := d.diffManager.tryDiff(ctx, NewRemoteDiff(d.spaceId, round.client), walkOpts{})
 	if err != nil {
 		// A repeated ErrSpaceMissing means the peer has not committed the space
 		// yet (the rare race noted above): silently fall back to the periodic
@@ -248,7 +321,7 @@ func (d *diffSyncer) onDiffError(ctx context.Context, p peer.Peer, cl spacesyncp
 		}
 		return nil
 	}
-	return d.applyDiff(ctx, p, newIds, changedIds, removedIds)
+	return d.applyDiff(ctx, round, ids)
 }
 
 func (d *diffSyncer) sendPushSpaceRequest(ctx context.Context, peerId string, cl spacesyncproto.DRPCSpaceSyncClient) (err error) {
@@ -318,4 +391,35 @@ func (d *diffSyncer) subscribe(ctx context.Context, peerId string) (err error) {
 	return d.peerManager.SendMessage(ctx, peerId, &spacesyncproto.ObjectSyncMessage{
 		Payload: payload,
 	})
+}
+
+// peerRound is a round of the diff with one peer.
+type peerRound struct {
+	startedAt time.Time
+	peer      peer.Peer
+	client    spacesyncproto.DRPCSpaceSyncClient
+	// gated is the extension of the tree syncer, for a peer that refuses
+	gated treesyncer.GatedSyncer
+	// localHash is the hash of this side at the start of a tracked round
+	localHash string
+	// number is the number of a tracked round
+	number uint64
+	// refuses tells that the peer would refuse the writes of this account
+	refuses bool
+	// tracked tells that what is read from the peer is kept, so that a round with
+	// nothing to read can be left out
+	tracked bool
+}
+
+// headsOf returns the heads the peer has for the objects that head sync follows: the
+// trees that differ and, when it differs, the key-value store.
+func headsOf(remoteHeads map[string]string, differIds []string, isStorage bool, storageId string) map[string]string {
+	heads := make(map[string]string, len(differIds)+1)
+	for _, id := range differIds {
+		heads[id] = remoteHeads[id]
+	}
+	if isStorage {
+		heads[storageId] = remoteHeads[storageId]
+	}
+	return heads
 }

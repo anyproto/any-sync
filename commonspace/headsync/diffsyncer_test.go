@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -12,6 +15,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/app/ldiff"
+	"github.com/anyproto/any-sync/commonspace/deletionstate/mock_deletionstate"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/headsync/statestorage"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
@@ -416,11 +420,31 @@ func TestDiffSyncer(t *testing.T) {
 // gatedTreeSyncer is a tree syncer with the extension for gated rounds.
 type gatedTreeSyncer struct {
 	*mock_treesyncer.MockTreeSyncer
-	rounds []treesyncer.GatedRound
+	// err is what SyncGated returns
+	err error
+	// onGated is called in SyncGated
+	onGated func(round treesyncer.GatedRound)
+	// gatedAt is when SyncGated was called last
+	gatedAt time.Time
+	rounds  []treesyncer.GatedRound
+	// unchanged counts the rounds that have not compared the objects
+	unchanged int
+	mu        sync.Mutex
 }
 
 func (s *gatedTreeSyncer) SyncGated(_ context.Context, _ peer.Peer, round treesyncer.GatedRound) error {
+	s.mu.Lock()
 	s.rounds = append(s.rounds, round)
+	s.gatedAt = time.Now()
+	s.mu.Unlock()
+	if s.onGated != nil {
+		s.onGated(round)
+	}
+	return s.err
+}
+
+func (s *gatedTreeSyncer) SyncUnchanged(context.Context, peer.Peer) error {
+	s.unchanged++
 	return nil
 }
 
@@ -487,9 +511,10 @@ func TestDiffSyncer_PushGate(t *testing.T) {
 	})
 
 	t.Run("a tree syncer without the extension gets everything", func(t *testing.T) {
-		fx, _, _ := gated(t, false)
+		fx, gate, _ := gated(t, false)
 		defer fx.stop()
 		differs(fx, []string{"new"}, []string{"changed"}, []string{"removed"})
+		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
 		// what only this side has stays among the existing: it is not in sync with the peer
 		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), rpctest.MockPeer{}, []string{"removed", "changed"}, []string{"new"}).Return(nil)
 
@@ -527,4 +552,614 @@ func TestDiffSyncer_PushGate(t *testing.T) {
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 		assert.ErrorIs(t, told, refusal)
 	})
+}
+
+// readOnlyFixture is a head sync fixture of a space whose peer refuses the writes of
+// this account.
+type readOnlyFixture struct {
+	*headSyncFixture
+	gate   *mock_syncdeps.MockPushGate
+	syncer *gatedTreeSyncer
+	reads  *peerReads
+	// localHash is the hash of this side
+	localHash string
+}
+
+const readOnlyPeriod = time.Minute
+
+// newReadOnlyFixture returns a fixture with a push gate, the reads of the space and,
+// when extended is set, a tree syncer with the extension for gated rounds.
+func newReadOnlyFixture(t *testing.T, extended bool) *readOnlyFixture {
+	fx := &readOnlyFixture{headSyncFixture: newHeadSyncFixture(t), localHash: "aabbcc"}
+	fx.gate = mock_syncdeps.NewMockPushGate(fx.ctrl)
+	fx.gate.EXPECT().Name().AnyTimes().Return(syncdeps.CNamePushGate)
+	fx.reads = &peerReads{peers: make(map[string]*peerRead), period: readOnlyPeriod}
+	fx.app.Register(fx.gate).Register(fx.reads)
+	fx.initDiffSyncer(t)
+	fx.syncer = &gatedTreeSyncer{MockTreeSyncer: fx.treeSyncerMock}
+	if extended {
+		fx.diffSyncer.treeSyncer = fx.syncer
+	}
+	fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
+	fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).AnyTimes().Return(true)
+	fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any()).AnyTimes()
+	fx.diffMock.EXPECT().Hash().AnyTimes().DoAndReturn(func() string { return fx.localHash })
+	fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
+	return fx
+}
+
+// round makes the next round go to the peer p, whose total hash is remoteHash, and the
+// gate answer allow.
+func (fx *readOnlyFixture) round(p peer.Peer, remoteHash []byte, allow bool) {
+	fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{p}, nil)
+	fx.gate.EXPECT().AllowPush(p.Id(), fx.spaceState.SpaceId).Return(allow)
+	fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{
+		DiffType: spacesyncproto.DiffType_V3,
+		Results:  []*spacesyncproto.HeadSyncResult{{Hash: remoteHash}},
+	}, nil)
+}
+
+// walk makes the diff be walked once, with the result res.
+func (fx *readOnlyFixture) walk(res ldiff.Differing) {
+	fx.diffMock.EXPECT().DiffBelowRootWithHeads(gomock.Any(), gomock.Any()).Return(res, nil)
+}
+
+// later makes the last walk with the peer d older.
+func (fx *readOnlyFixture) later(peerId string, d time.Duration) {
+	st := fx.reads.peers[peerId]
+	st.walkedAt = st.walkedAt.Add(-d)
+}
+
+func TestDiffSyncer_ReadOnly(t *testing.T) {
+	ctx := context.Background()
+	const peerId = "peerId"
+	var (
+		hashA, hashB = []byte{0xa}, []byte{0xb}
+		// the peer lacks "local"
+		onlyLocal = ldiff.Differing{RemovedIds: []string{"local"}}
+		withheld  = treesyncer.GatedRound{Withheld: []string{"local"}}
+		// the heads of the peer, and what they are in the diff
+		heads = []string{"h1", "h2"}
+		head  = headsHash(heads)
+	)
+
+	t.Run("with nothing to read the next rounds leave the walk out, and the tree syncer is told", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Equal(t, []treesyncer.GatedRound{withheld}, fx.syncer.rounds)
+		require.Zero(t, fx.syncer.unchanged)
+		// the round counts from its start
+		walkedAt := fx.reads.peers[peerId].walkedAt
+		require.WithinDuration(t, time.Now(), walkedAt, time.Minute)
+		require.True(t, walkedAt.Before(fx.syncer.gatedAt))
+
+		// the diff mock expects no walk
+		for range 2 {
+			fx.round(p, hashA, false)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		assert.Len(t, fx.syncer.rounds, 1)
+		assert.Equal(t, 2, fx.syncer.unchanged)
+	})
+
+	t.Run("an object that differs is asked for until it is read, then withheld", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		differs := ldiff.Differing{ChangedIds: []string{"a", "b"}, RemoteHeads: []string{head, head}, RemovedIds: []string{"local"}}
+		asked := treesyncer.GatedRound{Existing: []string{"a", "b"}, Withheld: []string{"local"}}
+		for range 2 {
+			fx.round(p, hashA, false)
+			fx.walk(differs)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		require.Equal(t, []treesyncer.GatedRound{asked, asked}, fx.syncer.rounds)
+
+		// a request for a has brought nothing
+		fx.reads.ReadDone(peerId, "a", fx.reads.ReadStarted(peerId, "a"))
+		fx.round(p, hashA, false)
+		fx.walk(differs)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Equal(t, treesyncer.GatedRound{Existing: []string{"b"}, Withheld: []string{"local", "a"}}, fx.syncer.rounds[2])
+
+		// the peer has told its heads of b, and this side has them
+		fx.reads.PeerHeads(peerId, "b", heads)
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Len(t, fx.syncer.rounds, 3)
+		require.Equal(t, 1, fx.syncer.unchanged)
+
+		// a round that is asked for walks: nothing is left to ask the peer for
+		fx.round(p, hashA, false)
+		fx.walk(differs)
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Equal(t, treesyncer.GatedRound{Withheld: []string{"local", "a", "b"}}, fx.syncer.rounds[3])
+	})
+
+	t.Run("an object the peer has at other heads is asked for again", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.reads.PeerHeads(peerId, "a", heads)
+		fx.round(p, hashA, false)
+		fx.walk(ldiff.Differing{ChangedIds: []string{"a"}, RemoteHeads: []string{head}})
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Equal(t, []treesyncer.GatedRound{{Withheld: []string{"a"}}}, fx.syncer.rounds)
+
+		fx.round(p, hashB, false)
+		fx.walk(ldiff.Differing{ChangedIds: []string{"a"}, RemoteHeads: []string{headsHash([]string{"h3"})}})
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Equal(t, treesyncer.GatedRound{Existing: []string{"a"}}, fx.syncer.rounds[1])
+	})
+
+	t.Run("every round walks while this side lacks an object", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		for _, missing := range [][]string{{"a", "b"}, {"b"}, nil} {
+			fx.round(p, hashA, false)
+			fx.walk(ldiff.Differing{NewIds: missing})
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		assert.Equal(t, []treesyncer.GatedRound{{Missing: []string{"a", "b"}}, {Missing: []string{"b"}}, {}}, fx.syncer.rounds)
+
+		// nothing is left to read: the diff mock expects no walk
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 3)
+		assert.Equal(t, 1, fx.syncer.unchanged)
+	})
+
+	t.Run("an object that is deleted on this side is not waited for", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, false)
+		defer fx.stop()
+		fx.deletionStateMock = mock_deletionstate.NewMockObjectDeletionState(fx.ctrl)
+		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string {
+			return slices.DeleteFunc(ids, func(id string) bool { return id == "deleted" })
+		})
+		fx.diffSyncer.deletionState = fx.deletionStateMock
+		fx.diffSyncer.treeSyncer = fx.syncer
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(ldiff.Differing{NewIds: []string{"deleted"}})
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Equal(t, []treesyncer.GatedRound{{Missing: []string{}}}, fx.syncer.rounds)
+
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Equal(t, 1, fx.syncer.unchanged)
+	})
+
+	t.Run("every round walks while the acl differs", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		for range 2 {
+			fx.round(p, hashA, false)
+			fx.walk(ldiff.Differing{ChangedIds: []string{"aclId"}, RemoteHeads: []string{head}})
+			fx.aclMock.EXPECT().SyncWithPeer(gomock.Any(), p).Return(nil)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		assert.Equal(t, []treesyncer.GatedRound{{}, {}}, fx.syncer.rounds)
+		assert.Zero(t, fx.syncer.unchanged)
+	})
+
+	t.Run("a round the tree syncer has failed is done again", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.syncer.err = fmt.Errorf("tree syncer failed")
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
+		fx.syncer.err = nil
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Len(t, fx.syncer.rounds, 2)
+
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Equal(t, 1, fx.syncer.unchanged)
+	})
+
+	t.Run("a walk that fails is tried again in the next round", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.diffMock.EXPECT().DiffBelowRootWithHeads(gomock.Any(), gomock.Any()).Return(ldiff.Differing{}, fmt.Errorf("walk failed"))
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Empty(t, fx.syncer.rounds)
+
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 1)
+	})
+
+	t.Run("the key-value store is asked for until it is read", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		differs := ldiff.Differing{ChangedIds: []string{"store"}, RemoteHeads: []string{"kv1"}}
+		for range 2 {
+			fx.round(p, hashA, false)
+			fx.walk(differs)
+			fx.kvMock.EXPECT().SyncWithPeer(p).Return(nil)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+
+		fx.reads.ReadDone(peerId, "store", fx.reads.ReadStarted(peerId, "store"))
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Equal(t, 1, fx.syncer.unchanged)
+
+		// read at the head of the peer: a walk asks for it no more, until the head changes
+		fx.round(p, hashA, false)
+		fx.walk(differs)
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		fx.round(p, hashB, false)
+		fx.walk(ldiff.Differing{ChangedIds: []string{"store"}, RemoteHeads: []string{"kv2"}})
+		fx.kvMock.EXPECT().SyncWithPeer(p).Return(nil)
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Equal(t, []treesyncer.GatedRound{{}, {}, {}, {}}, fx.syncer.rounds)
+	})
+
+	t.Run("a key-value store that only this side has is not asked for", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		// the key-value mock expects no sync
+		fx.round(p, hashA, false)
+		fx.walk(ldiff.Differing{RemovedIds: []string{"store", "local"}})
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Equal(t, []treesyncer.GatedRound{withheld}, fx.syncer.rounds)
+
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Equal(t, 1, fx.syncer.unchanged)
+	})
+
+	t.Run("a new hash of the peer is walked a period after the last walk", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
+		fx.later(peerId, readOnlyPeriod-time.Second)
+		fx.round(p, hashB, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Len(t, fx.syncer.rounds, 1)
+		require.Equal(t, 1, fx.syncer.unchanged)
+
+		fx.later(peerId, time.Second)
+		fx.round(p, hashB, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 2)
+	})
+
+	t.Run("a new hash of this side is walked a period after the last walk", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
+		fx.localHash = "ddeeff"
+		fx.later(peerId, readOnlyPeriod-time.Second)
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Len(t, fx.syncer.rounds, 1)
+
+		fx.later(peerId, time.Second)
+		fx.round(p, hashA, false)
+		fx.walk(ldiff.Differing{RemovedIds: []string{"local", "other"}})
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Equal(t, treesyncer.GatedRound{Withheld: []string{"local", "other"}}, fx.syncer.rounds[1])
+	})
+
+	t.Run("a new hash is walked at once on a new connection", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		fx.round(newConnPeer(), hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
+		fx.round(newConnPeer(), hashB, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 2)
+	})
+
+	t.Run("the same hashes are walked again once in a while", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
+		fx.later(peerId, sameHashWalkEvery-time.Second)
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Len(t, fx.syncer.rounds, 1)
+
+		fx.later(peerId, time.Second)
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 2)
+	})
+
+	t.Run("a round that is asked for walks, and the periodic rounds count from it", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		fx.later(peerId, readOnlyPeriod)
+
+		fx.round(p, hashB, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		require.Len(t, fx.syncer.rounds, 2)
+
+		fx.later(peerId, readOnlyPeriod-time.Second)
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 2)
+		assert.Equal(t, 1, fx.syncer.unchanged)
+	})
+
+	t.Run("of two rounds at once with a peer the one that has started last counts", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		headX, headY := headsHash([]string{"hx"}), headsHash([]string{"hy"})
+		var (
+			walking, walked = make(chan struct{}), make(chan struct{})
+			handed, taken   = make(chan struct{}), make(chan struct{})
+		)
+		fx.round(p, hashA, false)
+		fx.round(p, hashB, false)
+		gomock.InOrder(
+			// the periodic round walks before the peer has changed y, and ends its walk last
+			fx.diffMock.EXPECT().DiffBelowRootWithHeads(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(context.Context, ldiff.Remote) (ldiff.Differing, error) {
+					close(walking)
+					<-walked
+					return ldiff.Differing{ChangedIds: []string{"x"}, RemoteHeads: []string{headX}}, nil
+				}),
+			fx.diffMock.EXPECT().DiffBelowRootWithHeads(gomock.Any(), gomock.Any()).Return(
+				ldiff.Differing{ChangedIds: []string{"x", "y"}, RemoteHeads: []string{headX, headY}}, nil),
+		)
+		fx.syncer.onGated = func(round treesyncer.GatedRound) {
+			if slices.Contains(round.Existing, "y") {
+				close(handed)
+				<-taken
+			}
+		}
+		// reached fails the test when a round does not get as far as ch
+		reached := func(ch <-chan struct{}) {
+			select {
+			case <-ch:
+			case <-time.After(10 * time.Second):
+				require.FailNow(t, "a round has stopped")
+			}
+		}
+		run := func(round func(context.Context) error) <-chan struct{} {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				assert.NoError(t, round(ctx))
+			}()
+			return done
+		}
+		periodic := run(fx.diffSyncer.SyncPeriodic)
+		reached(walking)
+		asked := run(fx.diffSyncer.Sync)
+		reached(handed)
+		close(walked)
+		reached(periodic)
+		close(taken)
+		reached(asked)
+		fx.syncer.onGated = nil
+
+		// x is read, and the request for y has failed: the next round walks
+		fx.reads.ReadDone(peerId, "x", fx.reads.ReadStarted(peerId, "x"))
+		fx.round(p, hashB, false)
+		fx.walk(ldiff.Differing{ChangedIds: []string{"x", "y"}, RemoteHeads: []string{headX, headY}})
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Zero(t, fx.syncer.unchanged)
+		assert.Equal(t, treesyncer.GatedRound{Existing: []string{"y"}, Withheld: []string{"x"}}, fx.syncer.rounds[2])
+	})
+
+	t.Run("a peer that takes writes again gets everything in every round, and is walked from the start when it refuses again", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
+		for range 2 {
+			fx.round(p, hashA, true)
+			fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Any()).Return(nil, nil, []string{"local"}, nil)
+			fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), p, []string{"local"}, nil).Return(nil)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		require.Empty(t, fx.reads.peers)
+
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 2)
+		assert.Zero(t, fx.syncer.unchanged)
+	})
+
+	t.Run("a peer in sync is compared in every round", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		// the hash of this side
+		same := []byte{0xaa, 0xbb, 0xcc}
+		for range 2 {
+			fx.round(p, same, false)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		require.Equal(t, []treesyncer.GatedRound{{}, {}}, fx.syncer.rounds)
+		require.Zero(t, fx.syncer.unchanged)
+
+		// a change on this side: the peer has nothing new, so no walk before a period has passed
+		fx.localHash = "ddeeff"
+		fx.round(p, same, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Len(t, fx.syncer.rounds, 2)
+		assert.Equal(t, 1, fx.syncer.unchanged)
+	})
+
+	t.Run("a peer that tells no hash is walked in every round", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		for range 2 {
+			fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{p}, nil)
+			fx.gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
+			fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+			fx.walk(onlyLocal)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		assert.Len(t, fx.syncer.rounds, 2)
+	})
+
+	t.Run("a tree syncer without the extension gets everything in every round", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, false)
+		defer fx.stop()
+		p := newConnPeer()
+		for range 3 {
+			fx.round(p, hashA, false)
+			fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Any()).Return(nil, []string{"changed"}, []string{"local"}, nil)
+			fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), p, []string{"local", "changed"}, nil).Return(nil)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		assert.Empty(t, fx.reads.peers)
+	})
+
+	t.Run("a space without reads keeps what only this side has apart in every round", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		fx.diffSyncer.reads = nil
+		p := newConnPeer()
+		for range 2 {
+			fx.round(p, hashA, false)
+			fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Any()).Return(nil, []string{"changed"}, []string{"local"}, nil)
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		}
+		round := treesyncer.GatedRound{Existing: []string{"changed"}, Withheld: []string{"local"}}
+		assert.Equal(t, []treesyncer.GatedRound{round, round}, fx.syncer.rounds)
+	})
+}
+
+// TestDiffSyncer_ReadOnly_Diffs runs the rounds of a peer that refuses against diffs of
+// both sides, filled as head sync fills them.
+func TestDiffSyncer_ReadOnly_Diffs(t *testing.T) {
+	ctx := context.Background()
+	const peerId = "peerId"
+	fx := newReadOnlyFixture(t, true)
+	defer fx.stop()
+	fx.stateStorage.EXPECT().SetHash(gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
+	fx.deletionStateMock.EXPECT().Exists(gomock.Any()).AnyTimes().Return(false)
+	side := func() *DiffManager {
+		return NewDiffManager(ldiff.New(32, 256), fx.storageMock, fx.aclMock, fx.headSync.log, ctx, fx.deletionStateMock)
+	}
+	local, remote := side(), side()
+	fx.diffSyncer.diffManager = local
+	set := func(dm *DiffManager, id string, heads ...string) {
+		dm.UpdateHeads(headstorage.HeadsEntry{Id: id, Heads: heads})
+	}
+	for i := range 500 {
+		id := fmt.Sprintf("tree%d", i)
+		set(local, id, "head")
+		set(remote, id, "head")
+	}
+	// this side is ahead in one tree and has one the peer lacks
+	set(local, "ahead", "mine1", "mine2")
+	set(remote, "ahead", "theirs1", "theirs2")
+	set(local, "local", "mine")
+
+	// requests has the number of ranges of every request of a round
+	var requests []int
+	p := newConnPeer()
+	round := func(periodic bool) {
+		requests = requests[:0]
+		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{p}, nil)
+		fx.gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
+		if periodic {
+			require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		} else {
+			require.NoError(t, fx.diffSyncer.Sync(ctx))
+		}
+	}
+	fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
+		func(ctx context.Context, req *spacesyncproto.HeadSyncRequest) (*spacesyncproto.HeadSyncResponse, error) {
+			requests = append(requests, len(req.Ranges))
+			return HandleRangeRequest(ctx, remote.diff, req)
+		})
+	// the check of the hashes is one request for one range
+	onlyCheck := []int{1}
+
+	round(true)
+	require.Greater(t, len(requests), 1, "the first round walks")
+	require.Equal(t, []treesyncer.GatedRound{{Existing: []string{"ahead"}, Withheld: []string{"local"}}}, fx.syncer.rounds)
+
+	// the tree tells what the peer has answered: its heads, which this side has, in the
+	// order of the peer's storage
+	fx.reads.PeerHeads(peerId, "ahead", []string{"theirs2", "theirs1"})
+	for range 3 {
+		round(true)
+		require.Equal(t, onlyCheck, requests)
+	}
+	require.Len(t, fx.syncer.rounds, 1)
+	require.Equal(t, 3, fx.syncer.unchanged)
+
+	// a round that is asked for walks, and finds nothing to ask the peer for
+	round(false)
+	require.Greater(t, len(requests), 1)
+	require.Equal(t, treesyncer.GatedRound{Withheld: []string{"local", "ahead"}}, fx.syncer.rounds[1])
+
+	// the peer gets a change of the tree and a new tree: not walked before a period has passed
+	set(remote, "ahead", "theirs3")
+	set(remote, "new", "theirs")
+	round(true)
+	require.Equal(t, onlyCheck, requests)
+	fx.later(peerId, readOnlyPeriod)
+	round(true)
+	require.Greater(t, len(requests), 1)
+	require.Equal(t, treesyncer.GatedRound{Existing: []string{"ahead"}, Missing: []string{"new"}, Withheld: []string{"local"}}, fx.syncer.rounds[2])
+
+	// the new tree is not here yet: the next round walks again
+	fx.reads.ReadDone(peerId, "ahead", fx.reads.ReadStarted(peerId, "ahead"))
+	round(true)
+	require.Greater(t, len(requests), 1)
+	require.Equal(t, treesyncer.GatedRound{Missing: []string{"new"}, Withheld: []string{"local", "ahead"}}, fx.syncer.rounds[3])
+
+	// with the new tree read the rounds are checks again
+	set(local, "new", "theirs")
+	round(true)
+	require.Greater(t, len(requests), 1)
+	require.Equal(t, treesyncer.GatedRound{Withheld: []string{"local", "ahead"}}, fx.syncer.rounds[4])
+	round(true)
+	assert.Equal(t, onlyCheck, requests)
+	assert.Len(t, fx.syncer.rounds, 5)
 }

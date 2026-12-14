@@ -33,20 +33,33 @@ type PullFilter interface {
 // GatedRound is what a head sync round has found against a peer that would refuse the
 // writes of this account.
 type GatedRound struct {
-	// Existing are the objects both sides have, with different heads
+	// Existing are the objects both sides have, of which the peer may have something
+	// this side lacks
 	Existing []string
 	// Missing are the objects only the peer has
 	Missing []string
-	// Withheld are the objects only this side has: the peer would refuse them
+	// Withheld are the objects of which the peer has nothing this side lacks, and this
+	// side something the peer would refuse
 	Withheld []string
 }
 
-// GatedSyncer is an optional extension of the registered TreeSyncer. Head sync calls
-// SyncGated in place of SyncAll for a peer that would refuse the writes of this account
-// (see syncdeps.PushGate). Existing and Missing sync as in SyncAll. Withheld are not in
-// sync with the peer, and asking it for them is of no use until it takes writes again.
-// A TreeSyncer without the extension gets SyncAll with the withheld objects among the
-// existing ones.
+// GatedSyncer is an optional extension of the registered TreeSyncer. For a peer that
+// would refuse the writes of this account (see syncdeps.PushGate) head sync calls it in
+// place of SyncAll, once in every round that reaches the peer. Existing and Missing
+// sync as in SyncAll: head sync learns from the sync of an Existing object with the
+// peer that it is read, and compares the objects in every round until all are and none
+// is missing. Withheld are not in sync with the peer, and asking it for them is of no
+// use until it takes writes again. A TreeSyncer without the extension gets SyncAll in
+// every round, with the withheld objects among the existing ones, and every round
+// compares the objects.
 type GatedSyncer interface {
+	// SyncGated is called in a round that has compared the objects. The round is empty
+	// when the two sides are in sync.
 	SyncGated(ctx context.Context, p peer.Peer, round GatedRound) error
+	// SyncUnchanged is called in a periodic round that has not compared the objects: the
+	// last comparison has left nothing to read, and what the peer has got since comes
+	// over the stream. The Existing objects of the last SyncGated are read, so all it
+	// has told of are withheld now. The next comparison tells of the objects either
+	// side has changed since, a read-only period after the last one (see config.Config).
+	SyncUnchanged(ctx context.Context, p peer.Peer) error
 }

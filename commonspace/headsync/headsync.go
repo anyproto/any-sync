@@ -62,6 +62,8 @@ type headSync struct {
 	keyValue           kvinterfaces.KeyValueService
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
+	// reads is nil where no round is left out
+	reads *peerReads
 }
 
 func New() HeadSync {
@@ -86,10 +88,11 @@ func (h *headSync) Init(a *app.App) (err error) {
 	h.deletionState = a.MustComponent(deletionstate.CName).(deletionstate.ObjectDeletionState)
 	h.keyValue = a.MustComponent(kvinterfaces.CName).(kvinterfaces.KeyValueService)
 	h.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
+	h.reads, _ = a.Component(syncdeps.CNamePeerReads).(*peerReads)
 	h.diffManager = NewDiffManager(diff, h.storage, h.syncAcl, h.log, context.Background(), h.deletionState)
 	h.syncer = createDiffSyncer(h)
 	sync := func(ctx context.Context) (err error) {
-		return h.syncer.Sync(ctx)
+		return h.syncer.SyncPeriodic(ctx)
 	}
 	h.periodicSync = periodicsync.NewPeriodicSync(h.syncPeriod, time.Minute, sync, h.log)
 	h.syncer.Init()
@@ -112,11 +115,12 @@ func (h *headSync) Run(ctx context.Context) (err error) {
 	return
 }
 
-// DiffSync runs a single head-sync (diff) round immediately, using the same
-// logic as the periodic loop, and resets the periodic timer so the next
-// scheduled round is pushed out. It blocks until the round completes and
-// returns its error verbatim. Safe to call concurrently with the periodic loop
-// and before Run/after Close.
+// DiffSync runs a single head-sync (diff) round immediately and resets the
+// periodic timer so the next scheduled round is pushed out. Unlike a round of
+// the periodic loop it walks the diff with every peer that differs, also with
+// one that is known to have nothing to read. It blocks until the round
+// completes and returns its error verbatim. Safe to call concurrently with the
+// periodic loop and before Run/after Close.
 func (h *headSync) DiffSync(ctx context.Context) error {
 	err := h.syncer.Sync(ctx)
 	h.periodicSync.ResetTimer()

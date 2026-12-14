@@ -88,21 +88,36 @@ func (dm *DiffManager) FillDiff(ctx context.Context) error {
 }
 
 func (dm *DiffManager) TryDiff(ctx context.Context, rdiff RemoteDiff) (newIds, changedIds, removedIds []string, err error) {
-	needsSync, err := rdiff.DiffTypeCheck(ctx, dm.diff)
-	err = rpcerr.Unwrap(err)
+	ids, err := dm.tryDiff(ctx, rdiff, walkOpts{})
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if needsSync {
-		// the root hashes differ already: starting below the root skips the remote's root
-		// summary, which nodes and peers answer from a cache with a placeholder count
-		newIds, changedIds, removedIds, err = dm.diff.DiffBelowRoot(ctx, rdiff)
-		err = rpcerr.Unwrap(err)
-		if err != nil {
-			return nil, nil, nil, err
-		}
+	return ids.newIds, ids.changedIds, ids.removedIds, nil
+}
+
+// tryDiff compares the total hashes and, when they differ, walks the diff.
+func (dm *DiffManager) tryDiff(ctx context.Context, rdiff RemoteDiff, opts walkOpts) (ids diffIds, err error) {
+	ids.remoteHash, ids.differs, err = rdiff.DiffTypeCheck(ctx, dm.diff)
+	if err = rpcerr.Unwrap(err); err != nil || !ids.differs {
+		return ids, err
 	}
-	return newIds, changedIds, removedIds, nil
+	if opts.skip != nil && opts.skip(ids.remoteHash) {
+		ids.skipped = true
+		return ids, nil
+	}
+	// the root hashes differ already: starting below the root skips the remote's root
+	// summary, which nodes and peers answer from a cache with a placeholder count
+	if opts.heads {
+		var res ldiff.Differing
+		res, err = dm.diff.DiffBelowRootWithHeads(ctx, rdiff)
+		ids.newIds, ids.changedIds, ids.removedIds, ids.remoteHeads = res.NewIds, res.ChangedIds, res.RemovedIds, res.RemoteHeads
+	} else {
+		ids.newIds, ids.changedIds, ids.removedIds, err = dm.diff.DiffBelowRoot(ctx, rdiff)
+	}
+	if err = rpcerr.Unwrap(err); err != nil {
+		return diffIds{}, err
+	}
+	return ids, nil
 }
 
 func (dm *DiffManager) UpdateHeads(update headstorage.HeadsEntry) {
@@ -141,4 +156,36 @@ func (dm *DiffManager) HandleRangeRequest(ctx context.Context, req *spacesyncpro
 
 func (dm *DiffManager) AllIds() []string {
 	return dm.diff.Ids()
+}
+
+// walkOpts tell tryDiff how to walk the diff.
+type walkOpts struct {
+	// skip tells, for the total hash of the remote, that the walk is left out
+	skip func(remoteHash []byte) bool
+	// heads asks for the heads the remote has for the changed ids
+	heads bool
+}
+
+// diffIds are the ids in which the local diff differs from a remote one.
+type diffIds struct {
+	newIds, changedIds, removedIds []string
+	// remoteHeads are the heads the remote has for changedIds, when they were asked for
+	remoteHeads []string
+	// remoteHash is the total hash of the remote
+	remoteHash []byte
+	// differs tells that the total hashes differ
+	differs bool
+	// skipped tells that the hashes differ and the walk was left out
+	skipped bool
+}
+
+// headsOfChanged returns, by id, the heads the remote has for the changed ids.
+func (ids diffIds) headsOfChanged() map[string]string {
+	heads := make(map[string]string, len(ids.changedIds))
+	for i, id := range ids.changedIds {
+		if i < len(ids.remoteHeads) {
+			heads[id] = ids.remoteHeads[i]
+		}
+	}
+	return heads
 }
