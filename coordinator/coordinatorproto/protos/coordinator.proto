@@ -652,14 +652,16 @@ message AccountGrantsResult {
 }
 
 enum AccountGrantsStatus {
+  // GrantsStatusUnknown - the coordinator did not say; the caller treats the entry as not applied
+  GrantsStatusUnknown = 0;
   // GrantsApplied - the set is stored, or an equal set with this revision was stored before
-  GrantsApplied = 0;
+  GrantsApplied = 1;
   // GrantsStale - the stored revision is newer; nothing changed
-  GrantsStale = 1;
+  GrantsStale = 2;
   // GrantsConflict - the stored set has this revision and other content; nothing changed
-  GrantsConflict = 2;
+  GrantsConflict = 3;
   // GrantsInvalid - the entry is malformed or repeats another entry of the request
-  GrantsInvalid = 3;
+  GrantsInvalid = 4;
 }
 
 message GetSyncReceiptRequest {}

@@ -45,6 +45,12 @@ type vectorGrantsEntry struct {
 	Grants   []vectorGrant `json:"grants"`
 }
 
+// vectorRejected is bytes a verifier must refuse.
+type vectorRejected struct {
+	Name string `json:"name"`
+	Raw  string `json:"rawHex"`
+}
+
 type vectors struct {
 	NetworkKeySeed  string              `json:"networkKeySeedHex"`
 	AccountKeySeed  string              `json:"accountKeySeedHex"`
@@ -53,8 +59,54 @@ type vectors struct {
 	AccountKeyProto string              `json:"accountKeyProtoHex"`
 	SignedPrefix    string              `json:"signedPrefixHex"`
 	Receipts        []vectorReceipt     `json:"receipts"`
+	Rejected        []vectorRejected    `json:"rejectedReceipts"`
 	GrantsEntries   []vectorGrantsEntry `json:"accountGrantsSetEntries"`
 	GrantsRequest   string              `json:"accountGrantsSetRequestHex"`
+}
+
+// signedRaw returns a SignedReceipt of the payload bytes with the key's signature over signed.
+func signedRaw(t *testing.T, key crypto.PrivKey, payload, signed []byte) []byte {
+	sign, err := key.Sign(signed)
+	require.NoError(t, err)
+	raw, err := (&authproto.SignedReceipt{Payload: payload, Signature: sign}).MarshalVT()
+	require.NoError(t, err)
+	return raw
+}
+
+// rejectedVectors builds receipts the network key signed and a verifier still refuses.
+func rejectedVectors(t *testing.T, networkKey crypto.PrivKey, account crypto.PubKey) []vectorRejected {
+	identity, err := account.Marshall()
+	require.NoError(t, err)
+	payload := func(change func(p *authproto.ReceiptPayload)) []byte {
+		p := &authproto.ReceiptPayload{
+			Version:         ReceiptVersion,
+			NetworkId:       networkKey.GetPublic().Network(),
+			AccountIdentity: identity,
+			IssuedAt:        1767225600,
+			ValidUntil:      1767312000,
+		}
+		change(p)
+		data, err := p.MarshalVT()
+		require.NoError(t, err)
+		return data
+	}
+	valid := payload(func(*authproto.ReceiptPayload) {})
+	properly := func(data []byte) []byte { return signedRaw(t, networkKey, data, signedBytes(data)) }
+	var res []vectorRejected
+	for _, v := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"signature over the payload without the prefix", signedRaw(t, networkKey, valid, valid)},
+		{"version 0", properly(payload(func(p *authproto.ReceiptPayload) { p.Version = 0 }))},
+		{"version 2", properly(payload(func(p *authproto.ReceiptPayload) { p.Version = 2 }))},
+		{"another network in the payload", properly(payload(func(p *authproto.ReceiptPayload) { p.NetworkId = "other" }))},
+		{"no account", properly(payload(func(p *authproto.ReceiptPayload) { p.AccountIdentity = nil }))},
+		{"a payload that is no message", properly([]byte{0xff, 0xff, 0xff})},
+	} {
+		res = append(res, vectorRejected{Name: v.name, Raw: hex.EncodeToString(v.raw)})
+	}
+	return res
 }
 
 func (g vectorGrant) proto() *authproto.Grant {
@@ -119,6 +171,7 @@ func TestVectors(t *testing.T) {
 		r.Raw = hex.EncodeToString(raw)
 		got.Receipts = append(got.Receipts, r)
 	}
+	got.Rejected = rejectedVectors(t, networkKey, accountKey.GetPublic())
 	req := &coordinatorproto.AccountGrantsSetRequest{}
 	for _, e := range v.GrantsEntries {
 		req.Entries = append(req.Entries, &coordinatorproto.AccountGrantsEntry{
@@ -149,6 +202,50 @@ func TestVectors(t *testing.T) {
 		assert.Equal(t, r.ValidUntil, payload.ValidUntil, r.Name)
 		assert.Len(t, payload.Grants, len(r.Grants), r.Name)
 		assert.Equal(t, accountProto, payload.AccountIdentity, r.Name)
+	}
+	require.NotEmpty(t, v.Rejected)
+	for _, r := range v.Rejected {
+		raw, err := hex.DecodeString(r.Raw)
+		require.NoError(t, err)
+		_, err = VerifyReceipt(v.NetworkId, raw)
+		assert.Error(t, err, r.Name)
+	}
+}
+
+// The network key's signature is not enough: what it signed is checked too.
+func TestVerifyReceipt_SignedButRefused(t *testing.T) {
+	fx := newReceiptFixture(t)
+	identity, err := fx.account.Marshall()
+	require.NoError(t, err)
+	signed := func(p *authproto.ReceiptPayload) []byte {
+		data, err := p.MarshalVT()
+		require.NoError(t, err)
+		return signedRaw(t, fx.networkKey, data, signedBytes(data))
+	}
+	valid := func() *authproto.ReceiptPayload {
+		return &authproto.ReceiptPayload{Version: ReceiptVersion, NetworkId: fx.networkId, AccountIdentity: identity, IssuedAt: 1, ValidUntil: 2}
+	}
+	_, err = VerifyReceipt(fx.networkId, signed(valid()))
+	require.NoError(t, err)
+
+	for name, tc := range map[string]struct {
+		raw      []byte
+		expected error
+	}{
+		"version 0":       {signed(&authproto.ReceiptPayload{NetworkId: fx.networkId, AccountIdentity: identity}), ErrReceiptVersion},
+		"version 2":       {signed(&authproto.ReceiptPayload{Version: 2, NetworkId: fx.networkId, AccountIdentity: identity}), ErrReceiptVersion},
+		"another network": {signed(&authproto.ReceiptPayload{Version: ReceiptVersion, NetworkId: "other", AccountIdentity: identity}), ErrReceiptNetwork},
+		"no network":      {signed(&authproto.ReceiptPayload{Version: ReceiptVersion, AccountIdentity: identity}), ErrReceiptNetwork},
+		"no account":      {signed(&authproto.ReceiptPayload{Version: ReceiptVersion, NetworkId: fx.networkId}), ErrReceiptMalformed},
+		"no message":      {signedRaw(t, fx.networkKey, []byte{0xff, 0xff}, signedBytes([]byte{0xff, 0xff})), ErrReceiptMalformed},
+		"signed without the prefix": {func() []byte {
+			data, err := valid().MarshalVT()
+			require.NoError(t, err)
+			return signedRaw(t, fx.networkKey, data, data)
+		}(), ErrReceiptSignature},
+	} {
+		_, err := VerifyReceipt(fx.networkId, tc.raw)
+		assert.ErrorIs(t, err, tc.expected, name)
 	}
 }
 

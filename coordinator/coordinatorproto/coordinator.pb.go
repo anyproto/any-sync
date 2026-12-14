@@ -658,29 +658,33 @@ func (NotifyEventType) EnumDescriptor() ([]byte, []int) {
 type AccountGrantsStatus int32
 
 const (
+	// GrantsStatusUnknown - the coordinator did not say; the caller treats the entry as not applied
+	AccountGrantsStatus_GrantsStatusUnknown AccountGrantsStatus = 0
 	// GrantsApplied - the set is stored, or an equal set with this revision was stored before
-	AccountGrantsStatus_GrantsApplied AccountGrantsStatus = 0
+	AccountGrantsStatus_GrantsApplied AccountGrantsStatus = 1
 	// GrantsStale - the stored revision is newer; nothing changed
-	AccountGrantsStatus_GrantsStale AccountGrantsStatus = 1
+	AccountGrantsStatus_GrantsStale AccountGrantsStatus = 2
 	// GrantsConflict - the stored set has this revision and other content; nothing changed
-	AccountGrantsStatus_GrantsConflict AccountGrantsStatus = 2
+	AccountGrantsStatus_GrantsConflict AccountGrantsStatus = 3
 	// GrantsInvalid - the entry is malformed or repeats another entry of the request
-	AccountGrantsStatus_GrantsInvalid AccountGrantsStatus = 3
+	AccountGrantsStatus_GrantsInvalid AccountGrantsStatus = 4
 )
 
 // Enum value maps for AccountGrantsStatus.
 var (
 	AccountGrantsStatus_name = map[int32]string{
-		0: "GrantsApplied",
-		1: "GrantsStale",
-		2: "GrantsConflict",
-		3: "GrantsInvalid",
+		0: "GrantsStatusUnknown",
+		1: "GrantsApplied",
+		2: "GrantsStale",
+		3: "GrantsConflict",
+		4: "GrantsInvalid",
 	}
 	AccountGrantsStatus_value = map[string]int32{
-		"GrantsApplied":  0,
-		"GrantsStale":    1,
-		"GrantsConflict": 2,
-		"GrantsInvalid":  3,
+		"GrantsStatusUnknown": 0,
+		"GrantsApplied":       1,
+		"GrantsStale":         2,
+		"GrantsConflict":      3,
+		"GrantsInvalid":       4,
 	}
 )
 
@@ -4357,7 +4361,7 @@ func (x *AccountGrantsResult) GetStatus() AccountGrantsStatus {
 	if x != nil {
 		return x.Status
 	}
-	return AccountGrantsStatus_GrantsApplied
+	return AccountGrantsStatus_GrantsStatusUnknown
 }
 
 func (x *AccountGrantsResult) GetStoredRevision() uint64 {
@@ -4763,12 +4767,13 @@ const file_coordinator_coordinatorproto_protos_coordinator_proto_rawDesc = "" +
 	"\x0fNotifyEventType\x12\x14\n" +
 	"\x10UnspecifiedEvent\x10\x00\x12\x18\n" +
 	"\x14InboxNewMessageEvent\x10\x01\x12\x1d\n" +
-	"\x19NetworkConfigChangedEvent\x10\x02*`\n" +
-	"\x13AccountGrantsStatus\x12\x11\n" +
-	"\rGrantsApplied\x10\x00\x12\x0f\n" +
-	"\vGrantsStale\x10\x01\x12\x12\n" +
-	"\x0eGrantsConflict\x10\x02\x12\x11\n" +
-	"\rGrantsInvalid\x10\x032\xa8\x12\n" +
+	"\x19NetworkConfigChangedEvent\x10\x02*y\n" +
+	"\x13AccountGrantsStatus\x12\x17\n" +
+	"\x13GrantsStatusUnknown\x10\x00\x12\x11\n" +
+	"\rGrantsApplied\x10\x01\x12\x0f\n" +
+	"\vGrantsStale\x10\x02\x12\x12\n" +
+	"\x0eGrantsConflict\x10\x03\x12\x11\n" +
+	"\rGrantsInvalid\x10\x042\xa8\x12\n" +
 	"\vCoordinator\x12J\n" +
 	"\tSpaceSign\x12\x1d.coordinator.SpaceSignRequest\x1a\x1e.coordinator.SpaceSignResponse\x12_\n" +
 	"\x10SpaceStatusCheck\x12$.coordinator.SpaceStatusCheckRequest\x1a%.coordinator.SpaceStatusCheckResponse\x12k\n" +

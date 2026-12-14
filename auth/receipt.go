@@ -20,10 +20,14 @@ const (
 )
 
 var (
+	// ErrReceiptMalformed is a receipt that does not decode or lacks a required part.
 	ErrReceiptMalformed = errors.New("sync receipt is malformed")
+	// ErrReceiptSignature is a receipt the network key did not sign.
 	ErrReceiptSignature = errors.New("sync receipt signature is incorrect")
-	ErrReceiptVersion   = errors.New("sync receipt version is not supported")
-	ErrReceiptNetwork   = errors.New("sync receipt network is incorrect")
+	// ErrReceiptVersion is a receipt of a version this package does not issue or accept.
+	ErrReceiptVersion = errors.New("sync receipt version is not supported")
+	// ErrReceiptNetwork is a receipt of another network, or a missing network key.
+	ErrReceiptNetwork = errors.New("sync receipt network is incorrect")
 )
 
 // ReceiptParams describes a receipt to issue.

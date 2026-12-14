@@ -12,6 +12,7 @@ import (
 var (
 	errGroup = rpcerr.ErrGroup(authproto.ErrCodes_ErrorOffset)
 
+	// ErrUnexpected is an auth failure without a code of its own.
 	ErrUnexpected = errGroup.Register(errors.New("unexpected auth error"), uint64(authproto.ErrCodes_Unexpected))
 	// ErrGrantRequired answers a write of an account that holds no grant covering it.
 	ErrGrantRequired = errGroup.Register(errors.New("grant required"), uint64(authproto.ErrCodes_GrantRequired))

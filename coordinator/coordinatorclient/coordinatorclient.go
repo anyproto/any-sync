@@ -338,6 +338,10 @@ func (c *coordinatorClient) AccountGrantsSet(ctx context.Context, entries []*coo
 		if err != nil {
 			return rpcerr.Unwrap(err)
 		}
+		// one result per entry, in order: anything else says nothing about the entries
+		if len(resp.Results) != len(entries) {
+			return coordinatorproto.ErrUnexpected
+		}
 		results = resp.Results
 		return nil
 	})
