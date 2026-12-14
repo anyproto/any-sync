@@ -130,6 +130,13 @@ func (p *testHeaderProvider) set(val string) {
 	p.headers = map[string][]byte{testHeader: []byte(val)}
 }
 
+// asks returns how many times the provider has been asked.
+func (p *testHeaderProvider) asks() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.asked)
+}
+
 func (p *testHeaderProvider) ProtoHeaders(peerId string) (map[string][]byte, uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -627,11 +634,8 @@ func TestPeer_NewGenerationDuringDelivery(t *testing.T) {
 		_, err := fx.AcquireDrpcConn(ctx)
 		delivered <- err
 	}()
-	require.Eventually(t, func() bool {
-		fx.mu.Lock()
-		defer fx.mu.Unlock()
-		return fx.headerRefresh != nil
-	}, time.Second, time.Millisecond)
+	// the acquisition asks once, the delivery once more: after that it carries v1
+	require.Eventually(t, func() bool { return provider.asks() == 2 }, time.Second, time.Millisecond)
 
 	provider.set("v2")
 	waited := make(chan error, 1)
@@ -643,7 +647,8 @@ func TestPeer_NewGenerationDuringDelivery(t *testing.T) {
 	close(hold)
 	require.NoError(t, <-delivered)
 	require.NoError(t, <-waited)
-	assert.Equal(t, []string{"v1", "v2"}, remote.wait(t, 2))
+	// the remote records a handshake after it has answered it: the order of the two is open
+	assert.ElementsMatch(t, []string{"v1", "v2"}, remote.wait(t, 2))
 	assert.Equal(t, uint64(2), fx.sentHeaderGen.Load())
 }
 
