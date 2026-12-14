@@ -1,0 +1,372 @@
+//go:generate mockgen -destination mock_auth/mock_auth.go github.com/anyproto/any-sync/auth AuthService
+package auth
+
+import (
+	"context"
+	"maps"
+	"sync"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/anyproto/any-sync/app"
+	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/metric"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/rpc/limiter/limiterproto"
+	"github.com/anyproto/any-sync/net/rpc/server"
+	"github.com/anyproto/any-sync/nodeconf"
+	"github.com/anyproto/any-sync/util/crypto"
+	"github.com/anyproto/any-sync/util/periodicsync"
+)
+
+const CName = "common.auth"
+
+var log = logger.NewNamed(CName)
+
+const (
+	defaultMaxReceiptPeriod = 24 * time.Hour
+	// clockLeeway is how far the clock of a receipt's issuer may run ahead of this node
+	clockLeeway = 5 * time.Minute
+	// sweepPeriod is how often expired accounts leave the cache and the CheckAuth budgets start over
+	sweepPeriod = time.Minute
+	// checkAuthBudget is how many CheckAuth calls an account has per sweepPeriod
+	checkAuthBudget = 60
+)
+
+// Action is a write that needs a grant.
+type Action struct {
+	// SpaceId is the space written to; empty for a write that belongs to no space.
+	SpaceId string
+	// Op names the operation in metrics.
+	Op   string
+	Perm authproto.Permission
+}
+
+// State is the verdict of a node on an action.
+type State struct {
+	// ValidUntil is the end of the latest grant that covers the action, 0 if none does.
+	ValidUntil uint64
+	Status     authproto.TokenStatus
+	// Enforced tells whether the node denies the write when Allowed is false.
+	Enforced bool
+	// Allowed tells whether a grant covers the action, whatever Enforced is.
+	Allowed bool
+}
+
+// Config configures the receipt checks of a node.
+type Config struct {
+	// MaxReceiptPeriod is the longest signed lifetime of a receipt the node accepts; 24h by default.
+	MaxReceiptPeriod time.Duration `yaml:"maxReceiptPeriod"`
+	// Enforced makes the node deny writes without a grant. While false it only counts them.
+	Enforced bool `yaml:"enforced"`
+}
+
+type configGetter interface {
+	GetAuth() Config
+}
+
+// AuthService decides whether the peer behind a request holds a grant for a write.
+// It reads the account and the receipt from the request context and asks nobody.
+type AuthService interface {
+	// IsAllow reports whether the write may go on. Without a grant it counts the write
+	// and, unless enforcement is on, still allows it.
+	IsAllow(ctx context.Context, action Action) bool
+	// Inspect returns the verdict on the action without counting it.
+	Inspect(ctx context.Context, action Action) State
+	app.ComponentRunnable
+}
+
+// New creates the service. Register it after nodeconf. It takes its Config from a config
+// component that has GetAuth and mounts Auth.CheckAuth when the app has a dRPC server.
+func New() AuthService {
+	return &authService{
+		accounts: map[string]*accountGrants{},
+		budgets:  map[string]int{},
+		now:      time.Now,
+	}
+}
+
+// accountGrants is what the valid receipts of an account add up to.
+type accountGrants struct {
+	grants grantSet
+	// receiptUntil is the latest end of a receipt of the account
+	receiptUntil uint64
+}
+
+// receipt is a verified receipt in the form the checks need.
+type receipt struct {
+	// account is the raw identity the receipt is issued to
+	account    string
+	grants     grantSet
+	issuedAt   uint64
+	validUntil uint64
+}
+
+type authService struct {
+	nodeConf   nodeconf.Service
+	history    nodeconf.HistoryStore
+	networkKey crypto.PubKey
+	metrics    *metrics
+	sweeper    periodicsync.PeriodicSync
+	now        func() time.Time
+	// verifyHeader is verify, bound once so a check passes it on without allocating
+	verifyHeader func(raw []byte) any
+	accounts     map[string]*accountGrants
+	budgets      map[string]int
+	networkId    string
+	exempt       exemptPeers
+	maxPeriod    uint64
+	mu           sync.RWMutex
+	budgetMu     sync.Mutex
+	enforced     bool
+}
+
+func (s *authService) Name() string {
+	return CName
+}
+
+func (s *authService) Init(a *app.App) (err error) {
+	s.nodeConf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
+	s.history, _ = a.Component(nodeconf.CNameStore).(nodeconf.HistoryStore)
+	s.verifyHeader = s.verify
+
+	var conf Config
+	if cg, ok := a.Component("config").(configGetter); ok {
+		conf = cg.GetAuth()
+	}
+	if conf.MaxReceiptPeriod <= 0 {
+		conf.MaxReceiptPeriod = defaultMaxReceiptPeriod
+	}
+	s.maxPeriod = uint64(conf.MaxReceiptPeriod / time.Second)
+	s.enforced = conf.Enforced
+
+	// the checks work from here on: a request may come before Run
+	s.networkId = s.nodeConf.Configuration().NetworkId
+	if s.networkKey, err = crypto.DecodeNetworkId(s.networkId); err != nil {
+		return err
+	}
+	s.exempt.nodeConf = s.nodeConf
+	s.nodeConf.ObserveChanges(s.exempt.update)
+	s.exempt.refresh()
+
+	if m, ok := a.Component(metric.CName).(metric.Metric); ok && m.Registry() != nil {
+		if s.metrics, err = newMetrics(m.Registry(), s.accountCount); err != nil {
+			return err
+		}
+	}
+	s.sweeper = periodicsync.NewPeriodicSyncDuration(sweepPeriod, 0, s.sweep, log)
+	if srv, ok := a.Component(server.CName).(server.DRPCServer); ok {
+		return authproto.DRPCRegisterAuth(srv, rpcHandler{s: s})
+	}
+	return nil
+}
+
+func (s *authService) Run(ctx context.Context) (err error) {
+	if s.history != nil {
+		s.exempt.loadHistory(ctx, s.history)
+	}
+	log.Info("auth service started", zap.Bool("enforced", s.enforced), zap.Uint64("maxReceiptPeriodSec", s.maxPeriod))
+	s.sweeper.Run()
+	return nil
+}
+
+func (s *authService) Close(ctx context.Context) (err error) {
+	if s.sweeper != nil {
+		s.sweeper.Close()
+	}
+	return nil
+}
+
+func (s *authService) IsAllow(ctx context.Context, action Action) bool {
+	st := s.evaluate(ctx, action, false)
+	if st.Allowed {
+		return true
+	}
+	s.metrics.countDenied(action.Op, st.Status, st.Enforced)
+	return !st.Enforced
+}
+
+func (s *authService) Inspect(ctx context.Context, action Action) State {
+	return s.evaluate(ctx, action, true)
+}
+
+// evaluate decides on the action. The exemption comes from the peer id the transport has
+// authenticated and is checked before the account is read: a missing account never exempts.
+// With refresh the receipt of the connection is taken into the cache even when the cache
+// already allows the action, so a renewed receipt reaches the other connections of the account.
+func (s *authService) evaluate(ctx context.Context, action Action, refresh bool) (st State) {
+	st.Enforced = s.enforced
+	if peerId, err := peer.CtxPeerId(ctx); err == nil && s.exempt.contains(peerId) {
+		st.Status = authproto.TokenStatus_PeerExempt
+		st.Allowed = true
+		return st
+	}
+	identity, err := peer.CtxIdentity(ctx)
+	if err != nil || len(identity) == 0 {
+		st.Status = authproto.TokenStatus_TokenMissing
+		return st
+	}
+	now := uint64(s.now().Unix())
+
+	grantUntil, receiptUntil := s.cached(identity, action)
+	if grantUntil > now && !refresh {
+		return State{ValidUntil: grantUntil, Status: authproto.TokenStatus_TokenValid, Enforced: st.Enforced, Allowed: true}
+	}
+
+	st.Status = authproto.TokenStatus_TokenMissing
+	if rc, sent := s.receiptOf(ctx); sent {
+		switch {
+		case rc == nil || rc.account != string(identity) || rc.issuedAt > now+uint64(clockLeeway/time.Second):
+			st.Status = authproto.TokenStatus_TokenInvalid
+		case rc.validUntil <= now:
+			st.Status = authproto.TokenStatus_TokenExpired
+		default:
+			s.remember(identity, rc)
+			grantUntil = max(grantUntil, rc.grants.end(action.Perm, action.SpaceId))
+			receiptUntil = max(receiptUntil, rc.validUntil)
+		}
+	}
+	switch {
+	case receiptUntil > now:
+		// a receipt of the account still runs, on this connection or on another one
+		st.Status = authproto.TokenStatus_TokenValid
+	case receiptUntil != 0 && st.Status == authproto.TokenStatus_TokenMissing:
+		st.Status = authproto.TokenStatus_TokenExpired
+	}
+	if grantUntil > now {
+		st.ValidUntil = grantUntil
+		st.Allowed = true
+	}
+	return st
+}
+
+// cached returns what the cache holds for the account: the end of the grant that covers
+// the action and the end of the latest receipt.
+func (s *authService) cached(identity []byte, action Action) (grantUntil, receiptUntil uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if acc := s.accounts[string(identity)]; acc != nil {
+		return acc.grants.end(action.Perm, action.SpaceId), acc.receiptUntil
+	}
+	return 0, 0
+}
+
+// receiptOf returns the receipt the connection behind ctx carries. sent tells whether it
+// carries one; a nil receipt is one that failed the checks. The checks run once per set of
+// headers, so a receipt costs one signature check however many requests ask.
+func (s *authService) receiptOf(ctx context.Context) (rc *receipt, sent bool) {
+	headers := peer.CtxPeerHeaders(ctx)
+	if _, sent = headers.Get(HeaderSyncReceipt); !sent {
+		return nil, false
+	}
+	rc, _ = headers.Memo(HeaderSyncReceipt, s.verifyHeader).(*receipt)
+	return rc, true
+}
+
+// verify runs the checks that do not depend on the time of the request or on the connection:
+// signature, version, network and the length of the signed lifetime.
+func (s *authService) verify(raw []byte) any {
+	rc, err := s.verifyReceipt(raw)
+	s.metrics.countVerified(err)
+	if err != nil {
+		return (*receipt)(nil)
+	}
+	return rc
+}
+
+func (s *authService) verifyReceipt(raw []byte) (rc *receipt, err error) {
+	payload, err := verifyReceipt(s.networkKey, s.networkId, raw)
+	if err != nil {
+		return nil, err
+	}
+	if payload.ValidUntil <= payload.IssuedAt || payload.ValidUntil-payload.IssuedAt > s.maxPeriod+uint64(clockLeeway/time.Second) {
+		return nil, ErrReceiptPeriod
+	}
+	return &receipt{
+		account:    string(payload.AccountIdentity),
+		grants:     newGrantSet(payload.Grants, payload.ValidUntil),
+		issuedAt:   payload.IssuedAt,
+		validUntil: payload.ValidUntil,
+	}, nil
+}
+
+// remember merges a valid receipt into the grants of its account. Per permission and scope
+// the latest end wins, so the order receipts come in does not matter and sending one again
+// extends nothing.
+func (s *authService) remember(identity []byte, rc *receipt) {
+	s.mu.RLock()
+	acc := s.accounts[string(identity)]
+	known := acc != nil && acc.receiptUntil >= rc.validUntil && acc.grants.includes(&rc.grants)
+	s.mu.RUnlock()
+	if known {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if acc = s.accounts[string(identity)]; acc == nil {
+		acc = &accountGrants{}
+		s.accounts[string(identity)] = acc
+	}
+	acc.grants.merge(&rc.grants)
+	acc.receiptUntil = max(acc.receiptUntil, rc.validUntil)
+}
+
+// sweep drops the accounts whose receipts have all ended and starts the CheckAuth budgets over.
+func (s *authService) sweep(context.Context) error {
+	now := uint64(s.now().Unix())
+	s.mu.Lock()
+	maps.DeleteFunc(s.accounts, func(_ string, acc *accountGrants) bool { return acc.receiptUntil <= now })
+	s.mu.Unlock()
+
+	s.budgetMu.Lock()
+	clear(s.budgets)
+	s.budgetMu.Unlock()
+	return nil
+}
+
+func (s *authService) accountCount() float64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return float64(len(s.accounts))
+}
+
+// spendBudget takes one CheckAuth call from the budget of the caller and reports whether it had one.
+// Exempt peers have no budget to spend.
+func (s *authService) spendBudget(ctx context.Context) bool {
+	peerId, _ := peer.CtxPeerId(ctx)
+	if s.exempt.contains(peerId) {
+		return true
+	}
+	key := peerId
+	if identity, err := peer.CtxIdentity(ctx); err == nil && len(identity) > 0 {
+		key = string(identity)
+	}
+	s.budgetMu.Lock()
+	defer s.budgetMu.Unlock()
+	if s.budgets[key] >= checkAuthBudget {
+		return false
+	}
+	s.budgets[key]++
+	return true
+}
+
+// rpcHandler serves Auth.CheckAuth.
+type rpcHandler struct {
+	s *authService
+}
+
+// CheckAuth returns the verdict of this node on a write the caller could make.
+func (h rpcHandler) CheckAuth(ctx context.Context, req *authproto.CheckAuthRequest) (*authproto.CheckAuthResponse, error) {
+	if !h.s.spendBudget(ctx) {
+		return nil, limiterproto.ErrLimitExceeded
+	}
+	st := h.s.Inspect(ctx, Action{SpaceId: req.SpaceId, Perm: req.Perm})
+	return &authproto.CheckAuthResponse{
+		Enforced:   st.Enforced,
+		Status:     st.Status,
+		Allowed:    st.Allowed,
+		ValidUntil: st.ValidUntil,
+	}, nil
+}

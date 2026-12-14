@@ -28,6 +28,8 @@ var (
 	ErrReceiptVersion = errors.New("sync receipt version is not supported")
 	// ErrReceiptNetwork is a receipt of another network, or a missing network key.
 	ErrReceiptNetwork = errors.New("sync receipt network is incorrect")
+	// ErrReceiptPeriod is a receipt signed for longer than a node accepts.
+	ErrReceiptPeriod = errors.New("sync receipt lifetime is out of bounds")
 )
 
 // ReceiptParams describes a receipt to issue.
