@@ -3,13 +3,21 @@ package authclient
 import (
 	"context"
 	"errors"
+	"math"
+	"net"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"storj.io/drpc"
+	"storj.io/drpc/drpcconn"
 	"storj.io/drpc/drpcerr"
+	"storj.io/drpc/drpcmux"
+	"storj.io/drpc/drpcserver"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/auth"
@@ -19,6 +27,7 @@ import (
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
+	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/net/secureservice"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/testutil/accounttest"
@@ -119,6 +128,15 @@ func (n *fakeNodeConf) Close(context.Context) error            { return nil }
 func (n *fakeNodeConf) Configuration() nodeconf.Configuration  { return n.conf }
 func (n *fakeNodeConf) ObserveChanges(nodeconf.ChangeObserver) {}
 
+func (n *fakeNodeConf) CoordinatorPeers() (peerIds []string) {
+	for _, node := range n.conf.Nodes {
+		if slices.Contains(node.Types, nodeconf.NodeTypeCoordinator) {
+			peerIds = append(peerIds, node.PeerId)
+		}
+	}
+	return peerIds
+}
+
 func (n *fakeNodeConf) NodeTypes(peerId string) []nodeconf.NodeType {
 	for _, node := range n.conf.Nodes {
 		if node.PeerId == peerId {
@@ -155,7 +173,7 @@ func (p *fakePool) Pick(_ context.Context, id string) (peer.Peer, error) {
 	if onPick != nil {
 		onPick()
 	}
-	if ok {
+	if ok && !pr.IsClosed() {
 		return pr, nil
 	}
 	return nil, errors.New("not connected")
@@ -174,6 +192,39 @@ func (p *fakePool) connect(id string, pr peer.Peer) {
 		p.peers = map[string]peer.Peer{}
 	}
 	p.peers[id] = pr
+}
+
+// stubPeer is a connected node that answers CheckAuth with what the test sets.
+type stubPeer struct {
+	peer.Peer
+	// resp is the answer; without one the node gives none
+	resp *authproto.CheckAuthResponse
+	// sent is the generation of headers the node has got
+	sent  atomic.Uint64
+	calls atomic.Int32
+}
+
+func (p *stubPeer) IsClosed() bool      { return false }
+func (p *stubPeer) HeadersSent() uint64 { return p.sent.Load() }
+
+func (p *stubPeer) DoDrpc(_ context.Context, do func(conn drpc.Conn) error) error {
+	p.calls.Add(1)
+	return do(stubConn{resp: p.resp})
+}
+
+// stubConn is a sub conn of a stubPeer.
+type stubConn struct {
+	drpc.Conn
+	resp *authproto.CheckAuthResponse
+}
+
+func (c stubConn) Invoke(_ context.Context, _ string, _ drpc.Encoding, _, out drpc.Message) error {
+	if c.resp == nil {
+		return errors.New("no answer")
+	}
+	resp := out.(*authproto.CheckAuthResponse)
+	resp.Enforced, resp.Allowed = c.resp.Enforced, c.resp.Allowed
+	return nil
 }
 
 // fakeSecure records the header provider it is given.
@@ -483,22 +534,56 @@ func TestClient_FailureKeepsState(t *testing.T) {
 }
 
 func TestClient_OpenNetwork(t *testing.T) {
-	store := &memStore{}
-	fx := newFixture(t, fixtureParams{store: store})
-	fx.grant(t, true)
-	fx.stepAfter(0)
-	require.False(t, fx.canSync(testSpace))
+	for name, unknown := range map[string]error{
+		"a coordinator built with the call and no handler": drpcerr.WithCode(errors.New("Unimplemented"), drpcerr.Unimplemented),
+		"a coordinator built without the call":             errors.New(`protocol error: unknown rpc: "/coordinator.Coordinator/GetSyncReceipt"`),
+	} {
+		store := &memStore{}
+		fx := newFixture(t, fixtureParams{store: store})
+		fx.grant(t, true)
+		fx.stepAfter(0)
+		require.False(t, fx.canSync(testSpace), name)
 
-	// a coordinator that does not know the call
-	fx.source.answer(nil, drpcerr.WithCode(errors.New("unknown rpc"), drpcerr.Unimplemented))
-	fx.Refresh()
-	assert.Equal(t, 6*time.Hour, fx.stepAfter(0))
-	assert.Equal(t, State{Fetched: true}, fx.State())
-	assert.True(t, fx.canSync(testSpace))
-	headers, gen := fx.ProtoHeaders(treePeer)
-	assert.Nil(t, headers)
-	assert.Zero(t, gen)
-	assert.Equal(t, Saved{}, store.only(t))
+		fx.source.answer(nil, unknown)
+		fx.Refresh()
+		assert.Equal(t, 6*time.Hour, fx.stepAfter(0), name)
+		assert.Equal(t, State{Fetched: true}, fx.State(), name)
+		assert.True(t, fx.canSync(testSpace), name)
+		headers, gen := fx.ProtoHeaders(treePeer)
+		assert.Nil(t, headers, name)
+		assert.Zero(t, gen, name)
+		assert.Equal(t, Saved{}, store.only(t), name)
+	}
+}
+
+// A server built before a call exists has no entry for it: its answer carries no code.
+func TestIsUnknownRPC(t *testing.T) {
+	cliConn, srvConn := net.Pipe()
+	srvCtx, cancel := context.WithCancel(ctx)
+	go func() { _ = drpcserver.New(drpcmux.New()).ServeOne(srvCtx, srvConn) }()
+	conn := drpcconn.New(cliConn)
+	defer func() {
+		cancel()
+		_ = conn.Close()
+	}()
+
+	_, err := coordinatorproto.NewDRPCCoordinatorClient(conn).GetSyncReceipt(ctx, &coordinatorproto.GetSyncReceiptRequest{})
+	require.Error(t, err)
+	assert.True(t, isUnknownRPC(rpcerr.Unwrap(err)), err)
+	_, err = authproto.NewDRPCAuthClient(conn).CheckAuth(ctx, &authproto.CheckAuthRequest{})
+	require.Error(t, err)
+	assert.True(t, isUnknownRPC(err), err)
+
+	assert.False(t, isUnknownRPC(nil))
+	assert.False(t, isUnknownRPC(errors.New("no connection")))
+	assert.False(t, isUnknownRPC(auth.ErrGrantRequired))
+}
+
+// The schedule runs on the wall clock: the monotonic one stands still while a device sleeps.
+func TestWallNow(t *testing.T) {
+	now := New().(*client).now()
+	assert.True(t, now == now.Round(0), "the time carries a monotonic reading")
+	assert.WithinDuration(t, time.Now(), now, time.Minute)
 }
 
 func TestClient_ForeignReceipt(t *testing.T) {
@@ -561,6 +646,8 @@ func TestClient_CanWrite(t *testing.T) {
 			"a space grant, no space":         {[]*authproto.Grant{inSpaces(day, syncWrite, testSpace)}, syncWrite, "", false},
 			"an ended grant":                  {[]*authproto.Grant{allSpaces(testStart, syncWrite)}, syncWrite, testSpace, false},
 			"unspecified is no permission":    {[]*authproto.Grant{allSpaces(day, authproto.Permission_PermUnspecified)}, authproto.Permission_PermUnspecified, testSpace, false},
+			"nor with one not known":          {[]*authproto.Grant{allSpaces(day, authproto.Permission(99))}, authproto.Permission_PermUnspecified, testSpace, false},
+			"all spaces switched off":         {[]*authproto.Grant{{Perms: []authproto.Permission{syncWrite}, ValidUntil: uint64(day.Unix()), Scope: &authproto.Grant_AllSpaces{}}}, syncWrite, testSpace, false},
 			"a permission not known could":    {[]*authproto.Grant{allSpaces(day, authproto.Permission(99))}, syncWrite, testSpace, true},
 			"not known, but another space":    {[]*authproto.Grant{inSpaces(day, authproto.Permission(99), "other")}, syncWrite, testSpace, false},
 			"a scope not known could":         {[]*authproto.Grant{{Perms: []authproto.Permission{syncWrite}, ValidUntil: uint64(day.Unix())}}, syncWrite, testSpace, true},
@@ -662,9 +749,94 @@ func TestClient_Store(t *testing.T) {
 		assert.True(t, fresh.canSync(testSpace))
 	})
 	t.Run("a store that fails is a store that holds nothing", func(t *testing.T) {
-		broken := newFixture(t, fixtureParams{store: &memStore{err: errors.New("disk")}})
+		broken := newIdleFixture(t, fixtureParams{store: &memStore{err: errors.New("disk")}})
+		require.NoError(t, broken.client.Init(broken.a))
+		broken.store.saved = map[string]Saved{broken.networkId + "/" + broken.accountId: {Receipt: raw, Enforced: true}}
+		broken.client.load(ctx)
 		assert.Equal(t, State{}, broken.State())
 	})
+}
+
+// A saved receipt is judged by the local clock until the coordinator answers, with the
+// same receipt too.
+func TestClient_SavedReceiptTakesCoordinatorClock(t *testing.T) {
+	store := &memStore{}
+	account, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	networkKey, _, err := crypto.GenerateRandomEd25519KeyPair()
+	require.NoError(t, err)
+	// the clock of the device is two days ahead
+	params := fixtureParams{store: store, account: account, networkKey: networkKey, now: testStart.Add(48 * time.Hour)}
+	end := testStart.Add(24 * time.Hour)
+
+	fx := newFixture(t, params)
+	resp := &coordinatorproto.GetSyncReceiptResponse{
+		Receipt:  fx.issue(t, testStart, end, allSpaces(end, authproto.Permission_SyncWrite)),
+		Enforced: true,
+	}
+	fx.source.answer(resp, nil)
+	fx.stepAfter(0)
+	require.True(t, fx.canSync(testSpace))
+
+	next := newFixture(t, params)
+	assert.False(t, next.canSync(testSpace), "ended by the clock of the device")
+	next.source.answer(resp, nil)
+	next.stepAfter(0)
+	assert.True(t, next.canSync(testSpace))
+	_, gen := next.ProtoHeaders(treePeer)
+	assert.Equal(t, uint64(1), gen, "the nodes have these bytes")
+}
+
+func TestReceipt_Rights(t *testing.T) {
+	day := uint64(testStart.Add(24 * time.Hour).Unix())
+	syncWrite, fileWrite := authproto.Permission_SyncWrite, authproto.Permission_FileWrite
+	grant := func(until uint64, scope any, perms ...authproto.Permission) *authproto.Grant {
+		g := &authproto.Grant{Perms: perms, ValidUntil: until}
+		switch scope := scope.(type) {
+		case bool:
+			g.Scope = &authproto.Grant_AllSpaces{AllSpaces: scope}
+		case []string:
+			g.Scope = &authproto.Grant_Spaces{Spaces: &authproto.SpaceList{SpaceIds: scope}}
+		}
+		return g
+	}
+	rc := &receipt{validUntil: day, grants: []*authproto.Grant{
+		grant(day, true, syncWrite, authproto.Permission_PermUnspecified),
+		grant(day, []string{"a", "b"}, fileWrite),
+		grant(day, nil, authproto.Permission(99)),
+		// these give nothing: switched off, ended
+		grant(day, false, fileWrite),
+		grant(uint64(testStart.Unix()), true, fileWrite),
+	}}
+	assert.Equal(t, map[string]struct{}{"1/*": {}, "2/a": {}, "2/b": {}, "99/?": {}}, rc.rights(testStart))
+	assert.Empty(t, rc.rights(testStart.Add(24*time.Hour)), "nothing outlives the receipt")
+	assert.Empty(t, (*receipt)(nil).rights(testStart))
+}
+
+func TestReceipt_FarEnds(t *testing.T) {
+	forever := uint64(math.MaxUint64)
+	rc := &receipt{
+		validUntil: forever,
+		grants: []*authproto.Grant{{
+			Perms:      []authproto.Permission{authproto.Permission_SyncWrite},
+			ValidUntil: forever,
+			Scope:      &authproto.Grant_AllSpaces{AllSpaces: true},
+		}},
+	}
+	assert.Positive(t, rc.remaining(testStart))
+	assert.Positive(t, renewAfter(rc.remaining(testStart)))
+	assert.True(t, rc.mayCover(write{perm: authproto.Permission_SyncWrite}, testStart))
+	assert.True(t, rc.nextEnd(testStart).After(testStart))
+
+	// an end long gone, by a clock far ahead and by one before the epoch
+	for _, offset := range []int64{0, math.MaxInt64 / 2} {
+		rc = &receipt{validUntil: 1, offset: offset}
+		assert.Negative(t, rc.remaining(testStart), offset)
+		assert.True(t, rc.nextEnd(testStart).IsZero(), offset)
+	}
+	rc = &receipt{validUntil: 1, offset: math.MinInt64 / 2}
+	assert.Equal(t, time.Second, rc.remaining(testStart))
+	assert.True(t, (*receipt)(nil).nextEnd(testStart).IsZero())
 }
 
 func TestClient_ExpectGrants(t *testing.T) {
@@ -693,7 +865,7 @@ func TestClient_ExpectGrants(t *testing.T) {
 		fx.stepAfter(0)
 		fx.ExpectGrants()
 		var paces []time.Duration
-		for next := fx.stepAfter(0); ; next = fx.stepAfter(next) {
+		for next := fx.stepAfter(0); len(paces) < 100; next = fx.stepAfter(next) {
 			paces = append(paces, next)
 			if next > time.Minute {
 				break
@@ -713,6 +885,31 @@ func TestClient_ExpectGrants(t *testing.T) {
 		fx.clock.add(10 * time.Second)
 		fx.grant(t, true, allSpaces(day.Add(10*time.Second), syncWrite))
 		assert.Equal(t, 10*time.Second, fx.step(ctx).Sub(fx.clock.Now()))
+	})
+	t.Run("a grant that has ended is not a right the account holds", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fx.grant(t, true, allSpaces(testStart.Add(time.Minute), syncWrite))
+		fx.stepAfter(0)
+		// the plan ran out, the user buys one and the coordinator has not heard yet
+		fx.clock.add(2 * time.Minute)
+		fx.grant(t, true)
+		fx.ExpectGrants()
+		assert.Equal(t, 10*time.Second, fx.stepAfter(0), "the receipt lost nothing it still gave")
+		fx.grant(t, true, allSpaces(day, syncWrite))
+		assert.Equal(t, 12*time.Hour, fx.stepAfter(10*time.Second))
+	})
+	t.Run("a right that ends during the wait is new when it comes back", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fx.grant(t, true, allSpaces(testStart.Add(15*time.Second), syncWrite))
+		fx.stepAfter(0)
+		fx.ExpectGrants()
+		assert.Equal(t, 10*time.Second, fx.stepAfter(0))
+		assert.Equal(t, 5*time.Second, fx.stepAfter(10*time.Second), "the end of the grant comes first")
+		assert.Equal(t, 5*time.Second, fx.stepAfter(5*time.Second))
+		assert.False(t, fx.canSync(testSpace))
+		fx.grant(t, true, allSpaces(day, syncWrite))
+		assert.Equal(t, 12*time.Hour, fx.stepAfter(5*time.Second))
+		assert.True(t, fx.canSync(testSpace))
 	})
 	t.Run("failures do not slow the wait down", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{})
@@ -735,27 +932,41 @@ func countOf(paces []time.Duration, pace time.Duration) (n int) {
 	return n
 }
 
-func TestClient_NetworkPeerDoesNothing(t *testing.T) {
-	fx := newIdleFixture(t, fixtureParams{})
-	fx.nodeConf.conf.Nodes = append(fx.nodeConf.conf.Nodes, nodeconf.Node{
-		PeerId: fx.account.PeerId,
-		Types:  []nodeconf.NodeType{nodeconf.NodeTypeFileV2},
-	})
-	fx.source.answer(nil, errors.New("must not be asked"))
-	require.NoError(t, fx.a.Start(ctx))
-	fx.Refresh()
-	fx.ExpectGrants()
-	fx.WriteDenied(treePeer, authproto.Permission_SyncWrite, testSpace)
-	require.NoError(t, fx.a.Close(ctx))
+func TestClient_DoesNothing(t *testing.T) {
+	for name, change := range map[string]func(fx *fixture){
+		"for a peer of the network": func(fx *fixture) {
+			fx.nodeConf.conf.Nodes = append(fx.nodeConf.conf.Nodes, nodeconf.Node{
+				PeerId: fx.account.PeerId,
+				Types:  []nodeconf.NodeType{nodeconf.NodeTypeFileV2},
+			})
+		},
+		"without a network": func(fx *fixture) {
+			fx.nodeConf.conf.NetworkId = ""
+		},
+		"without a coordinator": func(fx *fixture) {
+			fx.nodeConf.conf.Nodes = slices.DeleteFunc(fx.nodeConf.conf.Nodes, func(node nodeconf.Node) bool {
+				return slices.Contains(node.Types, nodeconf.NodeTypeCoordinator)
+			})
+		},
+	} {
+		fx := newIdleFixture(t, fixtureParams{})
+		change(fx)
+		fx.source.answer(nil, errors.New("must not be asked"))
+		require.NoError(t, fx.a.Start(ctx), name)
+		fx.Refresh()
+		fx.ExpectGrants()
+		fx.WriteDenied(treePeer, authproto.Permission_SyncWrite, testSpace)
+		require.NoError(t, fx.a.Close(ctx), name)
 
-	assert.Zero(t, fx.source.called())
-	provider, sets := fx.secure.current()
-	assert.Nil(t, provider)
-	assert.Zero(t, sets)
-	assert.True(t, fx.canSync(testSpace))
-	headers, gen := fx.ProtoHeaders(treePeer)
-	assert.Nil(t, headers)
-	assert.Zero(t, gen)
+		assert.Zero(t, fx.source.called(), name)
+		provider, sets := fx.secure.current()
+		assert.Nil(t, provider, name)
+		assert.Zero(t, sets, name)
+		assert.True(t, fx.canSync(testSpace), name)
+		headers, gen := fx.ProtoHeaders(treePeer)
+		assert.Nil(t, headers, name)
+		assert.Zero(t, gen, name)
+	}
 }
 
 func TestClient_Observe(t *testing.T) {
@@ -783,6 +994,31 @@ func TestClient_Observe(t *testing.T) {
 	fx.Refresh()
 	fx.stepAfter(0)
 	assert.Len(t, seen, 2)
+}
+
+// The end of a grant changes what CanWrite answers with no new receipt.
+func TestClient_ObserveGrantEnd(t *testing.T) {
+	fx := newFixture(t, fixtureParams{})
+	var calls int
+	fx.Observe(func(State) { calls++ })
+	fx.grant(t, true, allSpaces(testStart.Add(time.Hour), authproto.Permission_SyncWrite))
+	assert.Equal(t, time.Hour, fx.stepAfter(0), "the end of the grant comes before the renewal")
+	require.Equal(t, 1, calls)
+	require.True(t, fx.canSync(testSpace))
+
+	fx.stepAfter(time.Hour - time.Second)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 11*time.Hour, fx.stepAfter(time.Second), "then the renewal")
+	assert.Equal(t, 2, calls)
+	assert.False(t, fx.canSync(testSpace))
+
+	// the receipt ends while the coordinator is out of reach
+	fx.source.answer(nil, errors.New("no connection"))
+	fx.stepAfter(11 * time.Hour)
+	require.Equal(t, 2, calls)
+	fx.clock.set(testStart.Add(24 * time.Hour))
+	fx.step(ctx)
+	assert.Equal(t, 3, calls)
 }
 
 // The worker runs on its own: the start fetches, a trigger fetches, the close stops it.

@@ -2,6 +2,7 @@ package authclient
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -148,7 +149,7 @@ func TestClient_WriteDenied(t *testing.T) {
 			fx.stepAfter(0)
 			assert.True(t, fx.canSync(testSpace))
 			assert.True(t, node.verdict(testSpace, syncWrite).Allowed)
-			assert.Equal(t, 3, changes, "the receipt and the end of the refusal")
+			assert.Equal(t, 2, changes, "the receipt ends the refusal")
 		})
 	})
 	t.Run("a grant that reaches the node another way ends it at the next question", func(t *testing.T) {
@@ -188,10 +189,11 @@ func TestClient_WriteDenied(t *testing.T) {
 	})
 	t.Run("a node that does not answer is asked a few times", func(t *testing.T) {
 		fx := newNodeFixture(t)
-		node := newNode(t, fx, treePeer, fx.networkId, true)
 		fx.grant(t, false)
 		fx.stepAfter(0)
-		require.NoError(t, node.clientSide.Close())
+		silent := &stubPeer{}
+		silent.sent.Store(math.MaxUint64)
+		fx.pool.connect(treePeer, silent)
 
 		fx.WriteDenied(treePeer, syncWrite, testSpace)
 		for range checkAttempts - 1 {
@@ -254,10 +256,11 @@ func TestClient_RefusalRounds(t *testing.T) {
 	})
 	t.Run("a node that gives no answer is asked once a round", func(t *testing.T) {
 		fx := newNodeFixture(t)
-		node := newNode(t, fx, treePeer, fx.networkId, true)
 		fx.grant(t, false)
 		fx.stepAfter(0)
-		require.NoError(t, node.clientSide.Close())
+		silent := &stubPeer{}
+		silent.sent.Store(math.MaxUint64)
+		fx.pool.connect(treePeer, silent)
 		picked := fx.pool.picked(treePeer)
 
 		for _, spaceId := range []string{"a", "b", "c", "d"} {
@@ -265,6 +268,35 @@ func TestClient_RefusalRounds(t *testing.T) {
 		}
 		assert.Equal(t, checkRetry, fx.stepAfter(0))
 		assert.Equal(t, picked+1, fx.pool.picked(treePeer))
+	})
+	t.Run("a node that lets a write without a space through is not asked about spaces", func(t *testing.T) {
+		fx := newNodeFixture(t)
+		open := &stubPeer{resp: &authproto.CheckAuthResponse{Enforced: true, Allowed: true}}
+		open.sent.Store(math.MaxUint64)
+		fx.pool.connect(treePeer, open)
+		fx.grant(t, true, allSpaces(fx.clock.Now().Add(24*time.Hour), syncWrite))
+		for _, spaceId := range []string{"a", "b", "c"} {
+			fx.WriteDenied(treePeer, syncWrite, spaceId)
+		}
+		fx.WriteDenied(treePeer, authproto.Permission_FileWrite, "a")
+		fx.stepAfter(0)
+		assert.Equal(t, int32(2), open.calls.Load(), "the receipt and the other permission")
+		fx.mu.Lock()
+		assert.Empty(t, fx.plan.suspects)
+		fx.mu.Unlock()
+	})
+	t.Run("a node that is gone has refused nothing", func(t *testing.T) {
+		fx := newNodeFixture(t)
+		node := newNode(t, fx, treePeer, fx.networkId, true)
+		fx.grant(t, false)
+		fx.stepAfter(0)
+		fx.WriteDenied(treePeer, syncWrite, testSpace)
+		fx.stepAfter(0)
+		require.False(t, fx.canSync(testSpace))
+
+		require.NoError(t, node.clientSide.Close())
+		fx.stepAfter(denialRecheck)
+		assert.True(t, fx.canSync(testSpace))
 	})
 	t.Run("the refusals the client tracks are bounded", func(t *testing.T) {
 		fx := newNodeFixture(t)
@@ -279,20 +311,98 @@ func TestClient_RefusalRounds(t *testing.T) {
 	})
 }
 
-func TestClient_PushRetries(t *testing.T) {
+// A connected node that has not got the receipt is tried until it has.
+func TestClient_PresentsUntilDelivered(t *testing.T) {
 	fx := newNodeFixture(t)
-	node := newNode(t, fx, treePeer, fx.networkId, true)
-	require.NoError(t, node.clientSide.Close())
+	behind := &stubPeer{resp: &authproto.CheckAuthResponse{Enforced: true}}
+	fx.pool.connect(treePeer, behind)
 
 	fx.grant(t, true, allSpaces(fx.clock.Now().Add(24*time.Hour), authproto.Permission_SyncWrite))
-	for range checkAttempts - 1 {
-		assert.Equal(t, checkRetry, fx.stepAfter(0))
+	for round := range 5 {
+		assert.Equal(t, checkRetry, fx.stepAfter(0), round)
 		fx.clock.add(checkRetry)
+		assert.Equal(t, int32(round+1), behind.calls.Load())
 	}
-	assert.Equal(t, 12*time.Hour-time.Duration(checkAttempts-1)*checkRetry, fx.stepAfter(0), "then the handshake of the next connection carries it")
+	assert.True(t, fx.canSync(testSpace))
+
+	behind.sent.Store(1)
+	assert.Greater(t, fx.stepAfter(0), time.Hour)
 	fx.mu.Lock()
 	assert.Empty(t, fx.plan.pushes)
 	fx.mu.Unlock()
+}
+
+// The answer of a node that has not got the current receipt is about the receipt before.
+func TestClient_AnswerBeforeTheReceiptIsNoAnswer(t *testing.T) {
+	fx := newNodeFixture(t)
+	behind := &stubPeer{resp: &authproto.CheckAuthResponse{Enforced: true}}
+	fx.pool.connect(treePeer, behind)
+	fx.grant(t, true, allSpaces(fx.clock.Now().Add(24*time.Hour), authproto.Permission_SyncWrite))
+	fx.stepAfter(0)
+
+	fx.WriteDenied(treePeer, authproto.Permission_SyncWrite, testSpace)
+	for range checkAttempts {
+		fx.stepAfter(checkRetry)
+		assert.True(t, fx.canSync(testSpace))
+	}
+	fx.mu.Lock()
+	assert.Empty(t, fx.plan.suspects, "the signal is dropped")
+	fx.mu.Unlock()
+
+	// with the receipt its answer counts
+	behind.sent.Store(1)
+	fx.WriteDenied(treePeer, authproto.Permission_SyncWrite, testSpace)
+	fx.stepAfter(0)
+	assert.False(t, fx.canSync(testSpace))
+}
+
+// A refusal is older than a receipt that comes after it.
+func TestClient_RefusalsAndNewReceipts(t *testing.T) {
+	syncWrite, fileWrite := authproto.Permission_SyncWrite, authproto.Permission_FileWrite
+	// refused has a write the node refuses; the node then stops answering
+	refused := func(t *testing.T) *fixture {
+		fx := newNodeFixture(t)
+		newNode(t, fx, treePeer, fx.networkId, true)
+		fx.grant(t, false)
+		fx.stepAfter(0)
+		fx.WriteDenied(treePeer, syncWrite, testSpace)
+		fx.stepAfter(0)
+		require.False(t, fx.canSync(testSpace))
+		silent := &stubPeer{}
+		silent.sent.Store(math.MaxUint64)
+		fx.pool.connect(treePeer, silent)
+		return fx
+	}
+	day := time.Now().Add(24 * time.Hour)
+
+	t.Run("a receipt that covers the write ends it before the node answers", func(t *testing.T) {
+		fx := refused(t)
+		var seen []bool
+		fx.Observe(func(State) { seen = append(seen, fx.canSync(testSpace)) })
+		fx.grant(t, false, allSpaces(day, syncWrite))
+		fx.Refresh()
+		fx.stepAfter(0)
+		assert.True(t, fx.canSync(testSpace))
+		assert.Equal(t, []bool{true}, seen, "the observers never see the refusal next to the receipt")
+	})
+	t.Run("one the receipt does not cover stays and is asked about at once", func(t *testing.T) {
+		fx := refused(t)
+		silent, err := fx.pool.Pick(ctx, treePeer)
+		require.NoError(t, err)
+		calls := silent.(*stubPeer).calls.Load()
+		fx.grant(t, false, allSpaces(day, fileWrite))
+		fx.Refresh()
+		assert.Equal(t, checkRetry, fx.stepAfter(0))
+		assert.False(t, fx.canSync(testSpace))
+		assert.Equal(t, calls+1, silent.(*stubPeer).calls.Load())
+	})
+	t.Run("no receipt at all ends every one", func(t *testing.T) {
+		fx := refused(t)
+		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{}, nil)
+		fx.Refresh()
+		fx.stepAfter(0)
+		assert.True(t, fx.canSync(testSpace))
+	})
 }
 
 func TestClient_FetchErrorIsNoRefusal(t *testing.T) {

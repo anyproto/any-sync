@@ -5,11 +5,11 @@
 package authclient
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -35,6 +35,7 @@ import (
 )
 
 const (
+	// CName is the name of the client in the app.
 	CName = "common.auth.client"
 	// CNameStore is the name the client looks its Store up by.
 	CNameStore = "common.auth.client.store"
@@ -77,8 +78,9 @@ type State struct {
 }
 
 // Client keeps the sync receipt of the local account and tells whether its writes are worth
-// sending to the nodes. A peer of the network configuration needs no receipt: there the
-// client does nothing and allows everything.
+// sending to the nodes. A peer of the network configuration needs no receipt and an
+// account without a network has no coordinator to ask: there the client does nothing and
+// allows everything.
 type Client interface {
 	// CanWrite reports whether a write with the permission to the space is worth sending
 	// to the nodes; an empty space id is a write that belongs to no space. It is false
@@ -88,18 +90,20 @@ type Client interface {
 	CanWrite(perm authproto.Permission, spaceId string) bool
 	// State returns what the client knows now.
 	State() State
-	// Refresh fetches a receipt now, whatever the schedule says.
+	// Refresh fetches a receipt now, whatever the schedule says. The app calls it when
+	// the network is back: the client does not watch connections.
 	Refresh()
-	// ExpectGrants fetches now and goes on asking until the receipt gives other rights,
-	// for 15 minutes at most. It is for the time after a purchase: grants reach the
+	// ExpectGrants fetches now and goes on asking until the receipt gives a right it did
+	// not give before, for 15 minutes at most. It is for the time after a purchase: grants reach the
 	// coordinator with a delay.
 	ExpectGrants()
 	// WriteDenied tells the client that the node peer refused a write: by an error that
 	// auth.IsGrantDenied knows or by a notice on the sync stream. The client asks the
 	// node, which also presents the receipt again, and CanWrite turns false if it confirms.
 	WriteDenied(peerId string, perm authproto.Permission, spaceId string)
-	// Observe calls fn after every change of what State and CanWrite return, until
-	// cancel is called. fn runs on the worker of the client and must not block.
+	// Observe calls fn after every change of what State and CanWrite return, the end of
+	// a grant included, until cancel is called. fn runs on the worker of the client
+	// and must not block.
 	Observe(fn func(State)) (cancel func())
 	peer.HeaderProvider
 	app.ComponentRunnable
@@ -110,7 +114,7 @@ type Client interface {
 // and uses the Store registered under CNameStore, if there is one.
 func New() Client {
 	return &client{
-		now:       time.Now,
+		now:       wallNow,
 		jitter:    randomUpTo,
 		wake:      mb.New[struct{}](1),
 		observers: map[uint64]func(State){},
@@ -165,10 +169,12 @@ type plan struct {
 	checkAt time.Time
 	// expectSince is when the wait for other rights began, zero when there is none
 	expectSince time.Time
-	// expectRights is the rights of the receipt when the wait began
+	// expectRights is the rights the receipt gave when the wait began and still gives
 	expectRights map[string]struct{}
-	// pushes counts the attempts made per node peer that has not confirmed the receipt
-	pushes map[string]int
+	// endAt is when the next grant, or the receipt, ends; zero when none does
+	endAt time.Time
+	// pushes holds the connected node peers that have not got the receipt yet
+	pushes map[string]struct{}
 	// suspects is the refusals nodes have signalled and CheckAuth has not confirmed yet
 	suspects map[write]suspect
 	// verifiedAt is when a node last confirmed a refusal
@@ -222,8 +228,9 @@ func (c *client) Init(a *app.App) (err error) {
 	c.store, _ = a.Component(CNameStore).(Store)
 	c.networkId = c.nodeConf.Configuration().NetworkId
 	c.accountId = c.account.SignKey.GetPublic().Account()
-	// a peer of the network needs no receipt and never asks for one
-	if c.disabled = len(c.nodeConf.NodeTypes(c.account.PeerId)) > 0; c.disabled {
+	// a peer of the network needs no receipt, an account without a network has no one to ask
+	c.disabled = c.networkId == "" || len(c.nodeConf.CoordinatorPeers()) == 0 || len(c.nodeConf.NodeTypes(c.account.PeerId)) > 0
+	if c.disabled {
 		return nil
 	}
 	if c.headers, _ = a.Component(secureservice.CName).(headerSetter); c.headers != nil {
@@ -251,6 +258,7 @@ func (c *client) load(ctx context.Context) {
 		saved, err := c.store.LoadReceipt(ctx, c.networkId, c.accountId)
 		if err != nil {
 			log.Warn("can't load the saved sync receipt", zap.Error(err))
+			saved = Saved{}
 		}
 		snap.enforced = saved.Enforced
 		// the clock offset of a saved receipt is not known: it is judged by the local clock
@@ -262,12 +270,14 @@ func (c *client) load(ctx context.Context) {
 		snap.gen = 1
 		snap.headers = map[string][]byte{auth.HeaderSyncReceipt: snap.receipt.raw}
 	}
+	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snap.Store(snap)
 	c.plan = plan{
-		fetchAt:    c.now(),
-		pushes:     map[string]int{},
+		fetchAt:    now,
+		endAt:      snap.receipt.nextEnd(now),
+		pushes:     map[string]struct{}{},
 		suspects:   map[write]suspect{},
 		verifiedAt: map[write]time.Time{},
 	}
@@ -317,9 +327,10 @@ func (c *client) ExpectGrants() {
 	if snap == nil {
 		return
 	}
+	now := c.now()
 	c.mu.Lock()
-	c.plan.expectSince = c.now()
-	c.plan.expectRights = snap.receipt.rights()
+	c.plan.expectSince = now
+	c.plan.expectRights = snap.receipt.rights(now)
 	c.plan.force = true
 	c.mu.Unlock()
 	c.signal()
@@ -432,16 +443,32 @@ func (c *client) step(ctx context.Context) (next time.Time) {
 		}
 		c.checkNodes(ctx)
 	}
+	if c.endDue() {
+		c.notify()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next = c.plan.fetchAt
-	if at := c.plan.checkAt; !at.IsZero() && at.Before(next) {
-		next = at
+	for _, at := range []time.Time{c.plan.checkAt, c.plan.endAt} {
+		if !at.IsZero() && at.Before(next) {
+			next = at
+		}
 	}
 	if c.plan.force {
 		next = c.now()
 	}
 	return next
+}
+
+// endDue reports whether a grant or the receipt has ended since the last look: CanWrite
+// may answer differently with no new receipt. It plans the look at the next end.
+func (c *client) endDue() bool {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	due := !c.plan.endAt.IsZero() && !c.plan.endAt.After(now)
+	c.plan.endAt = c.snap.Load().receipt.nextEnd(now)
+	return due
 }
 
 func (c *client) fetchDue() bool {
@@ -495,7 +522,7 @@ func (c *client) read(raw []byte, arrived time.Time) (rc *receipt, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.networkId != "" && payload.NetworkId != c.networkId {
+	if payload.NetworkId != c.networkId {
 		return nil, auth.ErrReceiptNetwork
 	}
 	account, err := crypto.UnmarshalEd25519PublicKeyProto(payload.AccountIdentity)
@@ -504,7 +531,7 @@ func (c *client) read(raw []byte, arrived time.Time) (rc *receipt, err error) {
 	}
 	rc = &receipt{raw: raw, grants: payload.Grants, issuedAt: payload.IssuedAt, validUntil: payload.ValidUntil}
 	if !arrived.IsZero() {
-		rc.offset = int64(payload.IssuedAt) - arrived.Unix()
+		rc.offset, rc.measured = int64(payload.IssuedAt)-arrived.Unix(), true
 	}
 	return rc, nil
 }
@@ -516,30 +543,47 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 	defer c.mu.Unlock()
 	prev := c.snap.Load()
 	next := &snapshot{receipt: rc, headers: prev.headers, denied: prev.denied, gen: prev.gen, enforced: resp.Enforced, fetched: true}
+	replaced := !sameReceipt(prev.receipt, rc)
 	switch {
+	case !replaced:
+		// the same receipt again keeps the clock of its first arrival, if it had one
+		if rc != nil && prev.receipt.measured {
+			next.receipt = prev.receipt
+		}
 	case rc == nil:
 		next.headers = nil
-	case prev.receipt != nil && bytes.Equal(prev.receipt.raw, rc.raw):
-		// the same receipt again: it arrived when it first came
-		next.receipt = prev.receipt
 	default:
 		next.gen++
 		next.headers = map[string][]byte{auth.HeaderSyncReceipt: rc.raw}
 		if !handshake.HeadersFit(next.headers) {
 			log.Warn("the sync receipt is too large for a handshake: the nodes will not get it", zap.Int("size", len(rc.raw)))
 		}
-		c.planNodeRound(now)
+	}
+	if replaced {
+		next.denied = stillDenied(prev.denied, rc, now)
+		c.planNodeRound(now, rc != nil)
+		c.plan.endAt = rc.nextEnd(now)
+	}
+	if !c.plan.expectSince.IsZero() {
+		// a right that has ended during the wait is a new one when it comes back
+		held := prev.receipt.rights(now)
+		maps.DeleteFunc(c.plan.expectRights, func(right string, _ struct{}) bool {
+			_, ok := held[right]
+			return !ok
+		})
 	}
 	c.plan.fails = 0
 	c.plan.fetchAt = now.Add(c.fetchDelay(now, next.receipt, resp.RetryAfter))
 	c.snap.Store(next)
-	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched
+	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched ||
+		len(next.denied) != len(prev.denied)
 }
 
 // fetchDelay returns the time to the next fetch after an answer. The lock is held.
 func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32) time.Duration {
 	if !c.plan.expectSince.IsZero() {
-		if delay, more := expectAfter(now.Sub(c.plan.expectSince)); more && maps.Equal(rc.rights(), c.plan.expectRights) {
+		_, gained := firstMissing(rc.rights(now), c.plan.expectRights)
+		if delay, more := expectAfter(now.Sub(c.plan.expectSince)); more && !gained {
 			return delay
 		}
 		c.plan.expectSince, c.plan.expectRights = time.Time{}, nil
@@ -583,7 +627,37 @@ func (c *client) save(ctx context.Context) {
 	}
 }
 
-// isUnknownRPC reports whether the remote does not have the call.
+// stillDenied returns the refusals that stand next to a new receipt: one of a write the
+// receipt could cover is older than the receipt and says nothing, and so is every one
+// when there is no receipt.
+func stillDenied(denied map[write]string, rc *receipt, now time.Time) map[write]string {
+	if rc == nil || len(denied) == 0 {
+		return nil
+	}
+	denied = maps.Clone(denied)
+	maps.DeleteFunc(denied, func(w write, _ string) bool { return rc.mayCover(w, now) })
+	return denied
+}
+
+// firstMissing returns a key of set that is not in of.
+func firstMissing(set, of map[string]struct{}) (key string, found bool) {
+	for key = range set {
+		if _, ok := of[key]; !ok {
+			return key, true
+		}
+	}
+	return "", false
+}
+
+// isUnknownRPC reports whether the remote does not have the call. A server built with
+// the call and no handler answers with the code; one built without it answers with a
+// protocol error that carries none.
 func isUnknownRPC(err error) bool {
-	return drpcerr.Code(err) == drpcerr.Unimplemented
+	return err != nil && (drpcerr.Code(err) == drpcerr.Unimplemented || strings.Contains(err.Error(), "unknown rpc"))
+}
+
+// wallNow returns the time without the reading of the monotonic clock. That clock stands
+// still while a device sleeps, and the schedule must see the time slept.
+func wallNow() time.Time {
+	return time.Now().Round(0)
 }

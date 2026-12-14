@@ -1,6 +1,8 @@
 package authclient
 
 import (
+	"bytes"
+	"math"
 	"slices"
 	"strconv"
 	"time"
@@ -8,6 +10,9 @@ import (
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/nodeconf"
 )
+
+// maxSeconds is the longest time in seconds a time.Duration holds.
+const maxSeconds = uint64(math.MaxInt64 / int64(time.Second))
 
 // receipt is a receipt as the client reads it, once, when it arrives: the bytes to
 // present and the base fields to plan with. It never changes.
@@ -20,25 +25,67 @@ type receipt struct {
 	// offset is the coordinator's clock minus the local one when the receipt arrived, in
 	// seconds: the end of the receipt is judged by the clock that set it
 	offset int64
+	// measured tells that offset was taken on arrival; a saved receipt has none
+	measured bool
+}
+
+// clock returns the coordinator's time at the local time, in unix seconds.
+func (r *receipt) clock(local time.Time) uint64 {
+	return uint64(max(local.Unix()+r.offset, 0))
+}
+
+// until returns the time from the local time to an end the coordinator has set, negative
+// once it has passed.
+func (r *receipt) until(end uint64, local time.Time) time.Duration {
+	now := r.clock(local)
+	if end >= now {
+		return time.Duration(min(end-now, maxSeconds)) * time.Second
+	}
+	return -time.Duration(min(now-end, maxSeconds)) * time.Second
 }
 
 // remaining returns the life the receipt has left at the local time.
 func (r *receipt) remaining(local time.Time) time.Duration {
-	return time.Duration(int64(r.validUntil)-r.clock(local)) * time.Second
+	return r.until(r.validUntil, local)
 }
 
-// clock returns the coordinator's time at the local time, in unix seconds.
-func (r *receipt) clock(local time.Time) int64 {
-	return local.Unix() + r.offset
+// live reports whether the grant has not ended at the coordinator's time now.
+func (r *receipt) live(g *authproto.Grant, now uint64) bool {
+	return min(g.GetValidUntil(), r.validUntil) > now
+}
+
+// nextEnd returns the local time at which the next grant, or the receipt, ends; zero
+// when all have ended or there is no receipt.
+func (r *receipt) nextEnd(local time.Time) (at time.Time) {
+	if r == nil {
+		return at
+	}
+	now := r.clock(local)
+	var end uint64
+	if r.validUntil > now {
+		end = r.validUntil
+	}
+	for _, g := range r.grants {
+		if r.live(g, now) {
+			end = min(end, g.GetValidUntil())
+		}
+	}
+	if end == 0 {
+		return at
+	}
+	return local.Add(r.until(end, local))
 }
 
 // mayCover reports whether a grant of the receipt could cover the write at the local time.
 // A grant with a permission or a scope this version does not know could: the node decides.
 // A grant for single spaces does not cover a write without a space.
 func (r *receipt) mayCover(w write, local time.Time) bool {
+	if w.perm == authproto.Permission_PermUnspecified {
+		return false
+	}
 	now := r.clock(local)
 	for _, g := range r.grants {
-		if int64(min(g.GetValidUntil(), r.validUntil)) <= now || !permMayMatch(g.GetPerms(), w.perm) {
+		if !r.live(g, now) || !permMayMatch(g.GetPerms(), w.perm) {
 			continue
 		}
 		switch scope := g.GetScope().(type) {
@@ -57,17 +104,25 @@ func (r *receipt) mayCover(w write, local time.Time) bool {
 	return false
 }
 
-// rights returns what the receipt gives, whatever the ends: the permissions per scope.
-// Two receipts of the same grants renewed at different times give the same rights.
-func (r *receipt) rights() map[string]struct{} {
+// rights returns what the live grants of the receipt give at the local time, whatever
+// their ends: the permissions per scope. Two receipts of the same grants renewed at
+// different times give the same rights.
+func (r *receipt) rights(local time.Time) map[string]struct{} {
 	res := map[string]struct{}{}
 	if r == nil {
 		return res
 	}
+	now := r.clock(local)
 	for _, g := range r.grants {
+		if !r.live(g, now) {
+			continue
+		}
 		var scopes []string
 		switch scope := g.GetScope().(type) {
 		case *authproto.Grant_AllSpaces:
+			if !scope.AllSpaces {
+				continue
+			}
 			scopes = []string{"*"}
 		case *authproto.Grant_Spaces:
 			scopes = scope.Spaces.GetSpaceIds()
@@ -75,6 +130,9 @@ func (r *receipt) rights() map[string]struct{} {
 			scopes = []string{"?"}
 		}
 		for _, perm := range g.GetPerms() {
+			if perm == authproto.Permission_PermUnspecified {
+				continue
+			}
 			for _, scope := range scopes {
 				res[strconv.Itoa(int(perm))+"/"+scope] = struct{}{}
 			}
@@ -83,14 +141,19 @@ func (r *receipt) rights() map[string]struct{} {
 	return res
 }
 
+// sameReceipt reports whether the two are the same bytes, or both none.
+func sameReceipt(a, b *receipt) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return bytes.Equal(a.raw, b.raw)
+}
+
 // permMayMatch reports whether the permissions hold perm or one this version does not know.
 func permMayMatch(perms []authproto.Permission, perm authproto.Permission) bool {
 	return slices.ContainsFunc(perms, func(p authproto.Permission) bool {
-		if p == perm {
-			return p != authproto.Permission_PermUnspecified
-		}
 		_, known := authproto.Permission_name[int32(p)]
-		return !known
+		return p == perm || !known
 	})
 }
 
@@ -105,8 +168,8 @@ func receiptNode(t nodeconf.NodeType) bool {
 	return t == nodeconf.NodeTypeTree || t == nodeconf.NodeTypeFile || t == nodeconf.NodeTypeFileV2
 }
 
-// permOf returns the permission a node of the types asks for.
-func permOf(types []nodeconf.NodeType) authproto.Permission {
+// nodePerm returns the permission a node of the types asks for.
+func nodePerm(types []nodeconf.NodeType) authproto.Permission {
 	if slices.Contains(types, nodeconf.NodeTypeTree) {
 		return authproto.Permission_SyncWrite
 	}

@@ -2,6 +2,7 @@ package authclient
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/net/peer"
 )
 
 // verdict is how a question to a node ended.
@@ -25,6 +27,9 @@ const (
 	verdictRefused
 )
 
+// errNotPresented stops a question to a node that has not got the current receipt.
+var errNotPresented = errors.New("the node has not got the current receipt")
+
 // question is a refusal to ask a node about.
 type question struct {
 	write  write
@@ -33,13 +38,15 @@ type question struct {
 	confirmed bool
 }
 
-// planNodeRound makes the next round present the receipt to every sync and file node and
-// ask about every refusal again. The lock is held.
-func (c *client) planNodeRound(now time.Time) {
+// planNodeRound makes the next round ask about every refusal again and, with a receipt to
+// present, present it to every sync and file node. The lock is held.
+func (c *client) planNodeRound(now time.Time, present bool) {
 	clear(c.plan.pushes)
-	for _, node := range c.nodeConf.Configuration().Nodes {
-		if slices.ContainsFunc(node.Types, receiptNode) {
-			c.plan.pushes[node.PeerId] = 0
+	if present {
+		for _, node := range c.nodeConf.Configuration().Nodes {
+			if slices.ContainsFunc(node.Types, receiptNode) {
+				c.plan.pushes[node.PeerId] = struct{}{}
+			}
 		}
 	}
 	clear(c.plan.verifiedAt)
@@ -72,26 +79,42 @@ func (c *client) checkNodes(ctx context.Context) {
 		}
 	}
 	c.mu.Unlock()
-
-	// a node that gave no answer is not asked again in the round
-	silent := map[string]verdict{}
-	ask := func(peerId string, w write) verdict {
-		if v, ok := silent[peerId]; ok {
-			return v
-		}
-		v := c.ask(ctx, peerId, w)
-		if v == verdictUnknown || v == verdictGone {
-			silent[peerId] = v
-		}
-		return v
+	var gen uint64
+	if snap.headers != nil {
+		gen = snap.gen
 	}
-	pushed := make(map[string]verdict, len(pushes))
+
+	// a node that gave no answer is not asked again in the round, and one that lets a
+	// write without a space through lets it through in every space
+	type permOf struct {
+		peerId string
+		perm   authproto.Permission
+	}
+	silent := map[string]verdict{}
+	open := map[permOf]struct{}{}
+	ask := func(peerId string, w write) (v verdict, presented bool) {
+		if v, ok := silent[peerId]; ok {
+			return v, false
+		}
+		if _, ok := open[permOf{peerId, w.perm}]; ok {
+			return verdictAllowed, true
+		}
+		v, presented = c.ask(ctx, peerId, w, gen)
+		switch {
+		case v == verdictUnknown || v == verdictGone:
+			silent[peerId] = v
+		case v == verdictAllowed && w.spaceId == "":
+			open[permOf{peerId, w.perm}] = struct{}{}
+		}
+		return v, presented
+	}
+	pushed := make(map[string]bool, len(pushes))
 	for _, peerId := range pushes {
-		pushed[peerId] = ask(peerId, write{perm: permOf(c.nodeConf.NodeTypes(peerId))})
+		_, pushed[peerId] = ask(peerId, write{perm: nodePerm(c.nodeConf.NodeTypes(peerId))})
 	}
 	answers := make([]verdict, len(questions))
 	for i, q := range questions {
-		answers[i] = ask(q.peerId, q.write)
+		answers[i], _ = ask(q.peerId, q.write)
 	}
 	if ctx.Err() != nil {
 		return
@@ -102,44 +125,49 @@ func (c *client) checkNodes(ctx context.Context) {
 }
 
 // ask asks a connected node whether it lets the write through. The call goes through a
-// connection of the pool, so it also carries a receipt the node has not got yet.
-func (c *client) ask(ctx context.Context, peerId string, w write) verdict {
+// connection of the pool, so it also carries a receipt the node has not got yet;
+// presented tells whether the node has the receipt of the generation, or is gone and
+// gets it with its next handshake. An answer of a node without it is no answer.
+func (c *client) ask(ctx context.Context, peerId string, w write, gen uint64) (v verdict, presented bool) {
 	p, err := c.pool.Pick(ctx, peerId)
 	if err != nil {
-		return verdictGone
+		return verdictGone, true
 	}
+	sender, _ := p.(peer.HeaderSender)
+	has := func() bool { return sender == nil || sender.HeadersSent() >= gen }
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	var resp *authproto.CheckAuthResponse
 	err = p.DoDrpc(ctx, func(conn drpc.Conn) (err error) {
+		// a delivery that failed leaves the call on a sub conn of the receipt before
+		if !has() {
+			return errNotPresented
+		}
 		resp, err = authproto.NewDRPCAuthClient(conn).CheckAuth(ctx, &authproto.CheckAuthRequest{Perm: w.perm, SpaceId: w.spaceId})
 		return err
 	})
+	presented = has()
 	switch {
 	case err == nil && (resp.Allowed || !resp.Enforced):
 		// a node that does not enforce refuses nothing
-		return verdictAllowed
+		return verdictAllowed, presented
 	case err == nil:
-		return verdictRefused
+		return verdictRefused, presented
 	case isUnknownRPC(err):
-		return verdictGone
+		return verdictGone, presented
 	}
-	return verdictUnknown
+	return verdictUnknown, presented
 }
 
 // settle takes the answers of a round and plans the next one. It reports whether the
 // snapshot has changed.
-func (c *client) settle(pushed map[string]verdict, questions []question, answers []verdict) (changed bool) {
+func (c *client) settle(pushed map[string]bool, questions []question, answers []verdict) (changed bool) {
 	now := c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for peerId, v := range pushed {
-		attempts, pending := c.plan.pushes[peerId]
-		switch {
-		case !pending:
-		case v == verdictUnknown && attempts+1 < checkAttempts:
-			c.plan.pushes[peerId] = attempts + 1
-		default:
+	// a connected node that has not got the receipt is tried until it has
+	for peerId, presented := range pushed {
+		if presented {
 			delete(c.plan.pushes, peerId)
 		}
 	}
