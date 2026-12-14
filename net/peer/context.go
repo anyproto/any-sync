@@ -21,6 +21,8 @@ const (
 	contextKeyPeerProtoVersion
 	contextKeyExpectedPeerId
 	contextKeyTTL
+	contextKeyHeaders
+	contextKeyHeaderProvider
 )
 
 var (

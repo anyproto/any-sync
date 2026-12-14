@@ -309,13 +309,16 @@ type acceptedConn struct {
 }
 
 func newFixture(t *testing.T, peerId string) *fixture {
+	return newFixtureCtx(t, CtxWithPeerId(context.Background(), peerId))
+}
+
+func newFixtureCtx(t *testing.T, ctx context.Context) *fixture {
 	fx := &fixture{
 		ctrl:     gomock.NewController(t),
 		acceptCh: make(chan acceptedConn),
 		testCtrl: newTesCtrl(),
 	}
 	fx.mc = mock_transport.NewMockMultiConn(fx.ctrl)
-	ctx := CtxWithPeerId(context.Background(), peerId)
 	fx.mc.EXPECT().Context().Return(ctx).AnyTimes()
 	fx.mc.EXPECT().Accept().DoAndReturn(func() (net.Conn, error) {
 		ac := <-fx.acceptCh

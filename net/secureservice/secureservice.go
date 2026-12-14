@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"sync/atomic"
 
 	"github.com/libp2p/go-libp2p/core/crypto"
 	libp2ppeer "github.com/libp2p/go-libp2p/core/peer"
@@ -61,6 +62,9 @@ type SecureService interface {
 	SecureInbound(ctx context.Context, conn net.Conn) (cctx context.Context, err error)
 	HandshakeInbound(ctx context.Context, conn io.ReadWriteCloser, remotePeerId string) (cctx context.Context, err error)
 	TlsConfig(serverName string) (*tls.Config, <-chan crypto.PubKey, error)
+	// SetHeaderProvider sets the source of the proto-handshake headers that connections
+	// to the peers of the network configuration send. No other peer gets headers.
+	SetHeaderProvider(hp peer.HeaderProvider)
 	app.Component
 }
 
@@ -70,6 +74,7 @@ type secureService struct {
 	account            *accountdata.AccountKeys
 	key                crypto.PrivKey
 	nodeconf           nodeconf.Service
+	headerProvider     atomic.Pointer[peer.HeaderProvider]
 	protoVersion       uint32
 	compatibleVersions []uint32
 	disableSNI         bool
@@ -134,6 +139,14 @@ func (s *secureService) Init(a *app.App) (err error) {
 
 func (s *secureService) Name() (name string) {
 	return CName
+}
+
+func (s *secureService) SetHeaderProvider(hp peer.HeaderProvider) {
+	if hp == nil {
+		s.headerProvider.Store(nil)
+		return
+	}
+	s.headerProvider.Store(&hp)
 }
 
 func (s *secureService) SecureInbound(ctx context.Context, conn net.Conn) (cctx context.Context, err error) {
@@ -219,6 +232,10 @@ func (s *secureService) HandshakeOutbound(ctx context.Context, conn io.ReadWrite
 	cctx = peer.CtxWithIdentity(cctx, res.Identity)
 	cctx = peer.CtxWithClientVersion(cctx, res.ClientVersion)
 	cctx = peer.CtxWithProtoVersion(cctx, res.ProtoVersion)
+	// only the peers of the network configuration get headers: a p2p peer never sees them
+	if hp := s.headerProvider.Load(); hp != nil && len(confTypes) > 0 {
+		cctx = peer.CtxWithHeaderProvider(cctx, *hp)
+	}
 	return cctx, nil
 }
 

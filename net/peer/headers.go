@@ -1,0 +1,134 @@
+package peer
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+// HeaderProvider supplies the headers a peer sends in its proto handshakes.
+type HeaderProvider interface {
+	// ProtoHeaders returns the headers for the remote peer and their generation. A
+	// connection sends each generation once, with a new sub conn, and requests wait for
+	// it. A generation that is not above the last one sent, and one without headers,
+	// sends nothing: the remote keeps what it has. Every request asks, so the call must
+	// be cheap; the peer does not change the map.
+	ProtoHeaders(peerId string) (headers map[string][]byte, gen uint64)
+}
+
+// headersGen numbers every received set across the process, so a generation
+// names one set of one connection.
+var headersGen atomic.Uint64
+
+// Headers is one set of proto-handshake headers received from a peer. It never changes.
+type Headers struct {
+	values map[string][]byte
+	memo   sync.Map
+	gen    uint64
+}
+
+type headerMemo struct {
+	val  any
+	once sync.Once
+}
+
+// Get returns the value of a header. The caller must not change it.
+func (h *Headers) Get(key string) (val []byte, ok bool) {
+	if h == nil {
+		return nil, false
+	}
+	val, ok = h.values[key]
+	return
+}
+
+// Gen returns the process-wide generation of the set.
+func (h *Headers) Gen() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.gen
+}
+
+// Memo returns what compute made of the header on the first call for this set.
+// A value that is costly to check is checked once per set, however many requests ask.
+func (h *Headers) Memo(key string, compute func(val []byte) any) any {
+	if h == nil {
+		return compute(nil)
+	}
+	entry, _ := h.memo.LoadOrStore(key, &headerMemo{})
+	m := entry.(*headerMemo)
+	m.once.Do(func() {
+		m.val = compute(h.values[key])
+	})
+	return m.val
+}
+
+// PeerHeaders holds the latest headers a peer has sent on one connection.
+type PeerHeaders struct {
+	cur atomic.Pointer[Headers]
+}
+
+// NewPeerHeaders creates an empty holder.
+func NewPeerHeaders() *PeerHeaders {
+	return &PeerHeaders{}
+}
+
+// Store replaces the held set with a copy of headers. An empty set changes nothing:
+// a handshake without headers repeats the generation the peer has sent before.
+func (h *PeerHeaders) Store(headers map[string][]byte) {
+	if len(headers) == 0 {
+		return
+	}
+	values := make(map[string][]byte, len(headers))
+	for k, v := range headers {
+		values[k] = slices.Clone(v)
+	}
+	h.cur.Store(&Headers{values: values, gen: headersGen.Add(1)})
+}
+
+// Load returns the held set, nil if the peer has sent none.
+func (h *PeerHeaders) Load() *Headers {
+	return h.cur.Load()
+}
+
+// CtxWithPeerHeaders attaches the holder of a connection to its context.
+func CtxWithPeerHeaders(ctx context.Context, h *PeerHeaders) context.Context {
+	return context.WithValue(ctx, contextKeyHeaders, h)
+}
+
+// CtxWithHeaders attaches a fixed set of headers to ctx.
+func CtxWithHeaders(ctx context.Context, headers map[string][]byte) context.Context {
+	h := NewPeerHeaders()
+	h.Store(headers)
+	return CtxWithPeerHeaders(ctx, h)
+}
+
+// CtxPeerHeaders returns the headers the peer behind ctx has sent last, nil if none.
+// The result follows the connection: a later handshake of the peer replaces it.
+func CtxPeerHeaders(ctx context.Context) *Headers {
+	h, _ := ctx.Value(contextKeyHeaders).(*PeerHeaders)
+	if h == nil {
+		return nil
+	}
+	return h.Load()
+}
+
+// CtxHeader returns one header the peer behind ctx has sent. The caller must not change it.
+func CtxHeader(ctx context.Context, key string) (val []byte, ok bool) {
+	return CtxPeerHeaders(ctx).Get(key)
+}
+
+// CtxWithHeaderProvider attaches the provider of outgoing headers to a connection context.
+func CtxWithHeaderProvider(ctx context.Context, hp HeaderProvider) context.Context {
+	if hp == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, contextKeyHeaderProvider, hp)
+}
+
+// CtxHeaderProvider returns the provider attached to ctx, nil if none.
+func CtxHeaderProvider(ctx context.Context) HeaderProvider {
+	hp, _ := ctx.Value(contextKeyHeaderProvider).(HeaderProvider)
+	return hp
+}

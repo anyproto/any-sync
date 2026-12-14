@@ -226,20 +226,40 @@ type secureConf struct {
 func (c *secureConf) GetSecureService() Config { return c.secure }
 
 func newFixture(t *testing.T, conf app.Component, acc accountservice.Service, protoVersion uint32, cv []uint32) *fixture {
+	return newFixtureParams(t, fixtureParams{
+		conf:         conf,
+		acc:          acc,
+		nodeTypes:    []nodeconf.NodeType{nodeconf.NodeTypeTree},
+		protoVersion: protoVersion,
+		compatible:   cv,
+	})
+}
+
+type fixtureParams struct {
+	conf app.Component
+	acc  accountservice.Service
+	// nodeTypes is what the network configuration says of every peer
+	nodeTypes    []nodeconf.NodeType
+	compatible   []uint32
+	protoVersion uint32
+}
+
+func newFixtureParams(t *testing.T, p fixtureParams) *fixture {
+	conf, acc := p.conf, p.acc
 	fx := &fixture{
 		ctrl:          gomock.NewController(t),
 		secureService: New().(*secureService),
 		acc:           acc,
 		a:             new(app.App),
 	}
-	fx.secureService.protoVersion = protoVersion
-	fx.secureService.compatibleVersions = cv
+	fx.secureService.protoVersion = p.protoVersion
+	fx.secureService.compatibleVersions = p.compatible
 	fx.mockNodeConf = mock_nodeconf.NewMockService(fx.ctrl)
 	fx.mockNodeConf.EXPECT().Init(gomock.Any())
 	fx.mockNodeConf.EXPECT().Name().Return(nodeconf.CName).AnyTimes()
 	fx.mockNodeConf.EXPECT().Run(ctx)
 	fx.mockNodeConf.EXPECT().Close(ctx)
-	fx.mockNodeConf.EXPECT().NodeTypes(gomock.Any()).Return([]nodeconf.NodeType{nodeconf.NodeTypeTree}).AnyTimes()
+	fx.mockNodeConf.EXPECT().NodeTypes(gomock.Any()).Return(p.nodeTypes).AnyTimes()
 	fx.a.Register(fx.acc).Register(conf).Register(fx.mockNodeConf).Register(fx.secureService)
 	require.NoError(t, fx.a.Start(ctx))
 	return fx
@@ -255,4 +275,57 @@ type fixture struct {
 
 func (fx *fixture) Finish(t *testing.T) {
 	require.NoError(t, fx.a.Close(ctx))
+}
+
+type testHeaderProvider struct{}
+
+func (testHeaderProvider) ProtoHeaders(string) (map[string][]byte, uint64) {
+	return map[string][]byte{"header": []byte("value")}, 1
+}
+
+// Only a connection to a peer of the network configuration gets the header provider,
+// and only the side that dials.
+func TestHandshakeOutbound_HeaderProvider(t *testing.T) {
+	handshakePair := func(t *testing.T, nodeTypes []nodeconf.NodeType, provider peer.HeaderProvider) (dialCtx, acceptCtx context.Context) {
+		nc := testnodeconf.GenNodeConfig(2)
+		acceptor := newFixtureParams(t, fixtureParams{conf: nc, acc: nc.GetAccountService(0), nodeTypes: nodeTypes})
+		t.Cleanup(func() { acceptor.Finish(t) })
+		dialer := newFixtureParams(t, fixtureParams{conf: nc, acc: nc.GetAccountService(1), nodeTypes: nodeTypes})
+		t.Cleanup(func() { dialer.Finish(t) })
+		acceptor.SetHeaderProvider(provider)
+		dialer.SetHeaderProvider(provider)
+
+		sc, cc := net.Pipe()
+		type acceptRes struct {
+			ctx context.Context
+			err error
+		}
+		resCh := make(chan acceptRes)
+		go func() {
+			var ar acceptRes
+			ar.ctx, ar.err = acceptor.SecureInbound(ctx, sc)
+			resCh <- ar
+		}()
+		dialCtx, err := dialer.SecureOutbound(ctx, cc, "")
+		require.NoError(t, err)
+		res := <-resCh
+		require.NoError(t, res.err)
+		return dialCtx, res.ctx
+	}
+	networkPeer := []nodeconf.NodeType{nodeconf.NodeTypeTree}
+
+	t.Run("a peer of the network configuration", func(t *testing.T) {
+		dialCtx, acceptCtx := handshakePair(t, networkPeer, testHeaderProvider{})
+		assert.Equal(t, testHeaderProvider{}, peer.CtxHeaderProvider(dialCtx))
+		assert.Nil(t, peer.CtxHeaderProvider(acceptCtx))
+	})
+	t.Run("any other peer", func(t *testing.T) {
+		dialCtx, acceptCtx := handshakePair(t, nil, testHeaderProvider{})
+		assert.Nil(t, peer.CtxHeaderProvider(dialCtx))
+		assert.Nil(t, peer.CtxHeaderProvider(acceptCtx))
+	})
+	t.Run("no provider", func(t *testing.T) {
+		dialCtx, _ := handshakePair(t, networkPeer, nil)
+		assert.Nil(t, peer.CtxHeaderProvider(dialCtx))
+	})
 }

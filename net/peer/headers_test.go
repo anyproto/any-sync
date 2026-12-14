@@ -1,0 +1,492 @@
+package peer
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"storj.io/drpc"
+
+	"github.com/anyproto/any-sync/net/secureservice/handshake"
+	"github.com/anyproto/any-sync/net/secureservice/handshake/handshakeproto"
+)
+
+const testHeader = "testHeader"
+
+func TestPeerHeaders(t *testing.T) {
+	t.Run("empty holder", func(t *testing.T) {
+		h := NewPeerHeaders()
+		assert.Nil(t, h.Load())
+		val, ok := h.Load().Get(testHeader)
+		assert.False(t, ok)
+		assert.Nil(t, val)
+		assert.Zero(t, h.Load().Gen())
+	})
+	t.Run("store copies", func(t *testing.T) {
+		h := NewPeerHeaders()
+		src := map[string][]byte{testHeader: []byte("v1")}
+		h.Store(src)
+		src[testHeader][0] = 'x'
+		src["other"] = []byte("added later")
+		val, ok := h.Load().Get(testHeader)
+		require.True(t, ok)
+		assert.Equal(t, "v1", string(val))
+		_, ok = h.Load().Get("other")
+		assert.False(t, ok)
+	})
+	t.Run("empty store keeps the set", func(t *testing.T) {
+		h := NewPeerHeaders()
+		h.Store(map[string][]byte{testHeader: []byte("v1")})
+		first := h.Load()
+		h.Store(nil)
+		h.Store(map[string][]byte{})
+		assert.Same(t, first, h.Load())
+	})
+	t.Run("generations are unique across holders", func(t *testing.T) {
+		a, b := NewPeerHeaders(), NewPeerHeaders()
+		a.Store(map[string][]byte{testHeader: []byte("a1")})
+		b.Store(map[string][]byte{testHeader: []byte("b1")})
+		a.Store(map[string][]byte{testHeader: []byte("a2")})
+		gens := []uint64{b.Load().Gen(), a.Load().Gen()}
+		assert.NotEqual(t, gens[0], gens[1])
+		assert.Greater(t, a.Load().Gen(), b.Load().Gen())
+	})
+	t.Run("memo runs once per set", func(t *testing.T) {
+		h := NewPeerHeaders()
+		h.Store(map[string][]byte{testHeader: []byte("v1")})
+		var calls atomic.Int32
+		compute := func(val []byte) any {
+			calls.Add(1)
+			return string(val) + " checked"
+		}
+		set := h.Load()
+		var wg sync.WaitGroup
+		for range 32 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.Equal(t, "v1 checked", set.Memo(testHeader, compute))
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, int32(1), calls.Load())
+
+		h.Store(map[string][]byte{testHeader: []byte("v2")})
+		assert.Equal(t, "v2 checked", h.Load().Memo(testHeader, compute))
+		assert.Equal(t, int32(2), calls.Load())
+	})
+	t.Run("context", func(t *testing.T) {
+		_, ok := CtxHeader(context.Background(), testHeader)
+		assert.False(t, ok)
+		assert.Nil(t, CtxPeerHeaders(context.Background()))
+		assert.Nil(t, CtxHeaderProvider(context.Background()))
+
+		hctx := CtxWithHeaders(context.Background(), map[string][]byte{testHeader: []byte("v1")})
+		val, ok := CtxHeader(hctx, testHeader)
+		require.True(t, ok)
+		assert.Equal(t, "v1", string(val))
+
+		assert.Equal(t, context.Background(), CtxWithHeaderProvider(context.Background(), nil))
+	})
+}
+
+type testHeaderProvider struct {
+	mu      sync.Mutex
+	headers map[string][]byte
+	gen     uint64
+	asked   []string
+}
+
+func (p *testHeaderProvider) set(val string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.gen++
+	p.headers = map[string][]byte{testHeader: []byte(val)}
+}
+
+func (p *testHeaderProvider) ProtoHeaders(peerId string) (map[string][]byte, uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.asked = append(p.asked, peerId)
+	return p.headers, p.gen
+}
+
+// headerRemote plays the remote side of sub conns and records the headers each handshake carried.
+type headerRemote struct {
+	mu       sync.Mutex
+	received []map[string][]byte
+	// fail makes the remote close a sub conn instead of answering
+	fail atomic.Bool
+	// hold, when set, keeps the remote from answering until it is closed
+	hold atomic.Pointer[chan struct{}]
+}
+
+func (r *headerRemote) open(t *testing.T) net.Conn {
+	in, out := net.Pipe()
+	t.Cleanup(func() { _ = out.Close() })
+	go func() {
+		if hold := r.hold.Load(); hold != nil {
+			<-*hold
+		}
+		if r.fail.Load() {
+			_ = out.Close()
+			return
+		}
+		checker := defaultProtoChecker
+		var got map[string][]byte
+		checker.OnHeaders = func(headers map[string][]byte) { got = headers }
+		if _, err := handshake.IncomingProtoHandshake(ctx, out, checker); err != nil {
+			return
+		}
+		r.mu.Lock()
+		r.received = append(r.received, got)
+		r.mu.Unlock()
+	}()
+	return in
+}
+
+func (r *headerRemote) handshakes() (total int, values []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range r.received {
+		if h != nil {
+			values = append(values, string(h[testHeader]))
+		}
+	}
+	return len(r.received), values
+}
+
+// wait blocks until the remote has finished total handshakes and returns the header values they carried.
+func (r *headerRemote) wait(t *testing.T, total int) (values []string) {
+	require.Eventually(t, func() bool { got, _ := r.handshakes(); return got >= total }, 5*time.Second, time.Millisecond)
+	got, values := r.handshakes()
+	require.Equal(t, total, got)
+	return values
+}
+
+func newHeaderFixture(t *testing.T, provider HeaderProvider) (*fixture, *headerRemote) {
+	fx := newFixtureCtx(t, CtxWithHeaderProvider(CtxWithPeerId(context.Background(), "p1"), provider))
+	remote := &headerRemote{}
+	fx.mc.EXPECT().Open(gomock.Any()).DoAndReturn(func(context.Context) (net.Conn, error) {
+		return remote.open(t), nil
+	}).AnyTimes()
+	return fx, remote
+}
+
+func TestPeer_SendsHeadersOncePerGeneration(t *testing.T) {
+	provider := &testHeaderProvider{}
+	provider.set("v1")
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+
+	first, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	second, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"v1"}, remote.wait(t, 2), "the first sub conn carries the headers, the next one does not")
+	assert.Equal(t, []string{"p1", "p1"}, provider.asked[:2])
+
+	// an idle conn is there, yet a new generation takes a new sub conn
+	fx.ReleaseDrpcConn(ctx, first)
+	fx.ReleaseDrpcConn(ctx, second)
+	provider.set("v2")
+	refreshed, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.NotSame(t, first, refreshed)
+	assert.NotSame(t, second, refreshed)
+	assert.Equal(t, []string{"v1", "v2"}, remote.wait(t, 3))
+
+	// delivered: the idle conns serve again
+	reused, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.True(t, reused == first || reused == second)
+	remote.wait(t, 3)
+}
+
+func TestPeer_HeaderRefreshIsSingleFlight(t *testing.T) {
+	provider := &testHeaderProvider{}
+	provider.set("v1")
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+
+	const callers = 16
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := fx.AcquireDrpcConn(ctx)
+			assert.NoError(t, err)
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, []string{"v1"}, remote.wait(t, callers), "one caller delivers a generation")
+}
+
+// idleConn puts one usable sub conn into the pool.
+func idleConn(t *testing.T, fx *fixture) drpc.Conn {
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	fx.ReleaseDrpcConn(ctx, conn)
+	return conn
+}
+
+// While one caller delivers the headers, the others wait for it, an idle sub conn or not.
+func TestPeer_RequestsWaitForHeaderDelivery(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	idle := idleConn(t, fx)
+
+	hold := make(chan struct{})
+	remote.hold.Store(&hold)
+	provider.set("v1")
+
+	type acquired struct {
+		conn drpc.Conn
+		err  error
+	}
+	acquire := func(ctx context.Context) chan acquired {
+		ch := make(chan acquired, 1)
+		go func() {
+			conn, err := fx.AcquireDrpcConn(ctx)
+			ch <- acquired{conn: conn, err: err}
+		}()
+		return ch
+	}
+	deliverer := acquire(ctx)
+	require.Eventually(t, func() bool {
+		fx.mu.Lock()
+		defer fx.mu.Unlock()
+		return fx.headerRefresh != nil
+	}, time.Second, time.Millisecond)
+
+	// a waiter leaves with its own context
+	cctx, cancel := context.WithCancel(ctx)
+	cancelled := acquire(cctx)
+	waiter := acquire(ctx)
+	select {
+	case res := <-waiter:
+		require.Fail(t, "a request ran ahead of the headers", "%v", res)
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	assert.ErrorIs(t, (<-cancelled).err, context.Canceled)
+
+	close(hold)
+	delivered := <-deliverer
+	require.NoError(t, delivered.err)
+	assert.NotSame(t, idle, delivered.conn)
+	waited := <-waiter
+	require.NoError(t, waited.err)
+	assert.Same(t, idle, waited.conn, "the waiter takes the pool as usual once the headers are there")
+	assert.Equal(t, []string{"v1"}, remote.wait(t, 2))
+}
+
+// A delivery that fails leaves the request to the pool and is tried again after a pause.
+func TestPeer_HeaderDeliveryFailureDoesNotFailRequests(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	fx.headerPause = time.Hour
+	idle := idleConn(t, fx)
+
+	provider.set("v1")
+	remote.fail.Store(true)
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Same(t, idle, conn)
+	assert.Zero(t, fx.sentHeaderGen.Load(), "a failed handshake delivers nothing")
+	fx.ReleaseDrpcConn(ctx, conn)
+
+	// within the pause nobody tries again
+	remote.fail.Store(false)
+	conn, err = fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Same(t, idle, conn)
+	assert.Zero(t, fx.sentHeaderGen.Load())
+	fx.ReleaseDrpcConn(ctx, conn)
+	fx.mu.Lock()
+	assert.Nil(t, fx.headerRefresh)
+	assert.Equal(t, 1, fx.headerFails)
+	fx.headerRetryAt = time.Time{}
+	fx.mu.Unlock()
+
+	// after it the next request delivers
+	conn, err = fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.NotSame(t, idle, conn)
+	assert.Equal(t, uint64(1), fx.sentHeaderGen.Load())
+	fx.mu.Lock()
+	assert.Zero(t, fx.headerFails)
+	fx.mu.Unlock()
+	assert.Equal(t, []string{"v1"}, remote.wait(t, 2))
+}
+
+// A remote that does not answer holds requests back no longer than the delivery timeout.
+func TestPeer_HeaderDeliveryTimeout(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	fx.headerTimeout = 20 * time.Millisecond
+	idle := idleConn(t, fx)
+
+	hold := make(chan struct{})
+	defer close(hold)
+	remote.hold.Store(&hold)
+	provider.set("v1")
+
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Same(t, idle, conn)
+	assert.Zero(t, fx.sentHeaderGen.Load())
+}
+
+// Failures in a row double the pause up to its limit.
+func TestPeer_HeaderDeliveryBackoff(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	idleConn(t, fx)
+	provider.set("v1")
+	remote.fail.Store(true)
+
+	var pauses []time.Duration
+	for range 4 {
+		before := time.Now()
+		conn, err := fx.AcquireDrpcConn(ctx)
+		require.NoError(t, err)
+		fx.ReleaseDrpcConn(ctx, conn)
+		fx.mu.Lock()
+		pauses = append(pauses, fx.headerRetryAt.Sub(before).Round(time.Second))
+		fx.headerRetryAt = time.Time{}
+		fx.mu.Unlock()
+	}
+	assert.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}, pauses)
+
+	fx.mu.Lock()
+	fx.headerFails = 1000
+	fx.mu.Unlock()
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	fx.ReleaseDrpcConn(ctx, conn)
+	fx.mu.Lock()
+	assert.LessOrEqual(t, time.Until(fx.headerRetryAt), headerRefreshPauseMax)
+	assert.Greater(t, time.Until(fx.headerRetryAt), headerRefreshPauseMax-time.Minute)
+	fx.mu.Unlock()
+}
+
+func TestPeer_OlderGenerationNeverReplacesNewer(t *testing.T) {
+	var gen atomic.Uint64
+	advance(&gen, 5)
+	advance(&gen, 3)
+	assert.Equal(t, uint64(5), gen.Load())
+	advance(&gen, 7)
+	assert.Equal(t, uint64(7), gen.Load())
+}
+
+func TestPeer_HeadersThatDoNotFitAreNotSent(t *testing.T) {
+	provider := &testHeaderProvider{}
+	provider.mu.Lock()
+	provider.gen = 1
+	provider.headers = map[string][]byte{testHeader: make([]byte, handshake.MaxProtoHeadersSize+1)}
+	provider.mu.Unlock()
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+
+	idle := idleConn(t, fx)
+	assert.Equal(t, uint64(1), fx.sentHeaderGen.Load(), "the generation is not offered again")
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Same(t, idle, conn, "nothing to deliver, so no new sub conn")
+	assert.Empty(t, remote.wait(t, 1))
+}
+
+// A generation without headers sends nothing and opens nothing.
+func TestPeer_EmptyGenerationOpensNoSubConn(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	idle := idleConn(t, fx)
+	provider.mu.Lock()
+	provider.gen = 3
+	provider.headers = nil
+	provider.mu.Unlock()
+
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Same(t, idle, conn)
+	assert.Equal(t, uint64(3), fx.sentHeaderGen.Load())
+	assert.Empty(t, remote.wait(t, 1))
+}
+
+func TestPeer_NoProviderNoHeaders(t *testing.T) {
+	fx, remote := newHeaderFixture(t, nil)
+	defer fx.finish()
+	_, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, remote.wait(t, 1))
+}
+
+// The headers a remote sends land in the context every inbound request of the
+// connection runs with, and a later handshake replaces them for open streams too.
+func TestPeer_IncomingHeadersReachPeerContext(t *testing.T) {
+	fx := newFixture(t, "p1")
+	defer fx.finish()
+	streamCtx := fx.Context()
+	_, ok := CtxHeader(streamCtx, testHeader)
+	require.False(t, ok)
+
+	dial := func(headers map[string][]byte) {
+		in, out := net.Pipe()
+		t.Cleanup(func() { _ = in.Close() })
+		fx.acceptCh <- acceptedConn{conn: out}
+		proto := &handshakeproto.Proto{
+			Proto:     defaultHandshakeProto.Proto,
+			Encodings: defaultHandshakeProto.Encodings,
+			Headers:   headers,
+		}
+		_, err := handshake.OutgoingProtoHandshake(ctx, in, proto)
+		require.NoError(t, err)
+	}
+
+	dial(map[string][]byte{testHeader: []byte("v1")})
+	// set before the reply: the dialer can rely on it as soon as its handshake returns
+	val, ok := CtxHeader(streamCtx, testHeader)
+	require.True(t, ok)
+	assert.Equal(t, "v1", string(val))
+	firstGen := CtxPeerHeaders(streamCtx).Gen()
+
+	dial(nil)
+	assert.Equal(t, firstGen, CtxPeerHeaders(streamCtx).Gen(), "a handshake without headers keeps the set")
+
+	dial(map[string][]byte{testHeader: []byte("v2")})
+	val, _ = CtxHeader(streamCtx, testHeader)
+	assert.Equal(t, "v2", string(val))
+	assert.Greater(t, CtxPeerHeaders(streamCtx).Gen(), firstGen)
+}
+
+// A caller whose own context ends while it delivers gets that error.
+func TestPeer_HeaderDeliveryRespectsContext(t *testing.T) {
+	provider := &testHeaderProvider{}
+	provider.set("v1")
+	fx := newFixtureCtx(t, CtxWithHeaderProvider(CtxWithPeerId(context.Background(), "p1"), provider))
+	defer fx.finish()
+	fx.mc.EXPECT().Open(gomock.Any()).DoAndReturn(func(ctx context.Context) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	_, err := fx.AcquireDrpcConn(cctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	fx.mu.Lock()
+	assert.Nil(t, fx.headerRefresh)
+	fx.mu.Unlock()
+}

@@ -21,6 +21,8 @@ const (
 	msgTypeProto = byte(3)
 
 	sizeLimit = 200 * 1024 // 200 Kb
+	// protoSizeLimit bounds a proto message; a header set that passes HeadersFit stays under it
+	protoSizeLimit = 16 * 1024
 )
 
 var (
@@ -183,7 +185,11 @@ func (h *handshake) readMsg(allowedTypes ...byte) (msg message, err error) {
 		return
 	}
 	size := binary.LittleEndian.Uint32(h.buf[1:headerSize])
-	if size > sizeLimit {
+	limit := uint32(sizeLimit)
+	if tp == msgTypeProto {
+		limit = protoSizeLimit
+	}
+	if size > limit {
 		err = ErrGotUnexpectedMessage
 		return
 	}
@@ -228,6 +234,8 @@ func (h *handshake) release() {
 	h.remoteCred.ProtoReflect().SetUnknown(nil)
 	h.remoteProto.Proto = 0
 	h.remoteProto.Encodings = h.remoteProto.Encodings[:0]
+	// not pooled: a map keeps its size, and the headers leave with their receiver
+	h.remoteProto.Headers = nil
 	h.remoteProto.ProtoReflect().SetUnknown(nil)
 	handshakePool.Put(h)
 }
