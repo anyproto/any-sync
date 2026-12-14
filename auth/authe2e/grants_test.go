@@ -213,22 +213,23 @@ func TestRenewalDropsGrant(t *testing.T) {
 }
 
 // A grant, and a receipt, that end during the test stop counting on the node and in CanWrite.
+// The client asks for the next receipt when one ends.
 func TestExpiry(t *testing.T) {
 	t.Parallel()
 	const lifetime = 3 * time.Second
+	ending := func(now time.Time) []*authproto.Grant {
+		return []*authproto.Grant{allSpaces(now.Add(lifetime), syncWrite, fileWrite)}
+	}
 	for _, tc := range []struct {
 		name   string
 		grants func(now time.Time) []*authproto.Grant
-		// status is how the node sees the receipt once the write is refused
+		// noCoordinator stops the coordinator once the client has its receipt
+		noCoordinator bool
+		// status is how the node sees the receipt of the account after the end
 		status authproto.TokenStatus
 	}{
-		{
-			name: "receipt",
-			grants: func(now time.Time) []*authproto.Grant {
-				return []*authproto.Grant{allSpaces(now.Add(lifetime), syncWrite, fileWrite)}
-			},
-			status: authproto.TokenStatus_TokenExpired,
-		},
+		{name: "receipt", grants: ending, status: authproto.TokenStatus_TokenValid},
+		{name: "receipt without coordinator", grants: ending, noCoordinator: true, status: authproto.TokenStatus_TokenExpired},
 		{
 			name: "grant",
 			grants: func(now time.Time) []*authproto.Grant {
@@ -243,23 +244,63 @@ func TestExpiry(t *testing.T) {
 				tree := tn.startNode(nodeconf.NodeTypeTree, true)
 				now := time.Now()
 				end := time.Unix(now.Add(lifetime).Unix(), 0)
-				tn.startCoordinator(newCoordinator(coordinatorCurrent, policy{enforced: true, grants: tc.grants(now)}))
+				coordinator := tn.startCoordinator(newCoordinator(coordinatorCurrent, policy{enforced: true, grants: tc.grants(now)}))
 				c := tn.startClient(newAccount(t), nil)
 				c.awaitFetched(t)
+				first := c.auth.State().Receipt
 				require.True(t, c.auth.CanWrite(syncWrite, testSpace))
 				require.NoError(t, c.write(tree, syncWrite, testSpace))
+				if tc.noCoordinator {
+					coordinator.stop(t)
+				}
 
 				require.Eventually(t, func() bool { return !c.auth.CanWrite(syncWrite, testSpace) }, waitFor, tick, "the client sees the end")
 				assert.False(t, time.Now().Before(end), "the client counts the grant until its end")
 				require.Eventually(t, func() bool { return auth.IsGrantDenied(c.write(tree, syncWrite, testSpace)) }, waitFor, 50*time.Millisecond, "the node refuses after the end")
 				assert.False(t, time.Now().Before(end), "the node counts the grant until its end")
+				if !tc.noCoordinator {
+					require.Eventually(t, func() bool {
+						next := c.auth.State().Receipt
+						return !bytes.Equal(next, first) && receiptEnd(t, next).After(end) && bytes.Equal(tree.presented(c), next)
+					}, waitFor, tick, "the client takes the next receipt to the node")
+				}
 				verdict := tree.verdict(t, c, syncWrite, testSpace)
 				assert.Equal(t, tc.status, verdict.Status)
 				assert.False(t, verdict.Allowed)
 				assert.Zero(t, verdict.ValidUntil)
+				assert.False(t, c.auth.CanWrite(syncWrite, testSpace))
 			})
 		})
 	}
+}
+
+// A grant that lasts under short receipts: the client renews every receipt before it
+// ends, and neither the client nor a node refuses a write.
+func TestShortReceipts(t *testing.T) {
+	t.Parallel()
+	const lifetime = 4 * time.Second
+	forEachTransport(t, func(t *testing.T, tn *testNet) {
+		tree := tn.startNode(nodeconf.NodeTypeTree, true)
+		file := tn.startNode(nodeconf.NodeTypeFile, true)
+		coord := newCoordinator(coordinatorCurrent, policy{enforced: true, lifetime: lifetime, grants: []*authproto.Grant{allSpaces(time.Now().Add(time.Hour), syncWrite, fileWrite)}})
+		tn.startCoordinator(coord)
+		c := tn.startClient(newAccount(t), nil)
+		c.awaitFetched(t)
+		firstEnd := receiptEnd(t, c.auth.State().Receipt)
+
+		for deadline := time.Now().Add(2*lifetime + time.Second); time.Now().Before(deadline); time.Sleep(tick) {
+			require.True(t, c.auth.CanWrite(syncWrite, testSpace))
+			require.True(t, c.auth.CanWrite(fileWrite, testSpace))
+			require.NoError(t, c.write(tree, syncWrite, testSpace))
+			require.NoError(t, c.write(file, fileWrite, testSpace))
+		}
+		last := c.auth.State().Receipt
+		assert.GreaterOrEqual(t, receiptEnd(t, last).Sub(firstEnd), 2*lifetime, "the receipts follow one another")
+		assert.GreaterOrEqual(t, coord.callsOf(c.keys.SignKey.GetPublic()), 4)
+		for _, node := range []*server{tree, file} {
+			assert.Equal(t, 1, c.conns.count(node.keys.PeerId))
+		}
+	})
 }
 
 // A coordinator without GetSyncReceipt serves a network without grants: the client presents

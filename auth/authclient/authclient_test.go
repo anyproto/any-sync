@@ -469,14 +469,102 @@ func TestClient_FetchesAndPresents(t *testing.T) {
 	})
 }
 
-func TestClient_RenewalFloor(t *testing.T) {
-	fx := newFixture(t, fixtureParams{})
-	// the grant ends in 20 minutes and the receipt with it
-	end := testStart.Add(20 * time.Minute)
-	fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{
-		Receipt: fx.issue(t, testStart, end, allSpaces(end, authproto.Permission_SyncWrite)),
-	}, nil)
-	assert.Equal(t, 15*time.Minute, fx.stepAfter(0), "never sooner than the floor")
+func TestClient_Renewal(t *testing.T) {
+	syncWrite, fileWrite := authproto.Permission_SyncWrite, authproto.Permission_FileWrite
+	// answer makes the coordinator sign a receipt now that lasts for the given time
+	answer := func(t *testing.T, fx *fixture, life time.Duration, grants ...*authproto.Grant) []byte {
+		now := fx.clock.Now()
+		raw := fx.issue(t, now, now.Add(life), grants...)
+		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: raw, Enforced: true}, nil)
+		return raw
+	}
+
+	t.Run("a short receipt of a lasting grant is renewed before it ends", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		const life = 10 * time.Minute
+		var next time.Duration
+		for range 6 {
+			end := fx.clock.Now().Add(next + life)
+			fx.clock.add(next)
+			raw := answer(t, fx, life, allSpaces(end, syncWrite))
+			next = fx.stepAfter(0)
+			assert.Equal(t, life/2, next)
+			assert.Equal(t, raw, fx.State().Receipt)
+			assert.True(t, fx.canSync(testSpace))
+			fx.clock.add(next - time.Second)
+			assert.True(t, fx.canSync(testSpace), "the grant lasts to the renewal")
+			fx.clock.add(-(next - time.Second))
+		}
+	})
+
+	t.Run("an end that stays waits for the floor and is asked for when it comes", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		end := testStart.Add(2 * time.Hour)
+		var steps []time.Duration
+		for next := time.Duration(0); fx.clock.Now().Add(next).Before(end); {
+			fx.clock.add(next)
+			answer(t, fx, end.Sub(fx.clock.Now()), allSpaces(end, syncWrite))
+			next = fx.stepAfter(0)
+			steps = append(steps, next)
+			require.Less(t, len(steps), 10)
+		}
+		assert.Equal(t, []time.Duration{time.Hour, 30 * time.Minute, 15 * time.Minute, 15 * time.Minute}, steps)
+		require.True(t, fx.canSync(testSpace))
+
+		// the grant was extended a moment before its end
+		fx.clock.set(end)
+		day := end.Add(24 * time.Hour)
+		raw := answer(t, fx, 24*time.Hour, allSpaces(day, syncWrite))
+		assert.Equal(t, 12*time.Hour, fx.stepAfter(0))
+		assert.Equal(t, raw, fx.State().Receipt)
+		assert.True(t, fx.canSync(testSpace))
+	})
+
+	t.Run("a grant that ends before its receipt", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		day := testStart.Add(24 * time.Hour)
+		end := testStart.Add(time.Hour)
+		var steps []time.Duration
+		for next := time.Duration(0); fx.clock.Now().Add(next).Before(end); {
+			fx.clock.add(next)
+			answer(t, fx, 24*time.Hour, allSpaces(end, syncWrite), allSpaces(day, fileWrite))
+			next = fx.stepAfter(0)
+			steps = append(steps, next)
+			require.Less(t, len(steps), 10)
+		}
+		assert.Equal(t, []time.Duration{30 * time.Minute, 15 * time.Minute, 15 * time.Minute}, steps)
+
+		fx.clock.set(end)
+		answer(t, fx, 24*time.Hour, allSpaces(day, syncWrite), allSpaces(day, fileWrite))
+		assert.Equal(t, 11*time.Hour+30*time.Minute, fx.stepAfter(0), "half the time to the next end")
+		assert.True(t, fx.canSync(testSpace))
+	})
+
+	t.Run("the same receipt again keeps the pace", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		const life = 10 * time.Minute
+		answer(t, fx, life, allSpaces(testStart.Add(time.Hour), syncWrite))
+		require.Equal(t, life/2, fx.stepAfter(0))
+		fx.Refresh()
+		assert.Equal(t, 4*time.Minute, fx.stepAfter(2*time.Minute), "half of what is left")
+		assert.Equal(t, 2, fx.source.called())
+	})
+
+	t.Run("a receipt that has ended is not asked for in a loop", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		end := testStart.Add(time.Minute)
+		answer(t, fx, time.Minute, allSpaces(end, syncWrite))
+		require.Equal(t, 30*time.Second, fx.stepAfter(0))
+		fx.clock.add(30 * time.Second)
+		answer(t, fx, 30*time.Second, allSpaces(end, syncWrite))
+		require.Equal(t, 30*time.Second, fx.stepAfter(0), "at the end")
+		// the coordinator is a second behind and signs up to the same end, twice
+		raw := fx.issue(t, end.Add(-time.Second), end, allSpaces(end, syncWrite))
+		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: raw, Enforced: true}, nil)
+		assert.Equal(t, minRenew, fx.stepAfter(30*time.Second))
+		assert.Equal(t, renewFloor, fx.stepAfter(minRenew))
+		assert.False(t, fx.canSync(testSpace))
+	})
 }
 
 func TestClient_ReceiptWithoutGrants(t *testing.T) {
@@ -813,6 +901,23 @@ func TestReceipt_Rights(t *testing.T) {
 	assert.Empty(t, (*receipt)(nil).rights(testStart))
 }
 
+// The end of a receipt is a whole second of the coordinator's clock: the time to it counts
+// the part of the second the device is in.
+func TestReceipt_Until(t *testing.T) {
+	end := testStart.Add(10 * time.Second)
+	rc := &receipt{validUntil: uint64(end.Unix())}
+	for _, in := range []time.Duration{0, 300 * time.Millisecond, 9*time.Second + 999*time.Millisecond} {
+		local := testStart.Add(in)
+		assert.Equal(t, 10*time.Second-in, rc.remaining(local), in)
+		assert.True(t, rc.nextEnd(local).Equal(end), in)
+	}
+	assert.Zero(t, rc.remaining(end))
+	assert.Equal(t, -1500*time.Millisecond, rc.remaining(end.Add(1500*time.Millisecond)))
+	// a device five seconds ahead of the coordinator
+	rc.offset = -5
+	assert.Equal(t, 14700*time.Millisecond, rc.remaining(testStart.Add(300*time.Millisecond)))
+}
+
 func TestReceipt_FarEnds(t *testing.T) {
 	forever := uint64(math.MaxUint64)
 	rc := &receipt{
@@ -824,7 +929,8 @@ func TestReceipt_FarEnds(t *testing.T) {
 		}},
 	}
 	assert.Positive(t, rc.remaining(testStart))
-	assert.Positive(t, renewAfter(rc.remaining(testStart)))
+	assert.Positive(t, renewAfter(rc.remaining(testStart), true))
+	assert.Positive(t, renewAfter(rc.remaining(testStart), false))
 	assert.True(t, rc.mayCover(write{perm: authproto.Permission_SyncWrite}, testStart))
 	assert.True(t, rc.nextEnd(testStart).After(testStart))
 
@@ -832,6 +938,7 @@ func TestReceipt_FarEnds(t *testing.T) {
 	for _, offset := range []int64{0, math.MaxInt64 / 2} {
 		rc = &receipt{validUntil: 1, offset: offset}
 		assert.Negative(t, rc.remaining(testStart), offset)
+		assert.Negative(t, rc.remaining(testStart.Add(time.Second-1)), offset)
 		assert.True(t, rc.nextEnd(testStart).IsZero(), offset)
 	}
 	rc = &receipt{validUntil: 1, offset: math.MinInt64 / 2}
@@ -841,6 +948,8 @@ func TestReceipt_FarEnds(t *testing.T) {
 
 func TestClient_ExpectGrants(t *testing.T) {
 	day := testStart.Add(24 * time.Hour)
+	// lasting ends after every receipt of the test
+	lasting := day.Add(time.Hour)
 	syncWrite := authproto.Permission_SyncWrite
 
 	t.Run("asks until the receipt gives other rights", func(t *testing.T) {
@@ -855,7 +964,7 @@ func TestClient_ExpectGrants(t *testing.T) {
 		}
 		assert.Equal(t, 5, fx.source.called())
 
-		fx.grant(t, true, allSpaces(day, syncWrite))
+		fx.grant(t, true, allSpaces(lasting, syncWrite))
 		assert.Equal(t, 12*time.Hour, fx.stepAfter(10*time.Second), "the schedule of the new receipt")
 		assert.True(t, fx.canSync(testSpace))
 	})
@@ -895,7 +1004,7 @@ func TestClient_ExpectGrants(t *testing.T) {
 		fx.grant(t, true)
 		fx.ExpectGrants()
 		assert.Equal(t, 10*time.Second, fx.stepAfter(0), "the receipt lost nothing it still gave")
-		fx.grant(t, true, allSpaces(day, syncWrite))
+		fx.grant(t, true, allSpaces(lasting, syncWrite))
 		assert.Equal(t, 12*time.Hour, fx.stepAfter(10*time.Second))
 	})
 	t.Run("a right that ends during the wait is new when it comes back", func(t *testing.T) {
@@ -907,7 +1016,7 @@ func TestClient_ExpectGrants(t *testing.T) {
 		assert.Equal(t, 5*time.Second, fx.stepAfter(10*time.Second), "the end of the grant comes first")
 		assert.Equal(t, 5*time.Second, fx.stepAfter(5*time.Second))
 		assert.False(t, fx.canSync(testSpace))
-		fx.grant(t, true, allSpaces(day, syncWrite))
+		fx.grant(t, true, allSpaces(lasting, syncWrite))
 		assert.Equal(t, 12*time.Hour, fx.stepAfter(5*time.Second))
 		assert.True(t, fx.canSync(testSpace))
 	})
@@ -1001,20 +1110,28 @@ func TestClient_ObserveGrantEnd(t *testing.T) {
 	fx := newFixture(t, fixtureParams{})
 	var calls int
 	fx.Observe(func(State) { calls++ })
-	fx.grant(t, true, allSpaces(testStart.Add(time.Hour), authproto.Permission_SyncWrite))
-	assert.Equal(t, time.Hour, fx.stepAfter(0), "the end of the grant comes before the renewal")
+	end := testStart.Add(20 * time.Minute)
+	fx.grant(t, true, allSpaces(end, authproto.Permission_SyncWrite))
+	next := fx.stepAfter(0)
+	require.Equal(t, 10*time.Minute, next, "the renewal comes before the end of the grant")
 	require.Equal(t, 1, calls)
-	require.True(t, fx.canSync(testSpace))
 
-	fx.stepAfter(time.Hour - time.Second)
-	assert.Equal(t, 1, calls)
-	assert.Equal(t, 11*time.Hour, fx.stepAfter(time.Second), "then the renewal")
-	assert.Equal(t, 2, calls)
+	// the coordinator is out of reach from then on
+	fx.source.answer(nil, errors.New("no connection"))
+	for attempts := 0; fx.clock.Now().Add(next).Before(end); attempts++ {
+		require.Less(t, attempts, 100)
+		next = fx.stepAfter(next)
+		require.Equal(t, 1, calls)
+		require.True(t, fx.canSync(testSpace))
+	}
+	fx.clock.set(end)
+	fx.step(ctx)
+	assert.Equal(t, 2, calls, "the grant has ended")
 	assert.False(t, fx.canSync(testSpace))
 
-	// the receipt ends while the coordinator is out of reach
-	fx.source.answer(nil, errors.New("no connection"))
-	fx.stepAfter(11 * time.Hour)
+	// then the receipt ends
+	fx.clock.set(testStart.Add(24*time.Hour - time.Second))
+	fx.step(ctx)
 	require.Equal(t, 2, calls)
 	fx.clock.set(testStart.Add(24 * time.Hour))
 	fx.step(ctx)
@@ -1084,9 +1201,23 @@ func TestSchedule(t *testing.T) {
 	none := func(time.Duration) time.Duration { return 0 }
 	most := func(d time.Duration) time.Duration { return d }
 
-	assert.Equal(t, 12*time.Hour, renewAfter(24*time.Hour))
-	assert.Equal(t, renewFloor, renewAfter(10*time.Minute))
-	assert.Equal(t, renewFloor, renewAfter(-time.Hour))
+	for _, tc := range []struct {
+		remaining time.Duration
+		slides    bool
+		expected  time.Duration
+	}{
+		{24 * time.Hour, true, 12 * time.Hour},
+		{5 * time.Second, true, 2500 * time.Millisecond},
+		{time.Second, true, minRenew},
+		{24 * time.Hour, false, 12 * time.Hour},
+		{20 * time.Minute, false, renewFloor},
+		{10 * time.Minute, false, 10 * time.Minute},
+		{time.Millisecond, false, minRenew},
+		{0, true, renewFloor},
+		{-time.Hour, false, renewFloor},
+	} {
+		assert.Equal(t, tc.expected, renewAfter(tc.remaining, tc.slides), "%s %v", tc.remaining, tc.slides)
+	}
 
 	assert.Equal(t, defaultRetryAfter, retryAfter(0))
 	assert.Equal(t, minRetryAfter, retryAfter(1))

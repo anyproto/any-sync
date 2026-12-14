@@ -173,6 +173,8 @@ type plan struct {
 	expectRights map[string]struct{}
 	// endAt is when the next grant, or the receipt, ends; zero when none does
 	endAt time.Time
+	// horizon is that end of the last new receipt, by the coordinator's clock
+	horizon uint64
 	// pushes holds the connected node peers that have not got the receipt yet
 	pushes map[string]struct{}
 	// suspects is the refusals nodes have signalled and CheckAuth has not confirmed yet
@@ -181,6 +183,8 @@ type plan struct {
 	verifiedAt map[write]time.Time
 	fails      int
 	force      bool
+	// slides tells that the last new receipt ends later than the one before it did
+	slides bool
 	// signalled tells that a refusal was signalled after the last round with the nodes began
 	signalled bool
 }
@@ -563,6 +567,8 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 		next.denied = stillDenied(prev.denied, rc, now)
 		c.planNodeRound(now, rc != nil)
 		c.plan.endAt = rc.nextEnd(now)
+		end := rc.horizon(now)
+		c.plan.slides, c.plan.horizon = end > c.plan.horizon, end
 	}
 	if !c.plan.expectSince.IsZero() {
 		// a right that has ended during the wait is a new one when it comes back
@@ -594,7 +600,7 @@ func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32) tim
 	case len(rc.grants) == 0:
 		return emptyAfter(retrySeconds, rc.remaining(now))
 	}
-	return renewAfter(rc.remaining(now))
+	return renewAfter(rc.until(rc.horizon(now), now), c.plan.slides)
 }
 
 // failed plans the next attempt after a fetch that gave nothing.

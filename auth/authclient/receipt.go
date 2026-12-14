@@ -38,10 +38,12 @@ func (r *receipt) clock(local time.Time) uint64 {
 // once it has passed.
 func (r *receipt) until(end uint64, local time.Time) time.Duration {
 	now := r.clock(local)
-	if end >= now {
-		return time.Duration(min(end-now, maxSeconds)) * time.Second
+	// the clock counts whole seconds: the part of the second the local time is in has gone
+	gone := time.Duration(local.Nanosecond())
+	if end > now {
+		return time.Duration(min(end-now, maxSeconds))*time.Second - gone
 	}
-	return -time.Duration(min(now-end, maxSeconds)) * time.Second
+	return -time.Duration(min(now-end, maxSeconds-1))*time.Second - gone
 }
 
 // remaining returns the life the receipt has left at the local time.
@@ -54,14 +56,13 @@ func (r *receipt) live(g *authproto.Grant, now uint64) bool {
 	return min(g.GetValidUntil(), r.validUntil) > now
 }
 
-// nextEnd returns the local time at which the next grant, or the receipt, ends; zero
-// when all have ended or there is no receipt.
-func (r *receipt) nextEnd(local time.Time) (at time.Time) {
+// horizon returns the coordinator's time at which the next grant, or the receipt, ends;
+// zero when all have ended or there is no receipt.
+func (r *receipt) horizon(local time.Time) (end uint64) {
 	if r == nil {
-		return at
+		return 0
 	}
 	now := r.clock(local)
-	var end uint64
 	if r.validUntil > now {
 		end = r.validUntil
 	}
@@ -70,6 +71,12 @@ func (r *receipt) nextEnd(local time.Time) (at time.Time) {
 			end = min(end, g.GetValidUntil())
 		}
 	}
+	return end
+}
+
+// nextEnd returns the local time of the horizon; zero when there is none.
+func (r *receipt) nextEnd(local time.Time) (at time.Time) {
+	end := r.horizon(local)
 	if end == 0 {
 		return at
 	}

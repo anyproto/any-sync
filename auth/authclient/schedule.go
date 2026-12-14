@@ -6,8 +6,11 @@ import (
 )
 
 const (
-	// renewFloor is the shortest time between a fetch and the renewal that follows it
+	// renewFloor is the shortest time between a fetch and the renewal that follows it,
+	// for a receipt whose end the fetch has not moved
 	renewFloor = 15 * time.Minute
+	// minRenew is the shortest time to a renewal of any receipt
+	minRenew = time.Second
 	// a receipt without grants is asked for again after the time the coordinator names
 	defaultRetryAfter = 6 * time.Hour
 	minRetryAfter     = 5 * time.Minute
@@ -36,10 +39,19 @@ const (
 	maxRefusals = 1024
 )
 
-// renewAfter returns the time to the renewal of a receipt with grants: half its remaining
-// life, so a receipt whose grant ends soon causes no burst of renewals.
-func renewAfter(remaining time.Duration) time.Duration {
-	return max(remaining/2, renewFloor)
+// renewAfter returns the time to the renewal of a receipt with grants, from the time to
+// its next end, of a grant or its own. A receipt is renewed before that end: one whose
+// end slides forward with every fetch at half the time, however short. One whose end
+// stays, set by a grant, waits for the floor as well, so the renewals do not pile up
+// before the end, and is asked for at the end at the latest.
+func renewAfter(remaining time.Duration, slides bool) time.Duration {
+	switch {
+	case remaining <= 0:
+		return renewFloor
+	case slides:
+		return max(remaining/2, minRenew)
+	}
+	return max(min(max(remaining/2, renewFloor), remaining), minRenew)
 }
 
 // retryAfter returns the time the coordinator asks to wait, in its bounds.
