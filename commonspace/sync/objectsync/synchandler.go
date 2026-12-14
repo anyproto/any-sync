@@ -172,6 +172,9 @@ func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request,
 		if err != nil {
 			return err
 		}
+		// a response left unread, as a refused one is, would hold the sub conn until it is
+		// torn down; closing tells the peer to stop and gives the sub conn back at once
+		defer func() { _ = stream.Close() }()
 		if o.writeGate != nil {
 			return receive(gatedStream{Stream: stream, allowed: allowed})
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
@@ -182,6 +183,28 @@ func TestSyncService_WriteGate(t *testing.T) {
 		require.NoError(t, f.HandleMessage(peerCtx, allowed))
 		f.Close(t)
 		assert.Equal(t, []*testMessage{allowed}, f.syncHandler.headUpdates)
+	})
+	t.Run("a refused head update gives its pooled message back", func(t *testing.T) {
+		f := newGatedFixture(t)
+		f.syncHandler.headUpdateExist = true
+		gomock.InOrder(
+			f.writeGate.EXPECT().AllowPeerWrite(peerCtx, "spaceId", syncdeps.WriteHeadUpdate).Return(false),
+			f.writeGate.EXPECT().AllowPeerWrite(peerCtx, "spaceId", syncdeps.WriteHeadUpdate).Return(true),
+		)
+		// a head update as a stream reads it
+		data, err := (&spacesyncproto.ObjectSyncMessage{SpaceId: "spaceId", ObjectId: "objectId", Payload: []byte("payload")}).MarshalVT()
+		require.NoError(t, err)
+		refused := &objectmessages.HeadUpdate{}
+		msg, err := refused.ProtoMessage()
+		require.NoError(t, err)
+		require.NoError(t, msg.UnmarshalVT(data))
+		require.NoError(t, refused.SetProtoMessage(msg))
+		require.NotEmpty(t, refused.Bytes)
+
+		require.NoError(t, f.HandleMessage(peerCtx, refused))
+		require.NoError(t, f.HandleMessage(peerCtx, &testMessage{objectId: "objectId"}))
+		f.Close(t)
+		assert.Nil(t, refused.Bytes)
 	})
 }
 

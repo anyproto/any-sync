@@ -12,6 +12,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -104,6 +105,10 @@ func (s *syncService) BroadcastMessage(ctx context.Context, msg drpc.Message) er
 func (s *syncService) handleIncomingMessage(msg msgCtx) {
 	// asked when the update is applied, not when it is queued: the answer may change in between
 	if s.writeGate != nil && !s.writeGate.AllowPeerWrite(msg.ctx, s.spaceId, syncdeps.WriteHeadUpdate) {
+		// the handlers free the update they are given; a dropped one is freed here
+		if update, ok := msg.Sizeable.(*objectmessages.HeadUpdate); ok {
+			objectmessages.FreeHeadUpdate(update)
+		}
 		return
 	}
 	req, err := s.handler.HandleHeadUpdate(msg.ctx, msg.Sizeable)

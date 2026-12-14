@@ -309,6 +309,27 @@ func TestObjectSync_SendStreamRequest_WriteGate(t *testing.T) {
 		require.ErrorIs(t, err, syncdeps.ErrPeerWriteDenied)
 		assert.Equal(t, 1, received)
 	})
+	t.Run("a response left unread gives its sub conn back", func(t *testing.T) {
+		fx := newGatedFixture(t)
+		defer fx.close(t)
+		pr, _ := pullPeer(t, 100)
+		// the one sub conn of the peer, so the request takes it
+		conn, err := pr.AcquireDrpcConn(ctx)
+		require.NoError(t, err)
+		pr.ReleaseDrpcConn(ctx, conn)
+
+		fx.pool.EXPECT().GetOneOf(ctx, []string{"peerId"}).Return(pr, nil)
+		gomock.InOrder(
+			fx.writeGate.EXPECT().AllowPeerWrite(pr.Context(), "spaceId", syncdeps.WritePull).Return(true).Times(2),
+			fx.writeGate.EXPECT().AllowPeerWrite(pr.Context(), "spaceId", syncdeps.WritePull).Return(false),
+		)
+		var received int
+		require.ErrorIs(t, fx.SendStreamRequest(ctx, rq, receiver(&received)), syncdeps.ErrPeerWriteDenied)
+
+		again, err := pr.AcquireDrpcConn(ctx)
+		require.NoError(t, err)
+		assert.Same(t, conn, again)
+	})
 }
 
 // pullServer answers every object sync request with a number of messages.

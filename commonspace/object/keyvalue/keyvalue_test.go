@@ -148,10 +148,6 @@ func TestKeyValueService(t *testing.T) {
 	})
 }
 
-// TestSetRawSkipsInvalidValues asserts a value that fails to decode or verify
-// poisons only itself: the rest of the batch still applies and the call
-// succeeds. Otherwise one bad element wedges every subsequent pull at the same
-// deterministic point, since the stream order is stable.
 func TestKeyValueService_WriteGate(t *testing.T) {
 	// exchange syncs the client with the server and waits until the server is done with it
 	exchange := func(t *testing.T, fxClient, fxServer *fixture, serverPeer peer.Peer) {
@@ -191,6 +187,10 @@ func TestKeyValueService_WriteGate(t *testing.T) {
 	})
 }
 
+// TestSetRawSkipsInvalidValues asserts a value that fails to decode or verify
+// poisons only itself: the rest of the batch still applies and the call
+// succeeds. Otherwise one bad element wedges every subsequent pull at the same
+// deterministic point, since the stream order is stable.
 func TestSetRawSkipsInvalidValues(t *testing.T) {
 	fxClient, fxServer, _ := prepareFixtures(t)
 	for _, k := range []string{"good1", "poisoned", "good2"} {
