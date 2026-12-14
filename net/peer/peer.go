@@ -308,6 +308,11 @@ func (p *peer) Context() context.Context {
 	return p.ctx
 }
 
+// HeadersSent returns the newest generation of the provider's headers the remote has got.
+func (p *peer) HeadersSent() uint64 {
+	return p.sentHeaderGen.Load()
+}
+
 // pendingHeaders returns the headers the remote has not got yet, generation 0 if it is
 // up to date. A generation no handshake can carry counts as delivered.
 func (p *peer) pendingHeaders() (headers map[string][]byte, gen uint64) {
@@ -628,8 +633,6 @@ var defaultHandshakeProto = &handshakeproto.Proto{
 	Encodings: []handshakeproto.Encoding{handshakeproto.Encoding_Snappy, handshakeproto.Encoding_None},
 }
 
-// openDrpcConn opens a sub conn. With withHeaders its handshake carries the pending
-// headers; only the caller that delivers them asks for that.
 // openDrpcConn opens a sub conn. With withHeaders its handshake carries the headers the
 // remote has not got yet, if there are any; carried tells whether it did.
 func (p *peer) openDrpcConn(ctx context.Context, withHeaders bool) (sc *subConn, carried bool, err error) {

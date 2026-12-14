@@ -17,6 +17,15 @@ type HeaderProvider interface {
 	ProtoHeaders(peerId string) (headers map[string][]byte, gen uint64)
 }
 
+// HeaderSender is the part of a connection that tells which headers the remote has got.
+// A caller that needs an answer of the remote to follow from the current headers checks
+// it once it holds a sub conn: a failed delivery leaves requests on the headers before.
+type HeaderSender interface {
+	// HeadersSent returns the newest generation of the provider's headers that a
+	// handshake of the connection has delivered, 0 if none.
+	HeadersSent() uint64
+}
+
 // headersGen numbers every received set across the process, so a generation
 // names one set of one connection.
 var headersGen atomic.Uint64

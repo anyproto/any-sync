@@ -318,6 +318,30 @@ func TestPeer_RequestsWaitForHeaderDelivery(t *testing.T) {
 	assert.Equal(t, []string{"v1"}, remote.wait(t, 2))
 }
 
+func TestPeer_HeadersSent(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	fx.headerPause = time.Hour
+	var sender HeaderSender = fx.peer
+	assert.Zero(t, sender.HeadersSent())
+
+	provider.set("v1")
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	remote.wait(t, 1)
+	assert.Equal(t, uint64(1), sender.HeadersSent())
+	fx.ReleaseDrpcConn(ctx, conn)
+
+	// the request goes on with the idle sub conn and the remote keeps the headers before
+	provider.set("v2")
+	remote.fail.Store(true)
+	fallback, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Same(t, conn, fallback)
+	assert.Equal(t, uint64(1), sender.HeadersSent())
+}
+
 // A delivery that fails leaves the request to the pool and is tried again after a pause.
 func TestPeer_HeaderDeliveryFailureDoesNotFailRequests(t *testing.T) {
 	provider := &testHeaderProvider{}
