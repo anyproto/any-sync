@@ -550,9 +550,12 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev := c.snap.Load()
+	// unsettled: the answer is not signed after the receipt held, so which of the two the
+	// coordinator stands by is open until its caches have let go
+	unsettled := rc.signedWith(prev.receipt)
 	if rc.signedBefore(prev.receipt) {
 		// the newer receipt stays: it may give what the older one does not yet
-		rc = prev.receipt
+		rc, unsettled = prev.receipt.withClock(rc), true
 	}
 	next := &snapshot{receipt: rc, headers: prev.headers, denied: prev.denied, gen: prev.gen, enforced: resp.Enforced, fetched: true}
 	replaced := !sameReceipt(prev.receipt, rc)
@@ -594,7 +597,11 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 		})
 	}
 	c.plan.fails = 0
-	c.plan.fetchAt = now.Add(c.fetchDelay(now, next.receipt, resp.RetryAfter, replaced))
+	delay := c.fetchDelay(now, next.receipt, resp.RetryAfter, replaced)
+	if unsettled {
+		delay = min(delay, cacheAge)
+	}
+	c.plan.fetchAt = now.Add(delay)
 	c.snap.Store(next)
 	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched ||
 		len(next.denied) != len(prev.denied)
@@ -623,8 +630,9 @@ func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32, fre
 	} else {
 		delay = againAfter(remaining, rc.age(now), c.plan.slides, c.plan.horizon <= rc.clock(now))
 	}
-	if remaining > 0 && delay >= remaining {
-		delay += c.jitter(min(remaining, endSpread))
+	if !c.plan.slides && remaining > 0 && delay >= remaining {
+		// receipts that end together are not asked for together
+		delay += c.jitter(spreadAfter(remaining, rc.remaining(now)))
 	}
 	return delay
 }

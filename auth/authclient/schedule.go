@@ -13,6 +13,10 @@ const (
 	minRenew = time.Second
 	// cacheAge is how long the coordinator may answer with a receipt it has signed before
 	cacheAge = time.Minute
+	// staleWindow is how much earlier than the receipt held an answer may be signed and
+	// still be taken for the cache of a replica: the age of the cache and the difference
+	// of the replicas' clocks
+	staleWindow = 2 * cacheAge
 	// endSpread is the most the fetch at the end of a receipt is put off by: receipts that
 	// end together are not asked for together
 	endSpread = 5 * time.Minute
@@ -69,6 +73,17 @@ func againAfter(remaining, age time.Duration, slides, ended bool) time.Duration 
 		return min(max(age, minRenew), renewFloor)
 	}
 	return max(min(max(renewAfter(remaining, slides), age), remaining), minRenew)
+}
+
+// spreadAfter returns the most the fetch at an end that stays is put off by: as long as
+// the wait for the end, endSpread at most, and half of the life the receipt has after
+// that end, since the receipt itself is asked for before it ends.
+func spreadAfter(remaining, life time.Duration) time.Duration {
+	spread := min(remaining, endSpread)
+	if life > remaining {
+		spread = min(spread, (life-remaining)/2)
+	}
+	return spread
 }
 
 // retryAfter returns the time the coordinator asks to wait, in its bounds.

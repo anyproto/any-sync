@@ -52,9 +52,23 @@ func (r *receipt) age(local time.Time) time.Duration {
 }
 
 // signedBefore reports whether the coordinator signed the receipt shortly before the held
-// one: the answer of a replica that still has the older receipt in its cache.
+// one: the answer of a replica that still has the older receipt in its cache, or whose
+// clock is behind.
 func (r *receipt) signedBefore(held *receipt) bool {
-	return r != nil && held != nil && r.issuedAt < held.issuedAt && held.issuedAt-r.issuedAt <= uint64(cacheAge/time.Second)
+	return r != nil && held != nil && r.issuedAt < held.issuedAt && held.issuedAt-r.issuedAt <= uint64(staleWindow/time.Second)
+}
+
+// signedWith reports whether the coordinator signed another receipt in the second of the
+// held one: which of the two is the newer is open.
+func (r *receipt) signedWith(held *receipt) bool {
+	return r != nil && held != nil && r.issuedAt == held.issuedAt && !sameReceipt(r, held)
+}
+
+// withClock returns the receipt judged by the clock that other has measured.
+func (r *receipt) withClock(other *receipt) *receipt {
+	timed := *r
+	timed.offset, timed.measured = other.offset, other.measured
+	return &timed
 }
 
 // remaining returns the life the receipt has left at the local time.
