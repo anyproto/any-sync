@@ -157,31 +157,31 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer) (err error) 
 // the peer: it routes the acl/storage roots to their dedicated syncers and hands
 // the remaining tree ids to treeSyncer.
 func (d *diffSyncer) applyDiff(ctx context.Context, p peer.Peer, newIds, changedIds, removedIds []string) (err error) {
-	if !d.pushAllowed(p.Id()) {
-		// the peer would refuse what only this side has
-		removedIds = nil
-	}
 	syncAclId := d.syncAcl.Id()
 	storageId := d.keyValue.DefaultStore().Id()
 	totalLen := len(newIds) + len(changedIds) + len(removedIds)
-	// not syncing ids which were removed through settings document
-	missingIds := d.deletionState.Filter(newIds)
-	existingIds := append(d.deletionState.Filter(removedIds), d.deletionState.Filter(changedIds)...)
 	var (
 		isStorage = false
 		isAcl     = false
 	)
-	existingIds = slice.DiscardFromSlice(existingIds, func(s string) bool {
-		if s == storageId {
-			isStorage = true
-			return true
-		}
-		if s == syncAclId {
-			isAcl = true
-			return true
-		}
-		return false
-	})
+	// treeSyncer should not get acl id, that's why we filter existing ids
+	onlyTrees := func(ids []string) []string {
+		return slice.DiscardFromSlice(ids, func(s string) bool {
+			if s == storageId {
+				isStorage = true
+				return true
+			}
+			if s == syncAclId {
+				isAcl = true
+				return true
+			}
+			return false
+		})
+	}
+	// not syncing ids which were removed through settings document
+	missingIds := d.deletionState.Filter(newIds)
+	localIds := onlyTrees(d.deletionState.Filter(removedIds))
+	differIds := onlyTrees(d.deletionState.Filter(changedIds))
 	// if we removed acl head from the list
 	if isAcl {
 		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
@@ -194,12 +194,16 @@ func (d *diffSyncer) applyDiff(ctx context.Context, p peer.Peer, newIds, changed
 		}
 	}
 
-	// treeSyncer should not get acl id, that's why we filter existing ids before
-	err = d.treeSyncer.SyncAll(ctx, p, existingIds, missingIds)
+	if gated, ok := d.treeSyncer.(treesyncer.GatedSyncer); ok && !d.pushAllowed(p.Id()) {
+		// the peer would refuse what only this side has: the tree syncer keeps it apart
+		err = gated.SyncGated(ctx, p, treesyncer.GatedRound{Existing: differIds, Missing: missingIds, Withheld: localIds})
+	} else {
+		err = d.treeSyncer.SyncAll(ctx, p, append(localIds, differIds...), missingIds)
+	}
 	if err != nil {
 		return err
 	}
-	d.log.logSyncDone(p.Id(), len(newIds), len(changedIds), len(removedIds), totalLen-len(existingIds)-len(missingIds))
+	d.log.logSyncDone(p.Id(), len(newIds), len(changedIds), len(removedIds), totalLen-len(localIds)-len(differIds)-len(missingIds))
 	return
 }
 

@@ -226,6 +226,23 @@ func TestKeyValueService_PushGate(t *testing.T) {
 		assert.False(t, fxServer.check(t, "key1", []byte("newer")), "a value newer on this side")
 		assert.False(t, fxServer.check(t, "key3", []byte("value3")), "a value only this side has")
 	})
+	t.Run("a value that is newer on the peer is read", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		// another store of the same device writes the value twice: the client has the
+		// first, the server the second
+		writer := newBareStorage(t, fxClient.keys, fxClient.payload, keyvaluestorage.NoOpIndexer{})
+		require.NoError(t, writer.Set(ctx, "key1", []byte("older")))
+		require.NoError(t, fxClient.defaultStore.SetRaw(ctx, exportPrefix(t, writer, "key1")...))
+		time.Sleep(2 * time.Millisecond)
+		require.NoError(t, writer.Set(ctx, "key1", []byte("newer")))
+		require.NoError(t, fxServer.defaultStore.SetRaw(ctx, exportPrefix(t, writer, "key1")...))
+		require.False(t, fxClient.check(t, "key1", []byte("newer")))
+
+		gated(t, fxClient, serverPeer, false)
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		exchanged(t, fxServer, 1)
+		assert.True(t, fxClient.check(t, "key1", []byte("newer")))
+	})
 	t.Run("with nothing to read no exchange is opened", func(t *testing.T) {
 		fxClient, fxServer, serverPeer := prepareFixtures(t)
 		gated(t, fxClient, serverPeer, false)
@@ -404,6 +421,8 @@ type fixture struct {
 	server     *rpctest.TestServer
 	ts         *testServer
 	syncClient *countingSyncClient
+	keys       *accountdata.AccountKeys
+	payload    spacestorage.SpaceStorageCreatePayload
 }
 
 func newFixture(t *testing.T, keys *accountdata.AccountKeys, spacePayload spacestorage.SpaceStorageCreatePayload) *fixture {
@@ -445,6 +464,8 @@ func newFixture(t *testing.T, keys *accountdata.AccountKeys, spacePayload spaces
 		server:          rpcHandler,
 		ts:              ts,
 		syncClient:      syncClient,
+		keys:            keys,
+		payload:         spacePayload,
 	}
 }
 

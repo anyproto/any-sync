@@ -18,6 +18,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/mock_list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree/mock_objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
+	"github.com/anyproto/any-sync/commonspace/object/treesyncer/mock_treesyncer"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
@@ -411,30 +413,46 @@ func TestDiffSyncer(t *testing.T) {
 	})
 }
 
+// gatedTreeSyncer is a tree syncer with the extension for gated rounds.
+type gatedTreeSyncer struct {
+	*mock_treesyncer.MockTreeSyncer
+	rounds []treesyncer.GatedRound
+}
+
+func (s *gatedTreeSyncer) SyncGated(_ context.Context, _ peer.Peer, round treesyncer.GatedRound) error {
+	s.rounds = append(s.rounds, round)
+	return nil
+}
+
 func TestDiffSyncer_PushGate(t *testing.T) {
 	ctx := context.Background()
 	const peerId = "peerId"
 
-	// gated returns a fixture whose app has a push gate, and the gate
-	gated := func(t *testing.T) (*headSyncFixture, *mock_syncdeps.MockPushGate) {
+	// gated returns a fixture whose app has a push gate, the gate, and the tree syncer
+	// with the extension that the diff syncer has when extended is set
+	gated := func(t *testing.T, extended bool) (*headSyncFixture, *mock_syncdeps.MockPushGate, *gatedTreeSyncer) {
 		fx := newHeadSyncFixture(t)
 		gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
 		gate.EXPECT().Name().AnyTimes().Return(syncdeps.CNamePushGate)
 		fx.app.Register(gate)
 		fx.initDiffSyncer(t)
+		syncer := &gatedTreeSyncer{MockTreeSyncer: fx.treeSyncerMock}
+		if extended {
+			fx.diffSyncer.treeSyncer = syncer
+		}
 		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
 		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true)
 		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{rpctest.MockPeer{}}, nil)
 		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
 		fx.diffMock.EXPECT().Hash().Return("aabbcc")
 		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
-		return fx, gate
+		return fx, gate, syncer
 	}
-	// differs makes the peer lack "removed", have "new" and differ in "changed"
-	differs := func(fx *headSyncFixture) {
+	// differs makes the peer have the new ids, differ in the changed ones and lack the removed ones
+	differs := func(fx *headSyncFixture, newIds, changedIds, removedIds []string) {
 		fx.diffMock.EXPECT().
 			DiffBelowRoot(gomock.Any(), gomock.Eq(NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock))).
-			Return([]string{"new"}, []string{"changed"}, []string{"removed"}, nil)
+			Return(newIds, changedIds, removedIds, nil)
 		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
 	}
 	// lacksSpace makes the peer answer that it has no such space
@@ -445,27 +463,41 @@ func TestDiffSyncer_PushGate(t *testing.T) {
 	}
 
 	t.Run("everything is offered to a peer that takes writes", func(t *testing.T) {
-		fx, gate := gated(t)
+		fx, gate, syncer := gated(t, true)
 		defer fx.stop()
-		differs(fx)
+		differs(fx, []string{"new"}, []string{"changed"}, []string{"removed"})
 		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(true)
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), rpctest.MockPeer{}, []string{"removed", "changed"}, []string{"new"}).Return(nil)
+
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Empty(t, syncer.rounds)
+	})
+
+	t.Run("what only this side has is kept apart for a peer that would refuse it", func(t *testing.T) {
+		fx, gate, syncer := gated(t, true)
+		defer fx.stop()
+		differs(fx, []string{"new"}, []string{"changed", "aclId"}, []string{"removed", "store"})
+		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
+		// the acl and the key-value store go their own way, as in every round
+		fx.aclMock.EXPECT().SyncWithPeer(gomock.Any(), rpctest.MockPeer{}).Return(nil)
+		fx.kvMock.EXPECT().SyncWithPeer(rpctest.MockPeer{}).Return(nil)
+
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Equal(t, []treesyncer.GatedRound{{Existing: []string{"changed"}, Missing: []string{"new"}, Withheld: []string{"removed"}}}, syncer.rounds)
+	})
+
+	t.Run("a tree syncer without the extension gets everything", func(t *testing.T) {
+		fx, _, _ := gated(t, false)
+		defer fx.stop()
+		differs(fx, []string{"new"}, []string{"changed"}, []string{"removed"})
+		// what only this side has stays among the existing: it is not in sync with the peer
 		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), rpctest.MockPeer{}, []string{"removed", "changed"}, []string{"new"}).Return(nil)
 
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 	})
 
-	t.Run("what only this side has is not offered to a peer that would refuse it", func(t *testing.T) {
-		fx, gate := gated(t)
-		defer fx.stop()
-		differs(fx)
-		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
-		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), rpctest.MockPeer{}, []string{"changed"}, []string{"new"}).Return(nil)
-
-		require.NoError(t, fx.diffSyncer.Sync(ctx))
-	})
-
 	t.Run("a space is not pushed to a peer that would refuse it", func(t *testing.T) {
-		fx, gate := gated(t)
+		fx, gate, _ := gated(t, false)
 		defer fx.stop()
 		lacksSpace(fx)
 		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(false)
@@ -475,7 +507,7 @@ func TestDiffSyncer_PushGate(t *testing.T) {
 	})
 
 	t.Run("the gate is told of a push the peer has refused", func(t *testing.T) {
-		fx, gate := gated(t)
+		fx, gate, _ := gated(t, false)
 		defer fx.stop()
 		lacksSpace(fx)
 		gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(true)

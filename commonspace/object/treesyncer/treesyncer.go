@@ -29,3 +29,24 @@ type TreeSyncer interface {
 type PullFilter interface {
 	ShouldPull(ctx context.Context, objectId string, rootChange *treechangeproto.RawTreeChangeWithId, heads []string) bool
 }
+
+// GatedRound is what a head sync round has found against a peer that would refuse the
+// writes of this account.
+type GatedRound struct {
+	// Existing are the objects both sides have, with different heads
+	Existing []string
+	// Missing are the objects only the peer has
+	Missing []string
+	// Withheld are the objects only this side has: the peer would refuse them
+	Withheld []string
+}
+
+// GatedSyncer is an optional extension of the registered TreeSyncer. Head sync calls
+// SyncGated in place of SyncAll for a peer that would refuse the writes of this account
+// (see syncdeps.PushGate). Existing and Missing sync as in SyncAll. Withheld are not in
+// sync with the peer, and asking it for them is of no use until it takes writes again.
+// A TreeSyncer without the extension gets SyncAll with the withheld objects among the
+// existing ones.
+type GatedSyncer interface {
+	SyncGated(ctx context.Context, p peer.Peer, round GatedRound) error
+}
