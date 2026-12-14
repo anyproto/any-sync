@@ -143,6 +143,10 @@ type headerRemote struct {
 	received []map[string][]byte
 	// fail makes the remote close a sub conn instead of answering
 	fail atomic.Bool
+	// failures is how many of the next sub conns the remote closes instead of answering
+	failures atomic.Int32
+	// failHeaders makes the remote close a sub conn whose handshake carries headers
+	failHeaders atomic.Bool
 	// hold, when set, keeps the remote from answering until it is closed
 	hold atomic.Pointer[chan struct{}]
 }
@@ -154,13 +158,18 @@ func (r *headerRemote) open(t *testing.T) net.Conn {
 		if hold := r.hold.Load(); hold != nil {
 			<-*hold
 		}
-		if r.fail.Load() {
+		if r.fail.Load() || r.failures.Add(-1) >= 0 {
 			_ = out.Close()
 			return
 		}
 		checker := defaultProtoChecker
 		var got map[string][]byte
-		checker.OnHeaders = func(headers map[string][]byte) { got = headers }
+		checker.OnHeaders = func(headers map[string][]byte) {
+			got = headers
+			if r.failHeaders.Load() {
+				_ = out.Close()
+			}
+		}
 		if _, err := handshake.IncomingProtoHandshake(ctx, out, checker); err != nil {
 			return
 		}
@@ -342,6 +351,62 @@ func TestPeer_HeaderDeliveryFailureDoesNotFailRequests(t *testing.T) {
 	conn, err = fx.AcquireDrpcConn(ctx)
 	require.NoError(t, err)
 	assert.NotSame(t, idle, conn)
+	assert.Equal(t, uint64(1), fx.sentHeaderGen.Load())
+	fx.mu.Lock()
+	assert.Zero(t, fx.headerFails)
+	fx.mu.Unlock()
+	assert.Equal(t, []string{"v1"}, remote.wait(t, 2))
+}
+
+// One lost handshake costs no pause: the sub conn the request opens anyway carries the headers.
+func TestPeer_SubConnAfterFailedDeliveryCarriesHeaders(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	fx.headerPause = time.Hour
+
+	provider.set("v1")
+	remote.failures.Store(1)
+	_, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), fx.sentHeaderGen.Load())
+	fx.mu.Lock()
+	assert.Zero(t, fx.headerFails)
+	fx.mu.Unlock()
+	assert.Equal(t, []string{"v1"}, remote.wait(t, 1))
+}
+
+// A remote that fails every handshake with headers still serves requests: after a few
+// failures the sub conns go without the headers until the pause is over.
+func TestPeer_SubConnsGoBareWhenHeadersKeepFailing(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	fx.headerPause = time.Hour
+
+	provider.set("v1")
+	remote.failHeaders.Store(true)
+	for range headerBareAfter - 1 {
+		_, err := fx.AcquireDrpcConn(ctx)
+		require.Error(t, err)
+	}
+	fx.mu.Lock()
+	assert.Equal(t, headerBareAfter, fx.headerFails)
+	fx.mu.Unlock()
+
+	conn, err := fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, fx.sentHeaderGen.Load())
+	assert.Empty(t, remote.wait(t, 1))
+	fx.ReleaseDrpcConn(ctx, conn)
+
+	// the pause over, the next request delivers
+	remote.failHeaders.Store(false)
+	fx.mu.Lock()
+	fx.headerRetryAt = time.Time{}
+	fx.mu.Unlock()
+	_, err = fx.AcquireDrpcConn(ctx)
+	require.NoError(t, err)
 	assert.Equal(t, uint64(1), fx.sentHeaderGen.Load())
 	fx.mu.Lock()
 	assert.Zero(t, fx.headerFails)
