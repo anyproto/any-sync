@@ -273,11 +273,18 @@ func (as *aclService) Close(ctx context.Context) (err error) {
 	return as.cache.Close()
 }
 
-// bringsIn tells whether the record gave permissions to an account that had none, added an invite or
-// added a request to join
+// bringsIn tells whether the record set the permissions of an account that had none, added an invite
+// or added a request to join
 func bringsIn(before, after *list.AclState) bool {
+	recordId := after.LastRecordId()
 	for _, acc := range after.CurrentAccounts() {
-		if !acc.Permissions.NoPermissions() && before.Permissions(acc.PubKey).NoPermissions() {
+		if !before.Permissions(acc.PubKey).NoPermissions() {
+			continue
+		}
+		// an account the record lets in gets the read key, also when the record leaves it no permissions
+		if !acc.Permissions.NoPermissions() || slices.ContainsFunc(acc.PermissionChanges, func(ch list.PermissionChange) bool {
+			return ch.RecordId == recordId
+		}) {
 			return true
 		}
 	}
