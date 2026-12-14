@@ -2,6 +2,7 @@
 package spacesyncproto
 
 import (
+	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/protobuf"
 	"google.golang.org/protobuf/proto"
 	"storj.io/drpc"
@@ -30,4 +31,12 @@ func MarshallSyncMessage(message proto.Message, spaceId, objectId string) (objMs
 		SpaceId:  spaceId,
 	}
 	return
+}
+
+// NewWriteDenied builds the notice a node sends when it drops writes of the receiving account.
+// The space id and the payload stay empty, so a peer that does not know the notice reads an empty subscription.
+func NewWriteDenied(spaceId string, perm authproto.Permission) *ObjectSyncMessage {
+	return &ObjectSyncMessage{
+		WriteDenied: &WriteDenied{SpaceId: spaceId, Perm: perm},
+	}
 }

@@ -84,6 +84,8 @@ PROTO HANDSHAKE
 message Proto {
     ProtoType proto = 1;
     repeated Encoding encodings = 2;
+    // headers carry opaque values for the layers above the handshake, which never reads them
+    map<string, bytes> headers = 3;
 }
 
 enum ProtoType {

@@ -3,6 +3,8 @@ package spacesync;
 
 option go_package = "commonspace/spacesyncproto";
 
+import "auth/authproto/protos/auth.proto";
+
 enum ErrCodes {
     Unexpected = 0;
     SpaceMissing = 1;
@@ -84,6 +86,15 @@ message ObjectSyncMessage {
     bytes payload = 4;
     string objectId = 5;
     ObjectType objectType = 6;
+    // writeDenied marks a notice: the node dropped writes of the receiving account.
+    // A notice has an empty spaceId and an empty payload
+    WriteDenied writeDenied = 7;
+}
+
+// WriteDenied names the space and the permission of a write a node refused
+message WriteDenied {
+    string spaceId = 1;
+    anySyncAuth.Permission perm = 2;
 }
 
 // SpacePushRequest is a request to add space on a node containing only one acl record

@@ -59,6 +59,7 @@ enum ErrCodes {
     InvalidRequest = 2;     // malformed: empty spaceId, empty items, bad rootCid bytes
     QuerySizeExceeded = 3;  // batch too large (too many items in one request)
     NotResponsible = 4;     // retryable routing signal: this node is not in the space's chash pair
+    WriteGrantDenied = 5;   // the account holds no grant that covers the write
     ErrorOffset = 800;      // rpcerr.ErrGroup base for v2 (constant, never an error)
 }
 

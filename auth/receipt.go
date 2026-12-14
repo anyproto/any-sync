@@ -1,0 +1,130 @@
+// Package auth holds the sync receipt format and the checks nodes run on it.
+package auth
+
+import (
+	"errors"
+
+	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/util/crypto"
+)
+
+const (
+	// HeaderSyncReceipt is the proto-handshake header that carries a raw SignedReceipt.
+	HeaderSyncReceipt = "syncReceipt"
+	// ReceiptVersion is the receipt version this package issues and accepts.
+	ReceiptVersion = 1
+
+	// receiptDomain starts with 0x00, an illegal protobuf tag, so the signed
+	// bytes can never be read as another payload the network key signs.
+	receiptDomain = "\x00any-sync-receipt-v1\x00"
+)
+
+var (
+	ErrReceiptMalformed = errors.New("sync receipt is malformed")
+	ErrReceiptSignature = errors.New("sync receipt signature is incorrect")
+	ErrReceiptVersion   = errors.New("sync receipt version is not supported")
+	ErrReceiptNetwork   = errors.New("sync receipt network is incorrect")
+)
+
+// ReceiptParams describes a receipt to issue.
+type ReceiptParams struct {
+	Account    crypto.PubKey
+	Grants     []*authproto.Grant
+	IssuedAt   uint64
+	ValidUntil uint64
+}
+
+// IssueReceipt builds a receipt for the account and signs it with the network key.
+func IssueReceipt(networkKey crypto.PrivKey, p ReceiptParams) (raw []byte, err error) {
+	if p.Account == nil {
+		return nil, ErrReceiptMalformed
+	}
+	identity, err := p.Account.Marshall()
+	if err != nil {
+		return nil, err
+	}
+	return SignReceipt(networkKey, &authproto.ReceiptPayload{
+		Version:         ReceiptVersion,
+		NetworkId:       networkKey.GetPublic().Network(),
+		AccountIdentity: identity,
+		IssuedAt:        p.IssuedAt,
+		ValidUntil:      p.ValidUntil,
+		Grants:          p.Grants,
+	})
+}
+
+// SignReceipt marshals the payload, signs it with the network key and returns a raw SignedReceipt.
+// The payload must carry ReceiptVersion and the network of the key.
+func SignReceipt(networkKey crypto.PrivKey, payload *authproto.ReceiptPayload) (raw []byte, err error) {
+	if payload.GetVersion() != ReceiptVersion {
+		return nil, ErrReceiptVersion
+	}
+	if payload.GetNetworkId() != networkKey.GetPublic().Network() {
+		return nil, ErrReceiptNetwork
+	}
+	data, err := payload.MarshalVT()
+	if err != nil {
+		return nil, err
+	}
+	sign, err := networkKey.Sign(signedBytes(data))
+	if err != nil {
+		return nil, err
+	}
+	return (&authproto.SignedReceipt{Payload: data, Signature: sign}).MarshalVT()
+}
+
+// VerifyReceipt checks a raw SignedReceipt against the network id and returns its payload.
+// The account and the time bounds are the caller's to check.
+func VerifyReceipt(networkId string, raw []byte) (payload *authproto.ReceiptPayload, err error) {
+	networkKey, err := crypto.DecodeNetworkId(networkId)
+	if err != nil {
+		return nil, ErrReceiptNetwork
+	}
+	return verifyReceipt(networkKey, networkId, raw)
+}
+
+// ParseReceipt returns the payload of a raw SignedReceipt without verifying it.
+// Clients use it to read the fields they act on.
+func ParseReceipt(raw []byte) (payload *authproto.ReceiptPayload, err error) {
+	signed := &authproto.SignedReceipt{}
+	if err = signed.UnmarshalVT(raw); err != nil {
+		return nil, ErrReceiptMalformed
+	}
+	payload = &authproto.ReceiptPayload{}
+	if err = payload.UnmarshalVT(signed.Payload); err != nil {
+		return nil, ErrReceiptMalformed
+	}
+	return payload, nil
+}
+
+func verifyReceipt(networkKey crypto.PubKey, networkId string, raw []byte) (payload *authproto.ReceiptPayload, err error) {
+	if len(raw) == 0 {
+		return nil, ErrReceiptMalformed
+	}
+	signed := &authproto.SignedReceipt{}
+	if err = signed.UnmarshalVT(raw); err != nil {
+		return nil, ErrReceiptMalformed
+	}
+	// the signature covers the payload bytes as received, so it is checked before they are parsed
+	ok, err := networkKey.Verify(signedBytes(signed.Payload), signed.Signature)
+	if err != nil || !ok {
+		return nil, ErrReceiptSignature
+	}
+	payload = &authproto.ReceiptPayload{}
+	if err = payload.UnmarshalVT(signed.Payload); err != nil {
+		return nil, ErrReceiptMalformed
+	}
+	if payload.Version != ReceiptVersion {
+		return nil, ErrReceiptVersion
+	}
+	if payload.NetworkId != networkId {
+		return nil, ErrReceiptNetwork
+	}
+	return payload, nil
+}
+
+func signedBytes(payload []byte) []byte {
+	msg := make([]byte, 0, len(receiptDomain)+len(payload))
+	msg = append(msg, receiptDomain...)
+	return append(msg, payload...)
+}

@@ -95,7 +95,8 @@ once the `< 1000` range is exhausted.
 | 1100 | 1100–1199 | `pubsub` (space-scoped stateless pub/sub) | any-sync **(core)** · `commonspace/pubsub/pubsubproto` |
 | 1200 | 1200–1299 | `push` | `anytype-push-server` · `pushclient/pushapi` |
 | 1300 | 1300–1399 | `bobrik` | `bobrik-clusterctl` · `bobrikclient/bobrikapi` |
-| 1400+ | — | _free_ | — |
+| 1400 | 1400–1499 | `auth` (sync receipts and write grants) | any-sync **(core)** · `auth/authproto` |
+| 1500+ | — | _free_ | — |
 
 ## Adding a new group
 

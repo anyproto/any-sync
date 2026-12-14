@@ -17,4 +17,5 @@ var (
 	ErrInvalidMessage = errGroup.Register(errors.New("invalid message"), uint64(ErrCodes_InvalidMessage))
 	ErrTopicNotOwned  = errGroup.Register(errors.New("topic is owned by another account"), uint64(ErrCodes_TopicNotOwned))
 	ErrInvalidTopic   = errGroup.Register(errors.New("invalid topic or pattern"), uint64(ErrCodes_InvalidTopic))
+	ErrGrantRequired  = errGroup.Register(errors.New("grant required to publish"), uint64(ErrCodes_GrantRequired))
 )
