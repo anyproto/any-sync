@@ -19,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
@@ -2025,6 +2026,73 @@ func TestObjectTree_IterateFrom_DecryptReuse(t *testing.T) {
 	for i, msg := range messages {
 		require.Equal(t, msg, string(decryptedData[i]))
 	}
+}
+
+// A change that a writer made before it was removed and added back is valid: the tree builds from the
+// storage that holds it, and a tree that holds only the root takes it.
+func TestObjectTree_ChangeOfWriterAddedBack(t *testing.T) {
+	exec := list.NewAclExecutor("spaceId")
+	for _, cmd := range []string{"a.init::a", "a.invite::invId", "b.join::invId", "a.approve::b,rw"} {
+		require.NoError(t, exec.Execute(cmd), cmd)
+	}
+	owner, writer := exec.ActualAccounts()["a"], exec.ActualAccounts()["b"]
+	root, err := CreateObjectTreeRoot(ObjectTreeCreatePayload{
+		PrivKey:     owner.Keys.SignKey,
+		ChangeType:  "changeType",
+		SpaceId:     "spaceId",
+		IsEncrypted: true,
+	}, owner.Acl)
+	require.NoError(t, err)
+	newStorage := func() Storage {
+		store := createStore(ctx, t)
+		headStorage, err := headstorage.New(ctx, store)
+		require.NoError(t, err)
+		treeStorage, err := CreateStorage(ctx, root, headStorage, store)
+		require.NoError(t, err)
+		initTestAddSeq(treeStorage)
+		return treeStorage
+	}
+
+	treeStorage := newStorage()
+	writerTree, err := BuildObjectTree(treeStorage, writer.Acl)
+	require.NoError(t, err)
+	writerTree.Lock()
+	res, err := writerTree.AddContent(ctx, SignableChangeContent{
+		Data:              []byte("some"),
+		Key:               writer.Keys.SignKey,
+		ShouldBeEncrypted: true,
+		DataType:          mockDataType,
+	})
+	writerTree.Unlock()
+	require.NoError(t, err)
+
+	require.NoError(t, exec.Execute("a.remove::b"))
+	add, err := owner.Acl.RecordBuilder().BuildAccountsAdd(list.AccountsAddPayload{Additions: []list.AccountAdd{{
+		Identity:    writer.Keys.SignKey.GetPublic(),
+		Permissions: list.AclPermissionsReader,
+	}}})
+	require.NoError(t, err)
+	addedBack := listtest.WrapAclRecord(add)
+	for _, account := range []*list.TestAclState{owner, writer} {
+		require.NoError(t, account.Acl.AddRawRecord(addedBack))
+	}
+
+	for name, account := range map[string]*list.TestAclState{"owner": owner, "writer": writer} {
+		tree, err := BuildObjectTree(treeStorage, account.Acl)
+		require.NoError(t, err, name)
+		assert.Equal(t, res.Heads, tree.Heads(), name)
+	}
+
+	rootOnly, err := BuildObjectTree(newStorage(), owner.Acl)
+	require.NoError(t, err)
+	rootOnly.Lock()
+	defer rootOnly.Unlock()
+	_, err = rootOnly.AddRawChanges(ctx, RawChangesPayload{
+		NewHeads:   res.Heads,
+		RawChanges: []*treechangeproto.RawTreeChangeWithId{res.Added[0].RawTreeChangeWithId()},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, res.Heads, rootOnly.Heads())
 }
 
 func benchmarkIterateFrom(b *testing.B, numChanges int) {
