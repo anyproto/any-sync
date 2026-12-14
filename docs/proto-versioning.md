@@ -31,7 +31,7 @@ compatibleVersions = []uint32{12, 13, 14}  // V-1, V, V+1
 Override per-node via configuration:
 
 ```yaml
-secureService:
+secure:
   compatibleVersions: [12, 13]
 ```
 
@@ -140,7 +140,7 @@ new-format data thanks to PREPARE code, prompted to update.
 **Step 3a — Infra config: drop v9**
 
 ```yaml
-secureService:
+secure:
   compatibleVersions: [12, 13]
 ```
 
