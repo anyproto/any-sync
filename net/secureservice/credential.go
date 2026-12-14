@@ -116,8 +116,15 @@ func (p *peerSignVerifier) CheckCredential(remotePeerId string, cred *handshakep
 		err = handshake.ErrIncompatibleVersion
 		return
 	}
+	// the key in its one canonical encoding, whatever bytes the peer spelled it with:
+	// nothing keyed by an identity is split or inflated by another spelling of the key
+	identity, err := pubKey.Marshall()
+	if err != nil {
+		err = handshake.ErrInvalidCredentials
+		return
+	}
 	return handshake.Result{
-		Identity:      msg.Identity,
+		Identity:      identity,
 		ProtoVersion:  cred.Version,
 		ClientVersion: cred.ClientVersion,
 	}, nil

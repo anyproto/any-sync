@@ -1,6 +1,7 @@
 package secureservice
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -8,6 +9,7 @@ import (
 
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/net/secureservice/handshake"
+	"github.com/anyproto/any-sync/net/secureservice/handshake/handshakeproto"
 	"github.com/anyproto/any-sync/testutil/accounttest"
 )
 
@@ -35,6 +37,36 @@ func TestPeerSignVerifier_CheckCredential(t *testing.T) {
 
 	_, err = cc1.CheckCredential(c1, cr1)
 	assert.EqualError(t, err, handshake.ErrInvalidCredentials.Error())
+}
+
+// The same key spelled with other bytes gives the same identity.
+func TestPeerSignVerifier_CanonicalIdentity(t *testing.T) {
+	local := newTestAccData(t)
+	remote := newTestAccData(t)
+	canonical, err := remote.SignKey.GetPublic().Marshall()
+	require.NoError(t, err)
+	sign, err := remote.SignKey.Sign([]byte(remote.PeerId + local.PeerId))
+	require.NoError(t, err)
+	checker := newPeerSignVerifier(1, []uint32{1}, "test:v1", local)
+
+	// an explicit default key type in front, an unknown field behind
+	explicitType := append([]byte{0x08, 0x00}, canonical...)
+	padded := append(bytes.Clone(canonical), 0x7a, 0x04, 'j', 'u', 'n', 'k')
+	for name, identity := range map[string][]byte{
+		"canonical":     canonical,
+		"explicit type": explicitType,
+		"unknown field": padded,
+	} {
+		payload, err := (&handshakeproto.PayloadSignedPeerIds{Identity: identity, Sign: sign}).MarshalVT()
+		require.NoError(t, err)
+		res, err := checker.CheckCredential(remote.PeerId, &handshakeproto.Credentials{
+			Type:    handshakeproto.CredentialsType_SignedPeerIds,
+			Payload: payload,
+			Version: 1,
+		})
+		require.NoError(t, err, name)
+		assert.Equal(t, canonical, res.Identity, name)
+	}
 }
 
 func TestIncompatibleVersion(t *testing.T) {
