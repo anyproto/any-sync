@@ -914,6 +914,28 @@ func TestClient_OpenNetworkKeepsLiveReceipt(t *testing.T) {
 	assert.Equal(t, Saved{}, store.only(t))
 }
 
+// A network that has given its grants up is open again when the last right held ends.
+func TestClient_FailedFetchComesAgainAtAnEnd(t *testing.T) {
+	unknown := errors.New(`protocol error: unknown rpc: "/coordinator.Coordinator/GetSyncReceipt"`)
+	end := testStart.Add(time.Hour)
+	fx := newFixture(t, fixtureParams{})
+	fx.grant(t, true, allSpaces(end, authproto.Permission_SyncWrite))
+	fx.stepAfter(0)
+	fx.clock.add(40 * time.Minute)
+
+	fx.source.answer(nil, unknown)
+	fx.Refresh()
+	next := fx.stepAfter(0)
+	for fx.clock.Now().Add(next).Before(end) {
+		require.True(t, fx.canSync(testSpace))
+		next = fx.stepAfter(next)
+	}
+	require.Equal(t, end, fx.clock.Now().Add(next))
+	fx.stepAfter(next)
+	assert.Equal(t, State{Fetched: true}, fx.State())
+	assert.True(t, fx.canSync(testSpace))
+}
+
 // A server built before a call exists has no entry for it: its answer carries no code.
 func TestIsUnknownRPC(t *testing.T) {
 	cliConn, srvConn := net.Pipe()

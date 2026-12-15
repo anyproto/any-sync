@@ -55,7 +55,8 @@ type Saved struct {
 
 // Store keeps the receipt state of an account on the device: with the data of the account,
 // never synced, gone when the account is removed. Without one the client starts every run
-// knowing nothing.
+// knowing nothing. The client loads in its Run, so the store is ready by then, and saves
+// on its one worker: both calls are quick and end when ctx does.
 type Store interface {
 	app.Component
 	// LoadReceipt returns what is saved for the account in the network, a zero Saved if nothing is.
@@ -99,7 +100,8 @@ type Client interface {
 	// not give before, for 15 minutes at most. It is for the time after a purchase: grants reach the
 	// coordinator with a delay. The client does not learn of a purchase on its own: what
 	// tells the app of one, on this device or another, calls ExpectGrants or Refresh on
-	// every running device of the account.
+	// every running device of the account. The wait ends with the run: an app that
+	// restarts during it calls ExpectGrants again.
 	ExpectGrants()
 	// WriteDenied tells the client that the node peer refused a write: by an error that
 	// auth.IsGrantDenied knows or by a notice on the sync stream. The client asks the
@@ -107,7 +109,8 @@ type Client interface {
 	WriteDenied(peerId string, perm authproto.Permission, spaceId string)
 	// Observe calls fn after every change of what State and CanWrite return, the end of
 	// a grant included, until cancel is called. fn runs on the worker of the client
-	// and must not block.
+	// and must not block. A call on its way when cancel is called may come after
+	// cancel has returned.
 	Observe(fn func(State)) (cancel func())
 	peer.HeaderProvider
 	app.ComponentRunnable
@@ -115,7 +118,9 @@ type Client interface {
 
 // New creates the client. It is registered after the account service, nodeconf, the pool,
 // the coordinator client and the secure service, which takes it as its header provider,
-// and uses the Store registered under CNameStore, if there is one.
+// and uses the Store registered under CNameStore, if there is one. A secure service has
+// one client for its life. The peers of the pool are peer.HeaderSender: of a peer that
+// is none the client takes every answer as one to the current receipt.
 func New() Client {
 	return &client{
 		now:       wallNow,
@@ -733,6 +738,10 @@ func (c *client) failed(now time.Time, err error) {
 	}
 	if pace, waits := c.lostPace(now); waits {
 		delay = min(delay, pace)
+	}
+	if end := c.snap.Load().receipt.nextEnd(now); end.After(now) {
+		// what has failed with the rights held may answer without them
+		delay = min(delay, end.Sub(now))
 	}
 	c.plan.fetchAt = now.Add(delay)
 	fails := c.plan.fails
