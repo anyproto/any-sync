@@ -616,6 +616,17 @@ func TestAuth_InvalidReceipt(t *testing.T) {
 		assert.Equal(t, State{Status: authproto.TokenStatus_TokenMissing}, fx.Inspect(otherCtx, syncWrite))
 		assert.Zero(t, fx.accountCount())
 	})
+	t.Run("a node does not start with a period no receipt fits", func(t *testing.T) {
+		for _, period := range []time.Duration{86400, -time.Hour} {
+			nodeConf := mock_nodeconf.NewMockService(gomock.NewController(t))
+			nodeConf.EXPECT().Name().Return(nodeconf.CName).AnyTimes()
+			nodeConf.EXPECT().Init(gomock.Any()).AnyTimes()
+			nodeConf.EXPECT().Close(gomock.Any()).AnyTimes()
+			a := new(app.App)
+			a.Register(&testConfig{conf: Config{MaxReceiptPeriod: period}}).Register(nodeConf).Register(New())
+			assert.ErrorContains(t, a.Start(context.Background()), "maxReceiptPeriod", period)
+		}
+	})
 	t.Run("signed for longer than the node accepts", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{conf: Config{MaxReceiptPeriod: time.Hour}})
 		leeway := uint64(clockLeeway / time.Second)

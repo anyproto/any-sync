@@ -4,6 +4,7 @@ package auth
 import (
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -68,7 +69,8 @@ type State struct {
 // Config configures the receipt checks of a node.
 type Config struct {
 	// MaxReceiptPeriod is the longest signed lifetime of a receipt the node accepts, 24h by
-	// default. The leeway for the issuer's clock comes on top, at both ends.
+	// default. The leeway for the issuer's clock comes on top, at both ends. A node does
+	// not start with one shorter than a second.
 	MaxReceiptPeriod time.Duration `yaml:"maxReceiptPeriod"`
 	// Enforced makes the node deny writes without a grant. While false it only counts them.
 	Enforced bool `yaml:"enforced"`
@@ -189,8 +191,12 @@ func (s *authService) Init(a *app.App) (err error) {
 	if cg, ok := a.Component("config").(configGetter); ok {
 		conf = cg.GetAuth()
 	}
-	if conf.MaxReceiptPeriod <= 0 {
+	switch {
+	case conf.MaxReceiptPeriod == 0:
 		conf.MaxReceiptPeriod = defaultMaxReceiptPeriod
+	case conf.MaxReceiptPeriod < time.Second:
+		// a number without a unit is nanoseconds: no receipt would be short enough
+		return fmt.Errorf("auth: maxReceiptPeriod %v is shorter than a second", conf.MaxReceiptPeriod)
 	}
 	s.maxPeriod = uint64(conf.MaxReceiptPeriod / time.Second)
 	s.enforced = conf.Enforced
