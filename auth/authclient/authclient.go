@@ -46,7 +46,8 @@ var errOtherAccount = errors.New("sync receipt is issued to another account")
 
 // Saved is what a Store keeps.
 type Saved struct {
-	// Receipt is the raw receipt as the coordinator returned it.
+	// Receipt is the raw receipt as the coordinator returned it. The client goes on
+	// presenting these bytes: a Store does not change them.
 	Receipt []byte
 	// Enforced is the last word of the coordinator on whether the nodes deny writes without a grant.
 	Enforced bool
@@ -66,6 +67,7 @@ type Store interface {
 // State is what the client knows about the receipt of the account.
 type State struct {
 	// Receipt is the raw receipt the client presents to the nodes, nil when it has none.
+	// It is not to be changed.
 	Receipt []byte
 	// ValidUntil is the end of the receipt, in unix seconds of the coordinator's clock.
 	ValidUntil uint64
