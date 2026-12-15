@@ -85,7 +85,8 @@ type Client interface {
 	// to the nodes; an empty space id is a write that belongs to no space. It is false
 	// only on a conclusive no: the nodes deny writes without a grant and no grant of the
 	// receipt could cover this one, or a node has refused such a write and still does.
-	// Reads and exchanges between devices never depend on it.
+	// The refusal of one node counts for the network: the write is worth sending to none
+	// of its nodes. Reads and exchanges between devices never depend on it.
 	CanWrite(perm authproto.Permission, spaceId string) bool
 	// State returns what the client knows now.
 	State() State
@@ -94,7 +95,9 @@ type Client interface {
 	Refresh()
 	// ExpectGrants fetches now and goes on asking until the receipt gives a right it did
 	// not give before, for 15 minutes at most. It is for the time after a purchase: grants reach the
-	// coordinator with a delay.
+	// coordinator with a delay. The client does not learn of a purchase on its own: what
+	// tells the app of one, on this device or another, calls ExpectGrants or Refresh on
+	// every running device of the account.
 	ExpectGrants()
 	// WriteDenied tells the client that the node peer refused a write: by an error that
 	// auth.IsGrantDenied knows or by a notice on the sync stream. The client asks the
@@ -170,6 +173,11 @@ type plan struct {
 	expectSince time.Time
 	// expectRights is the rights the receipt gave when the wait began and still gives
 	expectRights map[string]struct{}
+	// lostSince is when an answer last dropped a right the receipt held still gave, zero
+	// when every such right is back or the wait for it is over
+	lostSince time.Time
+	// lost is those rights
+	lost map[string]struct{}
 	// endAt is when the next grant, or the receipt, ends; zero when none does
 	endAt time.Time
 	// horizon is the end the client has planned to: that of the last new receipt when it
@@ -603,14 +611,55 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 		})
 	}
 	c.plan.fails = 0
+	c.noteLost(now, prev.receipt, next.receipt)
 	delay := c.fetchDelay(now, next.receipt, resp.RetryAfter, replaced)
 	if unsettled {
 		delay = min(delay, cacheAge)
+	}
+	if pace, waits := c.lostPace(now); waits {
+		delay = min(delay, pace)
 	}
 	c.plan.fetchAt = now.Add(delay)
 	c.snap.Store(next)
 	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched ||
 		len(next.denied) != len(prev.denied)
+}
+
+// noteLost keeps the rights an answer has dropped though the receipt held gave them for
+// longer than the clocks of the replicas differ: a replica that is behind signs what it
+// knew, and the next answers are asked for at the pace of a purchase. A right an answer
+// gives again is lost no more. The lock is held.
+func (c *client) noteLost(now time.Time, held, rc *receipt) {
+	given := rc.rights(now)
+	maps.DeleteFunc(c.plan.lost, func(right string, _ struct{}) bool {
+		_, ok := given[right]
+		return ok
+	})
+	for right := range held.rights(now.Add(staleWindow)) {
+		if _, ok := given[right]; ok {
+			continue
+		}
+		if c.plan.lost == nil {
+			c.plan.lost = map[string]struct{}{}
+		}
+		c.plan.lost[right] = struct{}{}
+		c.plan.lostSince = now
+	}
+	if len(c.plan.lost) == 0 {
+		c.plan.lostSince = time.Time{}
+	}
+}
+
+// lostPace returns the time to the next fetch while a dropped right may come back, and
+// whether the wait goes on. The lock is held.
+func (c *client) lostPace(now time.Time) (pace time.Duration, waits bool) {
+	if c.plan.lostSince.IsZero() {
+		return 0, false
+	}
+	if pace, waits = expectAfter(now.Sub(c.plan.lostSince)); !waits {
+		c.plan.lostSince, c.plan.lost = time.Time{}, nil
+	}
+	return pace, waits
 }
 
 // fetchDelay returns the time to the next fetch after an answer; fresh tells that the
@@ -655,6 +704,9 @@ func (c *client) failed(now time.Time, err error) {
 		} else {
 			c.plan.expectSince, c.plan.expectRights = time.Time{}, nil
 		}
+	}
+	if pace, waits := c.lostPace(now); waits {
+		delay = min(delay, pace)
 	}
 	c.plan.fetchAt = now.Add(delay)
 	fails := c.plan.fails

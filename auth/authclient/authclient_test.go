@@ -600,7 +600,7 @@ func TestClient_Renewal(t *testing.T) {
 		// a replica answers from its cache of the same second: it may not have the grant yet
 		raw := answer(t, fx, 24*time.Hour)
 		fx.Refresh()
-		assert.Equal(t, cacheAge, fx.stepAfter(0), "once the caches have let go")
+		assert.Equal(t, expectFast, fx.stepAfter(0), "the grant it drops is asked for at once")
 		assert.Equal(t, raw, fx.State().Receipt)
 
 		fx.clock.add(cacheAge)
@@ -720,8 +720,9 @@ func TestClient_Renewal(t *testing.T) {
 			assert.True(t, fx.canSync(testSpace), before)
 		}
 
-		// a receipt signed long before is no cache: the coordinator is taken at its word
-		assert.Equal(t, defaultRetryAfter, refresh(now.Add(-staleWindow-time.Second)))
+		// a receipt signed long before is no cache: the coordinator is taken at its word,
+		// and asked again soon for the grant it drops
+		assert.Equal(t, expectFast, refresh(now.Add(-staleWindow-time.Second)))
 		assert.NotEqual(t, held, fx.State().Receipt)
 		assert.False(t, fx.canSync(testSpace))
 	})
@@ -1214,6 +1215,82 @@ func TestReceipt_FarEnds(t *testing.T) {
 	rc = &receipt{validUntil: 1, offset: math.MinInt64 / 2}
 	assert.Equal(t, time.Second, rc.remaining(testStart))
 	assert.True(t, (*receipt)(nil).nextEnd(testStart).IsZero())
+}
+
+// A replica of the coordinator that is behind signs what it knew: an answer that drops a
+// right is followed by fetches at the pace of a purchase.
+func TestClient_DroppedRight(t *testing.T) {
+	lasting := testStart.Add(72 * time.Hour)
+	syncWrite := authproto.Permission_SyncWrite
+	// granted returns a client that holds a receipt with the grant
+	granted := func(t *testing.T, until time.Time) *fixture {
+		fx := newFixture(t, fixtureParams{})
+		fx.grant(t, true, allSpaces(until, syncWrite))
+		fx.stepAfter(0)
+		require.True(t, fx.canSync(testSpace))
+		fx.clock.add(time.Hour)
+		return fx
+	}
+
+	t.Run("asked for until an answer gives it again", func(t *testing.T) {
+		for name, drop := range map[string]func(fx *fixture){
+			"a receipt without the grant": func(fx *fixture) { fx.grant(t, true) },
+			"no receipt": func(fx *fixture) {
+				fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Enforced: true}, nil)
+			},
+		} {
+			fx := granted(t, lasting)
+			drop(fx)
+			fx.Refresh()
+			assert.Equal(t, expectFast, fx.stepAfter(0), name)
+			assert.False(t, fx.canSync(testSpace), name)
+			for range 3 {
+				assert.Equal(t, expectFast, fx.stepAfter(expectFast), name)
+			}
+			// a failed fetch keeps the pace
+			fx.source.answer(nil, errors.New("no connection"))
+			assert.Equal(t, expectFast, fx.stepAfter(expectFast), name)
+
+			fx.grant(t, true, allSpaces(lasting, syncWrite))
+			assert.Equal(t, 12*time.Hour, fx.stepAfter(expectFast), "the schedule of the receipt, %s", name)
+			assert.True(t, fx.canSync(testSpace), name)
+		}
+	})
+	t.Run("slower after two minutes, no more after fifteen", func(t *testing.T) {
+		fx := granted(t, lasting)
+		fx.grant(t, true)
+		fx.Refresh()
+		var paces []time.Duration
+		for next := fx.stepAfter(0); len(paces) < 100; next = fx.stepAfter(next) {
+			paces = append(paces, next)
+			if next > time.Minute {
+				break
+			}
+		}
+		assert.Equal(t, 12, countOf(paces, expectFast), "every 10s for 2 minutes")
+		assert.Equal(t, 13, countOf(paces, expectSlow), "every minute up to 15 minutes")
+		assert.Equal(t, defaultRetryAfter, paces[len(paces)-1], "then the schedule of the receipt")
+		assert.False(t, fx.canSync(testSpace))
+	})
+	t.Run("a right about to end is not waited for", func(t *testing.T) {
+		// an hour has passed: the grant has less left than the clocks of the replicas differ
+		fx := granted(t, testStart.Add(time.Hour+staleWindow))
+		fx.grant(t, true)
+		fx.Refresh()
+		assert.Equal(t, defaultRetryAfter, fx.stepAfter(0))
+	})
+	t.Run("another right of the receipt does not end the wait", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fileWrite := authproto.Permission_FileWrite
+		fx.grant(t, true, allSpaces(lasting, syncWrite), allSpaces(lasting, fileWrite))
+		fx.stepAfter(0)
+		fx.clock.add(time.Hour)
+		fx.grant(t, true, allSpaces(lasting, fileWrite))
+		fx.Refresh()
+		assert.Equal(t, expectFast, fx.stepAfter(0))
+		assert.Equal(t, expectFast, fx.stepAfter(expectFast))
+		assert.False(t, fx.canSync(testSpace))
+	})
 }
 
 func TestClient_ExpectGrants(t *testing.T) {
