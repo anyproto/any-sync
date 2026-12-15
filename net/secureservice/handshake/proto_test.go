@@ -2,6 +2,7 @@ package handshake
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anyproto/any-sync/net/secureservice/handshake/handshakeproto"
 )
@@ -471,4 +474,202 @@ func TestHandshake_ReleaseClearsCloser(t *testing.T) {
 	assert.Nil(t, h.closeConn)
 	assert.Nil(t, h.abandoned)
 	assert.Nil(t, h.conn)
+}
+
+// A pooled handshake keeps nothing of the messages it has read.
+func TestHandshake_ReleaseResetsMessages(t *testing.T) {
+	// a field of a later version of the messages
+	unknown := protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 64))
+	withUnknown := func(msg interface{ MarshalVT() ([]byte, error) }) []byte {
+		data, err := msg.MarshalVT()
+		require.NoError(t, err)
+		return append(data, unknown...)
+	}
+	h := newHandshake()
+	require.NoError(t, h.remoteCred.UnmarshalVT(withUnknown(&handshakeproto.Credentials{
+		Type: handshakeproto.CredentialsType_SignedPeerIds, Payload: []byte("payload"), Version: 7, ClientVersion: "client",
+	})))
+	require.NoError(t, h.remoteProto.UnmarshalVT(withUnknown(&handshakeproto.Proto{
+		Proto: handshakeproto.ProtoType_DRPC, Encodings: []handshakeproto.Encoding{handshakeproto.Encoding_Snappy},
+		Headers: map[string][]byte{"header": []byte("value")},
+	})))
+	require.NoError(t, h.remoteAck.UnmarshalVT(withUnknown(&handshakeproto.Ack{Error: handshakeproto.Error_Unexpected})))
+	require.NotEmpty(t, h.remoteCred.ProtoReflect().GetUnknown())
+	remoteCred, remoteProto, remoteAck := h.remoteCred, h.remoteProto, h.remoteAck
+	h.release()
+
+	assert.True(t, proto.Equal(&handshakeproto.Credentials{}, remoteCred), "credentials: %v", remoteCred)
+	assert.True(t, proto.Equal(&handshakeproto.Proto{}, remoteProto), "proto: %v", remoteProto)
+	assert.True(t, proto.Equal(&handshakeproto.Ack{}, remoteAck), "ack: %v", remoteAck)
+}
+
+func TestHeadersFit(t *testing.T) {
+	assert.True(t, HeadersFit(nil))
+	assert.True(t, HeadersFit(map[string][]byte{"k": make([]byte, MaxProtoHeadersSize-1)}))
+	assert.False(t, HeadersFit(map[string][]byte{"k": make([]byte, MaxProtoHeadersSize)}))
+
+	many := make(map[string][]byte, MaxProtoHeaders+1)
+	for i := range MaxProtoHeaders {
+		many[string(rune('a'+i))] = []byte{1}
+	}
+	assert.True(t, HeadersFit(many))
+	many["one more"] = []byte{1}
+	assert.False(t, HeadersFit(many))
+}
+
+// protoHandshake runs one handshake over a pipe and returns what each side got.
+func protoHandshake(t *testing.T, local *handshakeproto.Proto, checker ProtoChecker) (out, in protoRes) {
+	c1, c2 := newConnPair(t)
+	inCh := make(chan protoRes, 1)
+	go func() {
+		proto, err := IncomingProtoHandshake(nil, c2, checker)
+		inCh <- protoRes{proto: proto, err: err}
+	}()
+	proto, err := OutgoingProtoHandshake(nil, c1, local)
+	return protoRes{proto: proto, err: err}, <-inCh
+}
+
+func TestProtoHeaders(t *testing.T) {
+	encodings := []handshakeproto.Encoding{handshakeproto.Encoding_Snappy, handshakeproto.Encoding_None}
+	newChecker := func(got *[]map[string][]byte) ProtoChecker {
+		pt := newProtoChecker(0)
+		pt.SupportedEncodings = encodings
+		pt.OnHeaders = func(headers map[string][]byte) { *got = append(*got, headers) }
+		return pt
+	}
+	t.Run("delivered before the reply", func(t *testing.T) {
+		var got []map[string][]byte
+		headers := map[string][]byte{"a": []byte("1"), "b": []byte("2")}
+		out, in := protoHandshake(t, &handshakeproto.Proto{Encodings: encodings, Headers: headers}, newChecker(&got))
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+		// the dialer has its reply, so the receiver has the headers
+		require.Len(t, got, 1)
+		assert.Equal(t, headers, got[0])
+		assert.Empty(t, in.proto.Headers, "headers leave only through OnHeaders")
+		assert.Empty(t, out.proto.Headers)
+	})
+	t.Run("a peer without encodings", func(t *testing.T) {
+		var got []map[string][]byte
+		out, in := protoHandshake(t, &handshakeproto.Proto{Headers: map[string][]byte{"a": []byte("1")}}, newChecker(&got))
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+		require.Len(t, got, 1)
+	})
+	t.Run("no headers, no call", func(t *testing.T) {
+		var got []map[string][]byte
+		out, in := protoHandshake(t, &handshakeproto.Proto{Encodings: encodings}, newChecker(&got))
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+		assert.Empty(t, got)
+	})
+	t.Run("a receiver that takes no headers", func(t *testing.T) {
+		pt := newProtoChecker(0)
+		pt.SupportedEncodings = encodings
+		out, in := protoHandshake(t, &handshakeproto.Proto{Encodings: encodings, Headers: map[string][]byte{"a": []byte("1")}}, pt)
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+	})
+	t.Run("too many are dropped, the handshake goes on", func(t *testing.T) {
+		var got []map[string][]byte
+		headers := make(map[string][]byte, MaxProtoHeaders+1)
+		for i := range MaxProtoHeaders + 1 {
+			headers[string(rune('a'+i))] = []byte{1}
+		}
+		out, in := protoHandshake(t, &handshakeproto.Proto{Encodings: encodings, Headers: headers}, newChecker(&got))
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+		assert.Empty(t, got)
+	})
+	t.Run("too large are dropped, the handshake goes on", func(t *testing.T) {
+		var got []map[string][]byte
+		headers := map[string][]byte{"a": make([]byte, MaxProtoHeadersSize)}
+		out, in := protoHandshake(t, &handshakeproto.Proto{Encodings: encodings, Headers: headers}, newChecker(&got))
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+		assert.Empty(t, got)
+	})
+	t.Run("a frame over the cap fails before its body is read", func(t *testing.T) {
+		c1, c2 := newConnPair(t)
+		inCh := make(chan protoRes, 1)
+		go func() {
+			var got []map[string][]byte
+			proto, err := IncomingProtoHandshake(nil, c2, newChecker(&got))
+			inCh <- protoRes{proto: proto, err: err}
+		}()
+		// only the frame header: a receiver that waited for the body would block
+		frame := make([]byte, headerSize)
+		frame[0] = msgTypeProto
+		binary.LittleEndian.PutUint32(frame[1:], protoSizeLimit+1)
+		_, err := c1.Write(frame)
+		require.NoError(t, err)
+		go func() { _, _ = io.Copy(io.Discard, c1) }()
+		select {
+		case res := <-inCh:
+			assert.ErrorIs(t, res.err, ErrGotUnexpectedMessage)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the handshake waits for the body of an oversized frame")
+		}
+	})
+	t.Run("the largest set that fits passes the frame cap", func(t *testing.T) {
+		headers := make(map[string][]byte, MaxProtoHeaders)
+		for i := range MaxProtoHeaders {
+			headers[string(rune('a'+i))] = make([]byte, MaxProtoHeadersSize/MaxProtoHeaders-1)
+		}
+		require.True(t, HeadersFit(headers))
+		proto := &handshakeproto.Proto{Encodings: encodings, Headers: headers}
+		assert.Less(t, proto.SizeVT(), protoSizeLimit)
+		var got []map[string][]byte
+		out, in := protoHandshake(t, proto, newChecker(&got))
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+		require.Len(t, got, 1)
+		assert.Len(t, got[0], MaxProtoHeaders)
+	})
+	t.Run("credentials keep their own limit", func(t *testing.T) {
+		h := newHandshake()
+		defer h.release()
+		c1, c2 := newConnPair(t)
+		h.conn = c2
+		payload := make([]byte, protoSizeLimit*2)
+		go func() {
+			w := newHandshake()
+			w.conn = c1
+			_ = w.writeCredentials(&handshakeproto.Credentials{Payload: payload})
+		}()
+		msg, err := h.readMsg(msgTypeCred)
+		require.NoError(t, err)
+		assert.Len(t, msg.cred.Payload, len(payload))
+	})
+}
+
+func TestProtoHeaders_PooledHandshakesDoNotLeak(t *testing.T) {
+	encodings := []handshakeproto.Encoding{handshakeproto.Encoding_None}
+	var (
+		mu  sync.Mutex
+		got []map[string][]byte
+	)
+	pt := newProtoChecker(0)
+	pt.SupportedEncodings = encodings
+	pt.OnHeaders = func(headers map[string][]byte) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, headers)
+	}
+	// alternate handshakes with and without headers: a pooled message that kept
+	// a set would hand it to a handshake that sent none
+	const rounds = 50
+	for i := range rounds {
+		local := &handshakeproto.Proto{Encodings: encodings}
+		if i%2 == 0 {
+			local.Headers = map[string][]byte{"round": {byte(i)}}
+		}
+		out, in := protoHandshake(t, local, pt)
+		require.NoError(t, out.err)
+		require.NoError(t, in.err)
+	}
+	require.Len(t, got, rounds/2)
+	for i, headers := range got {
+		assert.Equal(t, map[string][]byte{"round": {byte(i * 2)}}, headers)
+	}
 }

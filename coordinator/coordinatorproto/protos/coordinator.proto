@@ -3,6 +3,8 @@ package coordinator;
 
 option go_package = "coordinator/coordinatorproto";
 
+import "auth/authproto/protos/auth.proto";
+
 service Coordinator {
   // SpaceSign signs a space creation operation
   rpc SpaceSign(SpaceSignRequest) returns (SpaceSignResponse);
@@ -72,6 +74,12 @@ service Coordinator {
 
   // SpaceChildren lists the child spaces of a space. Only an Admin or the Owner of that space can call it
   rpc SpaceChildren(SpaceChildrenRequest) returns (SpaceChildrenResponse);
+
+  // AccountGrantsSet replaces the grants a source gives to accounts. Only a provider the coordinator
+  // authorises for the source can call it
+  rpc AccountGrantsSet(AccountGrantsSetRequest) returns (AccountGrantsSetResponse);
+  // GetSyncReceipt returns a signed snapshot of the grants of the calling account
+  rpc GetSyncReceipt(GetSyncReceiptRequest) returns (GetSyncReceiptResponse);
 }
 
 
@@ -613,4 +621,56 @@ message SpaceChildrenResponse {
 message SpaceChild {
   string spaceId = 1;
   SpaceStatus status = 2;
+}
+
+// AccountGrantsSetRequest carries independent entries, at most 1000.
+// A repeated (identity, source) pair in one request makes those entries invalid
+message AccountGrantsSetRequest {
+  repeated AccountGrantsEntry entries = 1;
+}
+
+// AccountGrantsEntry is the whole set of grants one source gives to one account
+message AccountGrantsEntry {
+  // identity is the account in its string form
+  string identity = 1;
+  string source = 2;
+  // grants replace the stored set; an empty list removes the rights and keeps the revision
+  repeated anySyncAuth.Grant grants = 3;
+  // revision orders the sets of one (identity, source): only a newer one is applied
+  uint64 revision = 4;
+}
+
+// AccountGrantsSetResponse answers every entry of the request by its index
+message AccountGrantsSetResponse {
+  repeated AccountGrantsResult results = 1;
+}
+
+message AccountGrantsResult {
+  AccountGrantsStatus status = 1;
+  // storedRevision is the revision the coordinator holds after the call
+  uint64 storedRevision = 2;
+}
+
+enum AccountGrantsStatus {
+  // GrantsStatusUnknown - the coordinator did not say; the caller treats the entry as not applied
+  GrantsStatusUnknown = 0;
+  // GrantsApplied - the set is stored, or an equal set with this revision was stored before
+  GrantsApplied = 1;
+  // GrantsStale - the stored revision is newer; nothing changed
+  GrantsStale = 2;
+  // GrantsConflict - the stored set has this revision and other content; nothing changed
+  GrantsConflict = 3;
+  // GrantsInvalid - the entry is malformed or repeats another entry of the request
+  GrantsInvalid = 4;
+}
+
+message GetSyncReceiptRequest {}
+
+message GetSyncReceiptResponse {
+  // receipt is a marshalled anySyncAuth.SignedReceipt; clients store and forward it as is
+  bytes receipt = 1;
+  // enforced tells whether the nodes of the network deny writes without a grant
+  bool enforced = 2;
+  // retryAfter is the time in seconds before a receipt without grants is worth asking for again
+  uint32 retryAfter = 3;
 }

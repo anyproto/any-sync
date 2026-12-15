@@ -56,6 +56,8 @@ type DRPCCoordinatorClient interface {
 	FileLimitsGet(ctx context.Context, in *FileLimitsGetRequest) (*FileLimitsGetResponse, error)
 	FileUsageReport(ctx context.Context, in *FileUsageReportRequest) (*FileUsageReportResponse, error)
 	SpaceChildren(ctx context.Context, in *SpaceChildrenRequest) (*SpaceChildrenResponse, error)
+	AccountGrantsSet(ctx context.Context, in *AccountGrantsSetRequest) (*AccountGrantsSetResponse, error)
+	GetSyncReceipt(ctx context.Context, in *GetSyncReceiptRequest) (*GetSyncReceiptResponse, error)
 }
 
 type drpcCoordinatorClient struct {
@@ -306,6 +308,24 @@ func (c *drpcCoordinatorClient) SpaceChildren(ctx context.Context, in *SpaceChil
 	return out, nil
 }
 
+func (c *drpcCoordinatorClient) AccountGrantsSet(ctx context.Context, in *AccountGrantsSetRequest) (*AccountGrantsSetResponse, error) {
+	out := new(AccountGrantsSetResponse)
+	err := c.cc.Invoke(ctx, "/coordinator.Coordinator/AccountGrantsSet", drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{}, in, out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *drpcCoordinatorClient) GetSyncReceipt(ctx context.Context, in *GetSyncReceiptRequest) (*GetSyncReceiptResponse, error) {
+	out := new(GetSyncReceiptResponse)
+	err := c.cc.Invoke(ctx, "/coordinator.Coordinator/GetSyncReceipt", drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{}, in, out)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 type DRPCCoordinatorServer interface {
 	SpaceSign(context.Context, *SpaceSignRequest) (*SpaceSignResponse, error)
 	SpaceStatusCheck(context.Context, *SpaceStatusCheckRequest) (*SpaceStatusCheckResponse, error)
@@ -330,6 +350,8 @@ type DRPCCoordinatorServer interface {
 	FileLimitsGet(context.Context, *FileLimitsGetRequest) (*FileLimitsGetResponse, error)
 	FileUsageReport(context.Context, *FileUsageReportRequest) (*FileUsageReportResponse, error)
 	SpaceChildren(context.Context, *SpaceChildrenRequest) (*SpaceChildrenResponse, error)
+	AccountGrantsSet(context.Context, *AccountGrantsSetRequest) (*AccountGrantsSetResponse, error)
+	GetSyncReceipt(context.Context, *GetSyncReceiptRequest) (*GetSyncReceiptResponse, error)
 }
 
 type DRPCCoordinatorUnimplementedServer struct{}
@@ -426,9 +448,17 @@ func (s *DRPCCoordinatorUnimplementedServer) SpaceChildren(context.Context, *Spa
 	return nil, drpcerr.WithCode(errors.New("Unimplemented"), drpcerr.Unimplemented)
 }
 
+func (s *DRPCCoordinatorUnimplementedServer) AccountGrantsSet(context.Context, *AccountGrantsSetRequest) (*AccountGrantsSetResponse, error) {
+	return nil, drpcerr.WithCode(errors.New("Unimplemented"), drpcerr.Unimplemented)
+}
+
+func (s *DRPCCoordinatorUnimplementedServer) GetSyncReceipt(context.Context, *GetSyncReceiptRequest) (*GetSyncReceiptResponse, error) {
+	return nil, drpcerr.WithCode(errors.New("Unimplemented"), drpcerr.Unimplemented)
+}
+
 type DRPCCoordinatorDescription struct{}
 
-func (DRPCCoordinatorDescription) NumMethods() int { return 23 }
+func (DRPCCoordinatorDescription) NumMethods() int { return 25 }
 
 func (DRPCCoordinatorDescription) Method(n int) (string, drpc.Encoding, drpc.Receiver, interface{}, bool) {
 	switch n {
@@ -639,6 +669,24 @@ func (DRPCCoordinatorDescription) Method(n int) (string, drpc.Encoding, drpc.Rec
 						in1.(*SpaceChildrenRequest),
 					)
 			}, DRPCCoordinatorServer.SpaceChildren, true
+	case 23:
+		return "/coordinator.Coordinator/AccountGrantsSet", drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{},
+			func(srv interface{}, ctx context.Context, in1, in2 interface{}) (drpc.Message, error) {
+				return srv.(DRPCCoordinatorServer).
+					AccountGrantsSet(
+						ctx,
+						in1.(*AccountGrantsSetRequest),
+					)
+			}, DRPCCoordinatorServer.AccountGrantsSet, true
+	case 24:
+		return "/coordinator.Coordinator/GetSyncReceipt", drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{},
+			func(srv interface{}, ctx context.Context, in1, in2 interface{}) (drpc.Message, error) {
+				return srv.(DRPCCoordinatorServer).
+					GetSyncReceipt(
+						ctx,
+						in1.(*GetSyncReceiptRequest),
+					)
+			}, DRPCCoordinatorServer.GetSyncReceipt, true
 	default:
 		return "", nil, nil, nil, false
 	}
@@ -1099,6 +1147,46 @@ func (x *drpcCoordinator_SpaceChildrenStream) GetStream() drpc.Stream {
 }
 
 func (x *drpcCoordinator_SpaceChildrenStream) SendAndClose(m *SpaceChildrenResponse) error {
+	if err := x.MsgSend(m, drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{}); err != nil {
+		return err
+	}
+	return x.CloseSend()
+}
+
+type DRPCCoordinator_AccountGrantsSetStream interface {
+	drpc.Stream
+	SendAndClose(*AccountGrantsSetResponse) error
+}
+
+type drpcCoordinator_AccountGrantsSetStream struct {
+	drpc.Stream
+}
+
+func (x *drpcCoordinator_AccountGrantsSetStream) GetStream() drpc.Stream {
+	return x.Stream
+}
+
+func (x *drpcCoordinator_AccountGrantsSetStream) SendAndClose(m *AccountGrantsSetResponse) error {
+	if err := x.MsgSend(m, drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{}); err != nil {
+		return err
+	}
+	return x.CloseSend()
+}
+
+type DRPCCoordinator_GetSyncReceiptStream interface {
+	drpc.Stream
+	SendAndClose(*GetSyncReceiptResponse) error
+}
+
+type drpcCoordinator_GetSyncReceiptStream struct {
+	drpc.Stream
+}
+
+func (x *drpcCoordinator_GetSyncReceiptStream) GetStream() drpc.Stream {
+	return x.Stream
+}
+
+func (x *drpcCoordinator_GetSyncReceiptStream) SendAndClose(m *GetSyncReceiptResponse) error {
 	if err := x.MsgSend(m, drpcEncoding_File_coordinator_coordinatorproto_protos_coordinator_proto{}); err != nil {
 		return err
 	}

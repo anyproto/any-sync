@@ -76,6 +76,21 @@ func (mr *MockDiffMockRecorder) DiffBelowRoot(ctx, dl any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DiffBelowRoot", reflect.TypeOf((*MockDiff)(nil).DiffBelowRoot), ctx, dl)
 }
 
+// DiffBelowRootWithHeads mocks base method.
+func (m *MockDiff) DiffBelowRootWithHeads(ctx context.Context, dl ldiff.Remote) (ldiff.Differing, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DiffBelowRootWithHeads", ctx, dl)
+	ret0, _ := ret[0].(ldiff.Differing)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DiffBelowRootWithHeads indicates an expected call of DiffBelowRootWithHeads.
+func (mr *MockDiffMockRecorder) DiffBelowRootWithHeads(ctx, dl any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DiffBelowRootWithHeads", reflect.TypeOf((*MockDiff)(nil).DiffBelowRootWithHeads), ctx, dl)
+}
+
 // DiffType mocks base method.
 func (m *MockDiff) DiffType() spacesyncproto.DiffType {
 	m.ctrl.T.Helper()

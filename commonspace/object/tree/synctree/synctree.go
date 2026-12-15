@@ -85,6 +85,10 @@ type BuildDeps struct {
 	BuildObjectTree    objecttree.BuildObjectTreeFunc
 	ValidateObjectTree objecttree.ValidatorFunc
 	StatsCollector     *TreeStatsCollector
+	// PushGate is nil where every peer takes every write
+	PushGate syncdeps.PushGate
+	// PeerReads is nil where nobody asks what was read from a peer that refuses
+	PeerReads syncdeps.PeerReads
 	// Probe makes the remote fetch request the tree's root and current
 	// heads only (no change bodies). The response never yields a usable
 	// tree by itself, so Probe callers must supply a ValidateObjectTree
@@ -137,8 +141,12 @@ func buildSyncTree(ctx context.Context, peerId string, deps BuildDeps) (t SyncTr
 		statsCollector: deps.StatsCollector,
 		buildTime:      time.Since(buildStart),
 	}
-	syncHandler := NewSyncHandler(syncTree, syncClient, deps.SpaceId)
-	syncTree.ObjectSyncHandler = syncHandler
+	syncTree.ObjectSyncHandler = &syncHandler{
+		tree:       syncTree,
+		syncClient: syncClient,
+		refusals:   refusals{gate: deps.PushGate, reads: deps.PeerReads, spaceId: deps.SpaceId},
+		spaceId:    deps.SpaceId,
+	}
 	t = syncTree
 	syncTree.Lock()
 	syncTree.afterBuild()

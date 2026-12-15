@@ -19,6 +19,7 @@ var (
 	ErrInvalidRequest    = errGroup.Register(fmt.Errorf("invalid request"), uint64(fileprotov2.ErrCodes_InvalidRequest))
 	ErrQuerySizeExceeded = errGroup.Register(fmt.Errorf("query size exceeded"), uint64(fileprotov2.ErrCodes_QuerySizeExceeded))
 	ErrNotResponsible    = errGroup.Register(fmt.Errorf("node is not responsible for the space"), uint64(fileprotov2.ErrCodes_NotResponsible))
+	ErrWriteGrantDenied  = errGroup.Register(fmt.Errorf("grant required"), uint64(fileprotov2.ErrCodes_WriteGrantDenied))
 )
 
 // FromCode maps a whole-RPC ErrCodes value to its registered drpc error so
@@ -34,6 +35,8 @@ func FromCode(code fileprotov2.ErrCodes) error {
 		return ErrQuerySizeExceeded
 	case fileprotov2.ErrCodes_NotResponsible:
 		return ErrNotResponsible
+	case fileprotov2.ErrCodes_WriteGrantDenied:
+		return ErrWriteGrantDenied
 	default:
 		return ErrUnexpected
 	}

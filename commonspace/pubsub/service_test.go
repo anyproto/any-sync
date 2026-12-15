@@ -3,6 +3,7 @@ package pubsub
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -110,6 +111,39 @@ func (f *fakeRelay) OtherResponsiblePeers(_ context.Context, _ string) ([]peer.P
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]peer.Peer(nil), f.others...), nil
+}
+
+// fakePublishGate refuses the accounts it is told to and records every account it is asked about.
+type fakePublishGate struct {
+	mu      sync.Mutex
+	refused map[string]bool
+	asked   []string
+}
+
+func (g *fakePublishGate) refuse(account crypto.PubKey) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.refused == nil {
+		g.refused = make(map[string]bool)
+	}
+	g.refused[account.Account()] = true
+}
+
+func (g *fakePublishGate) askedAbout() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.asked)
+}
+
+func (g *fakePublishGate) AllowPublish(ctx context.Context, _ string) bool {
+	identity, err := peer.CtxPubKey(ctx)
+	if err != nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.asked = append(g.asked, identity.Account())
+	return !g.refused[identity.Account()]
 }
 
 //
@@ -356,6 +390,46 @@ func TestPubSubMembershipRejection(t *testing.T) {
 
 	require.NoError(t, outsider.svc.Publish(testCtx, testSpace, "chat/x", []byte("spam")))
 	waitStatus(t, outsider, pubsubproto.ErrCodes_NotAMember)
+}
+
+func TestPubSubPublishGate(t *testing.T) {
+	n := newNetFx(t)
+	defer n.finish()
+	gateB, gateB2 := &fakePublishGate{}, &fakePublishGate{}
+	n.nodeB.svc.deps.PublishGate = gateB
+	n.nodeB2.svc.deps.PublishGate = gateB2
+	// the second node refuses the publisher: a relayed message is not its to judge
+	gateB2.refuse(n.clientC.identity())
+
+	_, err := n.clientA.svc.Subscribe(testSpace, "chat/>", n.clientA.handler())
+	require.NoError(t, err)
+	_, err = n.clientA2.svc.Subscribe(testSpace, "chat/>", n.clientA2.handler())
+	require.NoError(t, err)
+	_, err = n.clientC.svc.Subscribe(testSpace, "news/>", n.clientC.handler())
+	require.NoError(t, err)
+	waitInterest(t, n.nodeB, "chat/x")
+	waitInterest(t, n.nodeB2, "chat/x")
+	waitInterest(t, n.nodeB, "news/x")
+
+	// allowed: delivered on the node of the publisher and across nodes
+	require.NoError(t, n.clientC.svc.Publish(testCtx, testSpace, "chat/x", []byte("allowed")))
+	require.Equal(t, "allowed", waitReceived(t, n.clientA).payload)
+	require.Equal(t, "allowed", waitReceived(t, n.clientA2).payload)
+	require.Equal(t, []string{n.clientC.identity().Account()}, gateB.askedAbout())
+	require.Empty(t, gateB2.askedAbout())
+	require.Equal(t, int32(1), n.nodeB.relay.forwardCalls.Load())
+
+	// refused: the publisher is told, nobody gets the message, nothing is forwarded
+	gateB.refuse(n.clientC.identity())
+	require.NoError(t, n.clientC.svc.Publish(testCtx, testSpace, "chat/x", []byte("refused")))
+	waitStatus(t, n.clientC, pubsubproto.ErrCodes_GrantRequired)
+	expectSilence(t, n.clientA, 300*time.Millisecond)
+	expectSilence(t, n.clientA2, 100*time.Millisecond)
+	require.Equal(t, int32(1), n.nodeB.relay.forwardCalls.Load())
+
+	// the refused publisher keeps reading what the others publish
+	require.NoError(t, n.clientA.svc.Publish(testCtx, testSpace, "news/x", []byte("from A")))
+	require.Equal(t, "from A", waitReceived(t, n.clientC).payload)
 }
 
 func TestPubSubTopicOwnership(t *testing.T) {

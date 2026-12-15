@@ -64,6 +64,11 @@ type CoordinatorClient interface {
 	FileLimitsGet(ctx context.Context, spaceId, identity string) (resp *coordinatorproto.FileLimitsGetResponse, err error)
 	FileUsageReport(ctx context.Context, rows []*coordinatorproto.FileUsageRow) (err error)
 
+	// AccountGrantsSet replaces the grants a source gives to accounts. The results answer the entries by index.
+	AccountGrantsSet(ctx context.Context, entries []*coordinatorproto.AccountGrantsEntry) (results []*coordinatorproto.AccountGrantsResult, err error)
+	// GetSyncReceipt returns the signed sync receipt of the calling account.
+	GetSyncReceipt(ctx context.Context) (resp *coordinatorproto.GetSyncReceiptResponse, err error)
+
 	app.Component
 }
 
@@ -325,6 +330,33 @@ func (c *coordinatorClient) FileUsageReport(ctx context.Context, rows []*coordin
 		}
 		return nil
 	})
+}
+
+func (c *coordinatorClient) AccountGrantsSet(ctx context.Context, entries []*coordinatorproto.AccountGrantsEntry) (results []*coordinatorproto.AccountGrantsResult, err error) {
+	err = c.doClient(ctx, func(cl coordinatorproto.DRPCCoordinatorClient) error {
+		resp, err := cl.AccountGrantsSet(ctx, &coordinatorproto.AccountGrantsSetRequest{Entries: entries})
+		if err != nil {
+			return rpcerr.Unwrap(err)
+		}
+		// one result per entry, in order: anything else says nothing about the entries
+		if len(resp.Results) != len(entries) {
+			return coordinatorproto.ErrUnexpected
+		}
+		results = resp.Results
+		return nil
+	})
+	return
+}
+
+func (c *coordinatorClient) GetSyncReceipt(ctx context.Context) (resp *coordinatorproto.GetSyncReceiptResponse, err error) {
+	err = c.doClient(ctx, func(cl coordinatorproto.DRPCCoordinatorClient) error {
+		resp, err = cl.GetSyncReceipt(ctx, &coordinatorproto.GetSyncReceiptRequest{})
+		if err != nil {
+			return rpcerr.Unwrap(err)
+		}
+		return nil
+	})
+	return
 }
 
 func (c *coordinatorClient) SpaceMakeShareable(ctx context.Context, spaceId string) (err error) {

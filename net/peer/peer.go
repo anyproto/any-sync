@@ -32,6 +32,19 @@ import (
 
 var log = logger.NewNamed("common.net.peer")
 
+const (
+	// headerRefreshTimeout bounds one delivery of headers
+	headerRefreshTimeout = 10 * time.Second
+	// headerRefreshWait is the most a request waits for a delivery on its way
+	headerRefreshWait = 2 * time.Second
+	// after a failed delivery the next one waits, twice as long with every failure in a row
+	headerRefreshPause    = time.Second
+	headerRefreshPauseMax = 5 * time.Minute
+	// headerBareAfter is how many handshakes with headers may fail in a row before
+	// the sub conns opened during the pause go without them
+	headerBareAfter = 3
+)
+
 type connCtrl interface {
 	ServeConn(ctx context.Context, conn net.Conn) (err error)
 	DrpcConfig() rpc.Config
@@ -39,10 +52,18 @@ type connCtrl interface {
 
 func NewPeer(mc transport.MultiConn, ctrl connCtrl) (p Peer, err error) {
 	ctx := mc.Context()
+	headers := NewPeerHeaders()
 	pr := &peer{
-		active:    map[*subConn]struct{}{},
-		MultiConn: mc,
-		ctrl:      ctrl,
+		active:         map[*subConn]struct{}{},
+		MultiConn:      mc,
+		ctx:            CtxWithPeerHeaders(ctx, headers),
+		headers:        headers,
+		headerProvider: CtxHeaderProvider(ctx),
+		headerTimeout:  headerRefreshTimeout,
+		headerWait:     headerRefreshWait,
+		headerPause:    headerRefreshPause,
+		headerOpen:     make(chan struct{}, 1),
+		ctrl:           ctrl,
 		limiter: limiter{
 			// start throttling after 10 sub conns
 			startThreshold: 10,
@@ -259,6 +280,30 @@ type peer struct {
 	created   time.Time
 	useSnappy bool
 
+	// ctx is the connection context plus the headers the remote sends
+	ctx     context.Context
+	headers *PeerHeaders
+
+	// headerProvider is nil for a connection that sends no headers
+	headerProvider HeaderProvider
+	// sentHeaderGen is the newest generation a handshake has delivered
+	sentHeaderGen atomic.Uint64
+	// skippedHeaderGen is the newest generation no handshake can carry
+	skippedHeaderGen atomic.Uint64
+	// headerRefresh is open while a new generation is on its way; under mu
+	headerRefresh chan struct{}
+	// headerOpen is held while a sub conn that carries headers takes its generation and
+	// opens its stream: the remote keeps the headers of the stream it accepted last
+	headerOpen chan struct{}
+	// headerRetryAt holds deliveries of headerFailedGen back after a failed one; under mu
+	headerRetryAt   time.Time
+	headerFailedGen uint64
+	headerFails     int
+	// headerTimeout, headerWait and headerPause are fields so tests can shorten them
+	headerTimeout time.Duration
+	headerWait    time.Duration
+	headerPause   time.Duration
+
 	transport.MultiConn
 }
 
@@ -266,12 +311,122 @@ func (p *peer) Id() string {
 	return p.id
 }
 
+// Context returns the connection context. The headers the remote has sent are in it,
+// and they follow later handshakes of the remote.
+func (p *peer) Context() context.Context {
+	return p.ctx
+}
+
+// HeadersSent returns the newest generation of the provider's headers the remote has got.
+func (p *peer) HeadersSent() uint64 {
+	return p.sentHeaderGen.Load()
+}
+
+// pendingHeaders returns the headers the remote has not got yet, generation 0 if it is
+// up to date or no handshake can carry them. An empty generation counts as delivered.
+func (p *peer) pendingHeaders() (headers map[string][]byte, gen uint64) {
+	if p.headerProvider == nil {
+		return nil, 0
+	}
+	headers, gen = p.headerProvider.ProtoHeaders(p.id)
+	if gen <= p.sentHeaderGen.Load() || gen <= p.skippedHeaderGen.Load() {
+		return nil, 0
+	}
+	if len(headers) == 0 {
+		advance(&p.sentHeaderGen, gen)
+		return nil, 0
+	}
+	if !handshake.HeadersFit(headers) {
+		log.Warn("proto handshake headers are too large, not sent", zap.String("peerId", p.id), zap.Int("count", len(headers)))
+		advance(&p.skippedHeaderGen, gen)
+		return nil, 0
+	}
+	return headers, gen
+}
+
+// awaitHeaders gives the remote the current headers before the caller takes a sub conn,
+// as far as that is possible. Call it under mu. With handled it returns with mu released
+// and the caller starts over. The first caller starts the delivery, which goes on without
+// it. No call waits for deliveries longer than headerWait, counted from its first wait
+// in until: after that, and after a failed delivery, it goes on with the headers the
+// remote has.
+func (p *peer) awaitHeaders(ctx context.Context, gen uint64, until *time.Time) (handled bool, err error) {
+	if gen <= p.sentHeaderGen.Load() {
+		return false, nil
+	}
+	refresh := p.headerRefresh
+	if refresh == nil {
+		// the pause is for the generation that failed: a newer one is tried at once
+		if gen <= p.headerFailedGen && time.Now().Before(p.headerRetryAt) {
+			return false, nil
+		}
+		refresh = make(chan struct{})
+		p.headerRefresh = refresh
+		go p.deliverHeaders(context.WithoutCancel(ctx), gen, refresh)
+	}
+	if until.IsZero() {
+		*until = time.Now().Add(p.headerWait)
+	}
+	left := time.Until(*until)
+	if left <= 0 {
+		return false, nil
+	}
+	p.mu.Unlock()
+	wait := time.NewTimer(left)
+	defer wait.Stop()
+	select {
+	case <-refresh:
+		return true, nil
+	case <-ctx.Done():
+		return true, ctx.Err()
+	case <-wait.C:
+		p.mu.Lock()
+		return false, nil
+	}
+}
+
+// deliverHeaders opens a sub conn whose handshake carries the pending headers and puts it
+// into the pool. An idle or a handed-over sub conn would skip the handshake. One more
+// sub conn per generation is not worth the opening throttle. The delivery has its own
+// time: a failure tells of the remote, whatever the callers do meanwhile.
+func (p *peer) deliverHeaders(ctx context.Context, gen uint64, refresh chan struct{}) {
+	p.openingWaitCount.Add(1)
+	ctx, cancel := context.WithTimeout(ctx, p.headerTimeout)
+	conn, _, err := p.openDrpcConn(ctx, true)
+	cancel()
+	p.openingWaitCount.Add(-1)
+
+	p.mu.Lock()
+	if err == nil {
+		p.headerFails = 0
+		p.inactive = append(p.inactive, conn)
+	} else {
+		p.headerFailedGen = gen
+		p.headerRetryAt = time.Now().Add(min(p.headerPause<<min(p.headerFails, 16), headerRefreshPauseMax))
+		p.headerFails++
+	}
+	p.headerRefresh = nil
+	p.mu.Unlock()
+	close(refresh)
+	if err != nil {
+		log.Info("proto handshake headers are not delivered", zap.String("peerId", p.id), zap.Error(err))
+		return
+	}
+	select {
+	case p.subConnRelease <- nil:
+		// a caller that waits out the opening throttle takes the sub conn from the pool
+	default:
+	}
+}
+
 func (p *peer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 	// one throttling deadline for the whole call: a retry may shorten the
 	// wait, never push it back, or steady wake-ups would starve the caller
 	var deadline time.Time
+	// and one limit for the waits for header deliveries
+	var headersUntil time.Time
 	for {
-		conn, retry, err := p.acquireDrpcConn(ctx, &deadline)
+		conn, retry, err := p.acquireDrpcConn(ctx, &deadline, &headersUntil)
 		if !retry {
 			return conn, err
 		}
@@ -280,11 +435,17 @@ func (p *peer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 
 // acquireDrpcConn makes one acquisition attempt; retry means start over with
 // a fresh look at the pool and the limiter wait recomputed (see deadline)
-func (p *peer) acquireDrpcConn(ctx context.Context, deadline *time.Time) (conn drpc.Conn, retry bool, err error) {
+func (p *peer) acquireDrpcConn(ctx context.Context, deadline, headersUntil *time.Time) (conn drpc.Conn, retry bool, err error) {
 	if p.IsClosed() {
 		return nil, false, transport.ErrConnClosed
 	}
+	// the provider is asked outside the lock
+	_, headerGen := p.pendingHeaders()
 	p.mu.Lock()
+	if handled, err := p.awaitHeaders(ctx, headerGen, headersUntil); handled {
+		// start over: the headers are delivered, or the pool serves without them
+		return nil, err == nil, err
+	}
 	if len(p.inactive) == 0 {
 		// released conns still closing in the background count too, so
 		// that closing them off the releasing callers' path does not bypass
@@ -300,6 +461,10 @@ func (p *peer) acquireDrpcConn(ctx context.Context, deadline *time.Time) (conn d
 		}
 		p.openingWaitCount.Add(1)
 		defer p.openingWaitCount.Add(-1)
+		// a sub conn opened while a delivery is paused carries the headers too, so one
+		// lost handshake costs no pause. A request fails with a handshake that fails;
+		// after headerBareAfter of them in a row the sub conns go without the headers.
+		withHeaders := p.headerFails < headerBareAfter
 		p.mu.Unlock()
 		if wait != nil {
 			// throttle new connection opening
@@ -319,11 +484,20 @@ func (p *peer) acquireDrpcConn(ctx context.Context, deadline *time.Time) (conn d
 			case <-wait:
 			}
 		}
-		dconn, err := p.openDrpcConn(ctx)
+		dconn, carried, err := p.openDrpcConn(ctx, withHeaders)
+		p.mu.Lock()
+		if carried {
+			switch {
+			case err == nil:
+				p.headerFails = 0
+			case ctx.Err() == nil:
+				p.headerFails++
+			}
+		}
 		if err != nil {
+			p.mu.Unlock()
 			return nil, false, err
 		}
-		p.mu.Lock()
 		p.inactive = append(p.inactive, dconn)
 	}
 	idx := len(p.inactive) - 1
@@ -480,17 +654,49 @@ var defaultHandshakeProto = &handshakeproto.Proto{
 	Encodings: []handshakeproto.Encoding{handshakeproto.Encoding_Snappy, handshakeproto.Encoding_None},
 }
 
-func (p *peer) openDrpcConn(ctx context.Context) (*subConn, error) {
-	conn, err := p.Open(ctx)
+// openDrpcConn opens a sub conn. With withHeaders its handshake carries the headers the
+// remote has not got yet, if there are any; carried tells whether it did.
+func (p *peer) openDrpcConn(ctx context.Context, withHeaders bool) (sc *subConn, carried bool, err error) {
+	localProto := defaultHandshakeProto
+	var (
+		sentGen uint64
+		conn    net.Conn
+	)
+	if withHeaders {
+		// streams that carry headers open in the order of their generations
+		select {
+		case p.headerOpen <- struct{}{}:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+		if headers, gen := p.pendingHeaders(); gen != 0 {
+			localProto = &handshakeproto.Proto{
+				Proto:     defaultHandshakeProto.Proto,
+				Encodings: defaultHandshakeProto.Encodings,
+				Headers:   headers,
+			}
+			sentGen = gen
+			conn, err = p.Open(ctx)
+		}
+		<-p.headerOpen
+	}
+	carried = sentGen != 0
+	if !carried {
+		conn, err = p.Open(ctx)
+	}
 	if err != nil {
-		return nil, err
+		return nil, carried, err
 	}
 	lastUsageConn := connutil.NewLastUsageConn(conn)
 	// on any error the handshake hands the stream over once, to be closed in
 	// the background: on a stalled transport the close blocks
-	proto, err := handshake.OutgoingProtoHandshakeWithCloser(ctx, lastUsageConn, defaultHandshakeProto, p.closeSubConn)
+	proto, err := handshake.OutgoingProtoHandshakeWithCloser(ctx, lastUsageConn, localProto, p.closeSubConn)
 	if err != nil {
-		return nil, err
+		return nil, carried, err
+	}
+	if sentGen != 0 {
+		// only now has the remote got them; a newer generation delivered meanwhile stays
+		advance(&p.sentHeaderGen, sentGen)
 	}
 	bufSize := p.ctrl.DrpcConfig().Stream.MaxMsgSizeMb * (1 << 20)
 	drpcConn := drpcconn.NewWithOptions(lastUsageConn, drpcconn.Options{
@@ -504,7 +710,7 @@ func (p *peer) openDrpcConn(ctx context.Context) (*subConn, error) {
 		ConnUnblocked: encoding.WrapConnEncoding(drpcConn, isSnappy),
 		LastUsageConn: lastUsageConn,
 		mc:            p.MultiConn,
-	}, nil
+	}, carried, nil
 }
 
 func (p *peer) closeSubConn(conn net.Conn) {
@@ -558,7 +764,10 @@ func (p *peer) closeAsync(c io.Closer, counted bool) {
 }
 
 func (p *peer) acceptLoop() {
-	var exitErr error
+	var (
+		exitErr  error
+		accepted uint64
+	)
 	defer func() {
 		if !errors.Is(exitErr, transport.ErrConnClosed) {
 			log.Warn("accept error: close connection", zap.Error(exitErr))
@@ -578,10 +787,13 @@ func (p *peer) acceptLoop() {
 			exitErr = err
 			return
 		}
+		// sub conns are accepted in the order the remote opened them
+		accepted++
+		order := accepted
 		go func() {
 			p.incomingCount.Add(1)
 			defer p.incomingCount.Add(-1)
-			serveErr := p.serve(conn)
+			serveErr := p.serve(conn, order)
 			if serveErr != io.EOF && !errors.Is(serveErr, transport.ErrConnClosed) {
 				log.InfoCtx(p.Context(), "serve connection error", zap.Error(serveErr))
 			}
@@ -602,7 +814,10 @@ var noSnappyProtoChecker = handshake.ProtoChecker{
 	},
 }
 
-func (p *peer) serve(conn net.Conn) (err error) {
+// serve runs the handshake of an accepted sub conn and hands it to the server. order is
+// the place of the sub conn among the accepted ones: handshakes run side by side, and the
+// headers of a sub conn opened earlier never replace those of one opened later.
+func (p *peer) serve(conn net.Conn, order uint64) (err error) {
 	defer func() {
 		_ = conn.Close()
 	}()
@@ -610,6 +825,9 @@ func (p *peer) serve(conn net.Conn) (err error) {
 	protoChecker := defaultProtoChecker
 	if !p.useSnappy {
 		protoChecker = noSnappyProtoChecker
+	}
+	protoChecker.OnHeaders = func(headers map[string][]byte) {
+		p.headers.StoreOrdered(headers, order)
 	}
 	proto, err := handshake.IncomingProtoHandshake(hsCtx, conn, protoChecker)
 	if err != nil {
@@ -716,5 +934,15 @@ func (p *peer) ProvideStat() *Stat {
 		AliveTimeSecs:  time.Now().Sub(p.created).Seconds(),
 		BytesRead:      p.MultiConn.BytesRead(),
 		BytesWritten:   p.MultiConn.BytesWritten(),
+	}
+}
+
+// advance raises dst to val; it never lowers it.
+func advance(dst *atomic.Uint64, val uint64) {
+	for {
+		cur := dst.Load()
+		if cur >= val || dst.CompareAndSwap(cur, val) {
+			return
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"google.golang.org/protobuf/proto"
+	"io"
 
 	"go.uber.org/zap"
 	"storj.io/drpc"
@@ -38,6 +39,10 @@ type objectSync struct {
 	status     syncstatus.StatusUpdater
 	keyValue   kvinterfaces.KeyValueService
 	pullFilter treesyncer.PullFilter
+	// writeGate is nil where every peer may write
+	writeGate syncdeps.WriteGate
+	// reads is nil where nobody asks what was read from a peer
+	reads syncdeps.PeerReads
 }
 
 func New() syncdeps.SyncHandler {
@@ -52,6 +57,10 @@ func (o *objectSync) Init(a *app.App) (err error) {
 	o.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
 	// optional extension of the registered tree syncer
 	o.pullFilter, _ = a.Component(treesyncer.CName).(treesyncer.PullFilter)
+	if o.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
+		return err
+	}
+	o.reads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	return
 }
 
@@ -136,16 +145,43 @@ func (o *objectSync) ApplyRequest(ctx context.Context, rq syncdeps.Request, requ
 			return fmt.Errorf("object %s does not support sync", obj.Id())
 		}
 		collector := objHandler.ResponseCollector()
-		return requestSender.SendRequest(ctx, rq, collector)
+		err = requestSender.SendRequest(ctx, rq, collector)
+		// a stream that ends with no response ends with io.EOF
+		if o.reads != nil && (err == nil || errors.Is(err, io.EOF)) {
+			o.askHeads(ctx, rq, requestSender, collector)
+		}
+		return err
 	}
 	_, err = o.manager.GetObject(ctx, rq.ObjectId())
 	return err
+}
+
+// askHeads asks the peer for its heads of the object when head sync still waits for
+// the object to be read after a request to the peer has ended. The answer to a request
+// does not always tell all the heads of the peer, and the end of its stream tells
+// nothing: a connection that breaks may end it the same way.
+func (o *objectSync) askHeads(ctx context.Context, rq syncdeps.Request, sender syncdeps.RequestSender, collector syncdeps.ResponseCollector) {
+	asker, ok := collector.(syncdeps.PeerHeadsAsker)
+	if !ok || o.reads.ReadStarted(rq.PeerId(), rq.ObjectId()) == "" {
+		return
+	}
+	if err := sender.SendRequest(ctx, asker.HeadsRequest(rq.PeerId()), collector); err != nil {
+		log.Debug("failed to ask the peer for its heads", zap.String("objectId", rq.ObjectId()), zap.Error(err))
+	}
 }
 
 func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request, receive func(stream drpc.Stream) error) (err error) {
 	pr, err := o.pool.GetOneOf(ctx, []string{rq.PeerId()})
 	if err != nil {
 		return err
+	}
+	// every request to a peer goes through here, and what comes back is the peer's write.
+	// ctx may be a worker's; the connection holds the account and the headers of the peer.
+	allowed := func() bool {
+		return o.writeGate == nil || o.writeGate.AllowPeerWrite(pr.Context(), o.spaceId, syncdeps.WritePull)
+	}
+	if !allowed() {
+		return syncdeps.ErrPeerWriteDenied
 	}
 	err = pr.DoDrpc(ctx, func(conn drpc.Conn) error {
 		cl := spacesyncproto.NewDRPCSpaceSyncClient(conn)
@@ -161,6 +197,12 @@ func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request,
 		if err != nil {
 			return err
 		}
+		// a response left unread, as a refused one is, would hold the sub conn until it is
+		// torn down; closing tells the peer to stop and gives the sub conn back at once
+		defer func() { _ = stream.Close() }()
+		if o.writeGate != nil {
+			return receive(gatedStream{Stream: stream, allowed: allowed})
+		}
 		return receive(stream)
 	})
 	if err != nil {
@@ -168,4 +210,21 @@ func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request,
 		return
 	}
 	return
+}
+
+// gatedStream asks again for every message of a response, before the receiver applies it:
+// a long response does not outlive the right to write.
+type gatedStream struct {
+	drpc.Stream
+	allowed func() bool
+}
+
+func (s gatedStream) MsgRecv(msg drpc.Message, enc drpc.Encoding) error {
+	if err := s.Stream.MsgRecv(msg, enc); err != nil {
+		return err
+	}
+	if !s.allowed() {
+		return syncdeps.ErrPeerWriteDenied
+	}
+	return nil
 }

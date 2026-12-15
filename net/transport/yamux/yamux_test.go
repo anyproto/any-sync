@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +73,72 @@ func TestYamuxTransport_Dial(t *testing.T) {
 	assert.NoError(t, acceptErr)
 	assert.Equal(t, data, sData)
 	assert.NoError(t, copyErr)
+}
+
+func TestYamuxTransport_CloseStalledPeer(t *testing.T) {
+	fxS := newFixture(t)
+	defer fxS.finish(t)
+	fxC := newFixture(t)
+	defer fxC.finish(t)
+
+	rawLis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	release := make(chan struct{})
+	defer close(release)
+	sLis := &stallListener{Listener: rawLis, release: release, conns: make(chan *stallConn, 1)}
+	fxS.AddListener(sLis)
+
+	mcC, err := fxC.Dial(ctx, rawLis.Addr().String())
+	require.NoError(t, err)
+	defer mcC.Close()
+
+	var mcS transport.MultiConn
+	select {
+	case mcS = <-fxS.accepter.mcs:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "accept timeout")
+	}
+	sc := <-sLis.conns
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		s, serr := mcS.Accept()
+		if serr == nil {
+			accepted <- s
+		}
+	}()
+	c, err := mcC.Open(ctx)
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = c.Write([]byte("x"))
+	require.NoError(t, err)
+	s := <-accepted
+	_, err = io.ReadFull(s, make([]byte, 1))
+	require.NoError(t, err)
+
+	readDone := make(chan error, 1)
+	go func() {
+		_, rerr := s.Read(make([]byte, 16))
+		readDone <- rerr
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// any write on the underlying socket blocks until release; Close must bypass it
+	sc.stalled.Store(true)
+	closed := make(chan error, 1)
+	go func() { closed <- mcS.Close() }()
+	select {
+	case cerr := <-closed:
+		require.NoError(t, cerr)
+	case <-time.After(500 * time.Millisecond):
+		require.FailNow(t, "Close blocked on a stalled peer")
+	}
+	select {
+	case rerr := <-readDone:
+		assert.Equal(t, io.EOF, rerr)
+	case <-time.After(time.Second):
+		require.FailNow(t, "stream reader did not unblock on close")
+	}
 }
 
 func TestYamuxTransport_DialSendsServerName(t *testing.T) {
@@ -274,6 +341,11 @@ type fixture struct {
 	addr         string
 }
 
+func (fx *fixture) finish(t *testing.T) {
+	require.NoError(t, fx.a.Close(ctx))
+	fx.ctrl.Finish()
+}
+
 func newFixture(t *testing.T) *fixture {
 	fx := &fixture{
 		yamuxTransport: New().(*yamuxTransport),
@@ -295,15 +367,6 @@ func newFixture(t *testing.T) *fixture {
 	return fx
 }
 
-func (fx *fixture) finish(t *testing.T) {
-	require.NoError(t, fx.a.Close(ctx))
-	fx.ctrl.Finish()
-}
-
-func newTestConf() *testConf {
-	return &testConf{testnodeconf.GenNodeConfig(1)}
-}
-
 type testConf struct {
 	*testnodeconf.Config
 }
@@ -314,6 +377,10 @@ func (c *testConf) GetYamux() Config {
 		WriteTimeoutSec: 10,
 		DialTimeoutSec:  10,
 	}
+}
+
+func newTestConf() *testConf {
+	return &testConf{testnodeconf.GenNodeConfig(1)}
 }
 
 type testAccepter struct {
@@ -332,6 +399,39 @@ func (t *testAccepter) Init(a *app.App) (err error) {
 }
 
 func (t *testAccepter) Name() (name string) { return "testAccepter" }
+
+type stallListener struct {
+	net.Listener
+	release chan struct{}
+	conns   chan *stallConn
+}
+
+func (l *stallListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	sc := &stallConn{Conn: conn, release: l.release}
+	select {
+	case l.conns <- sc:
+	default:
+	}
+	return sc, nil
+}
+
+type stallConn struct {
+	net.Conn
+	stalled atomic.Bool
+	release chan struct{}
+}
+
+func (c *stallConn) Write(p []byte) (int, error) {
+	if c.stalled.Load() {
+		<-c.release
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
 
 // TestDialContextCancellation tests that canceling the dial context aborts the dial quickly
 func TestDialContextCancellation(t *testing.T) {

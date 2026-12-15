@@ -2,6 +2,7 @@ package keyvalue
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/util/cidutil"
@@ -48,6 +50,12 @@ type keyValueService struct {
 	limiter       *concurrentLimiter
 	defaultStore  keyvaluestorage.Storage
 	clientFactory spacesyncproto.ClientFactory
+	// writeGate is nil where every peer may write
+	writeGate syncdeps.WriteGate
+	// pushGate is nil where every peer takes every write
+	pushGate syncdeps.PushGate
+	// reads is nil where nobody asks what was read from a peer
+	reads syncdeps.PeerReads
 }
 
 func New() kvinterfaces.KeyValueService {
@@ -81,10 +89,32 @@ func (k *keyValueService) syncWithPeer(ctx context.Context, p peer.Peer) (err er
 		rdiff  = NewRemoteDiff(k.spaceId, client)
 		diff   = k.defaultStore.InnerStorage().Diff()
 	)
-	newIds, changedIds, theirChangedIds, removedIds, err := diff.CompareDiff(ctx, rdiff)
+	refuses := k.pushGate != nil && !k.pushGate.AllowPush(p.Id(), k.spaceId)
+	var mark string
+	if refuses && k.reads != nil {
+		// marked before the comparison: what the peer has from here on is compared
+		mark = k.reads.ReadStarted(p.Id(), k.defaultStore.Id())
+	}
+	compared, err := diff.CompareDiffWithHeads(ctx, rdiff)
 	err = rpcerr.Unwrap(err)
 	if err != nil {
 		return err
+	}
+	newIds, changedIds, theirChangedIds, removedIds := compared.NewIds, compared.OurChangedIds, compared.TheirChangedIds, compared.RemovedIds
+	if refuses {
+		// the peer would refuse the values of this side: only its own are asked for
+		changedIds, removedIds = nil, nil
+		// and of those not what this side has deleted: the peer keeps it, having
+		// refused the deletion
+		newIds = uncovered(k.defaultStore.InnerStorage(), newIds, compared.NewHeads)
+		if len(theirChangedIds)+len(newIds) == 0 {
+			if k.reads != nil {
+				// a value asked for may not arrive or apply: only a comparison that
+				// asks for none tells that the store is read
+				k.reads.ReadDone(p.Id(), k.defaultStore.Id(), mark)
+			}
+			return nil
+		}
 	}
 	innerStorage := k.defaultStore.InnerStorage()
 	stream, err := client.StoreElements(ctx)
@@ -195,6 +225,10 @@ func (k *keyValueService) HandleStoreElementsRequest(ctx context.Context, stream
 	if sendErr == nil {
 		sendErr = stream.Send(&spacesyncproto.StoreKeyValue{})
 	}
+	// a peer that may not write still gets everything it asked for: only its values are left out
+	if k.writeGate != nil && len(messagesToSave) > 0 && !k.writeGate.AllowPeerWrite(ctx, k.spaceId, syncdeps.WriteStoreElements) {
+		return sendErr
+	}
 	// Persist the peer's pushed values regardless of any send error above: they
 	// were already received and are independent of streaming our response.
 	if err = k.defaultStore.SetRaw(ctx, messagesToSave...); err != nil {
@@ -249,6 +283,11 @@ func (k *keyValueService) Init(a *app.App) (err error) {
 	aclList := a.MustComponent(syncacl.CName).(list.AclList)
 	spaceStorage := a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage)
 	syncService := a.MustComponent(sync.CName).(sync.SyncService)
+	if k.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
+		return err
+	}
+	k.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
+	k.reads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	k.storageId, err = storageIdFromSpace(k.spaceId)
 	if err != nil {
 		return err
@@ -298,4 +337,20 @@ func storageIdFromSpace(spaceId string) (storageId string, err error) {
 		return "", err
 	}
 	return cid, nil
+}
+
+// uncovered returns the ids of the rows of a peer that no deletion watermark of this side
+// covers. heads are those of the peer, in the order of ids; ids is filtered in place.
+func uncovered(watermarks interface{ WatermarkTs(key string) int64 }, ids, heads []string) []string {
+	kept := ids[:0]
+	for i, id := range ids {
+		// a row id is its key, a dash and the peer; its head is its timestamp
+		sep := strings.LastIndexByte(id, '-')
+		if sep >= 0 && i < len(heads) && len(heads[i]) == 8 &&
+			watermarks.WatermarkTs(id[:sep]) > int64(binary.BigEndian.Uint64([]byte(heads[i]))) {
+			continue
+		}
+		kept = append(kept, id)
+	}
+	return kept
 }

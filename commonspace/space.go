@@ -137,11 +137,12 @@ func (s *space) StoredIds() []string {
 	return s.headSync.ExternalIds()
 }
 
-// SyncHeads triggers an immediate head-sync (diff) round on demand, running the
-// same logic as the periodic loop and resetting the periodic timer. It blocks
-// until the round completes and returns its error verbatim. It is safe to call
-// concurrently with the periodic loop; if invoked before the space has been
-// initialised it is a no-op and returns nil.
+// SyncHeads triggers an immediate head-sync (diff) round on demand and resets
+// the periodic timer. Unlike a round of the periodic loop it compares the
+// objects with every peer that differs, also with one that is known to have
+// nothing to read. It blocks until the round completes and returns its error
+// verbatim. It is safe to call concurrently with the periodic loop; if invoked
+// before the space has been initialised it is a no-op and returns nil.
 func (s *space) SyncHeads(ctx context.Context) error {
 	if s.headSync == nil {
 		return nil

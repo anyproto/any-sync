@@ -276,6 +276,49 @@ func TestDiff_DiffBelowRoot(t *testing.T) {
 	})
 }
 
+func TestDiff_DiffBelowRootWithHeads(t *testing.T) {
+	ctx := context.Background()
+	local, remote := New(32, 256), New(32, 256)
+	for i := range 5000 {
+		el := Element{Id: fmt.Sprintf("id%d", i), Head: "h"}
+		local.Set(el)
+		switch {
+		case i%500 == 0:
+			// the remote has another head
+			el.Head = fmt.Sprintf("remote%d", i)
+		case i%700 == 1:
+			// the remote lacks the element
+			continue
+		}
+		remote.Set(el)
+	}
+	remote.Set(Element{Id: "new", Head: "h"})
+
+	wantNew, wantChanged, wantRemoved, err := local.DiffBelowRoot(ctx, remote)
+	require.NoError(t, err)
+	require.Len(t, wantChanged, 10)
+	requests := &rangeRequests{Remote: remote}
+	res, err := local.DiffBelowRootWithHeads(ctx, requests)
+	require.NoError(t, err)
+	require.Equal(t, wantNew, res.NewIds)
+	require.Equal(t, wantChanged, res.ChangedIds)
+	require.Equal(t, wantRemoved, res.RemovedIds)
+	require.False(t, requests.root, "the root was requested")
+	require.Len(t, res.RemoteHeads, len(res.ChangedIds))
+	for i, id := range res.ChangedIds {
+		el, err := remote.Element(id)
+		require.NoError(t, err)
+		require.Equal(t, el.Head, res.RemoteHeads[i], id)
+	}
+
+	t.Run("context cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := local.DiffBelowRootWithHeads(ctx, remote)
+		require.ErrorIs(t, err, context.Canceled)
+	})
+}
+
 // rangeRequests records what a diff asks the remote for
 type rangeRequests struct {
 	Remote

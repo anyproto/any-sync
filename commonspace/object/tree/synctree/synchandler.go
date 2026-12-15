@@ -27,6 +27,7 @@ var (
 type syncHandler struct {
 	tree       SyncTree
 	syncClient SyncClient
+	refusals   refusals
 	spaceId    string
 }
 
@@ -77,6 +78,9 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 	if len(contentUpdate.Changes) == 0 {
 		if s.hasHeads(s.tree, contentUpdate.Heads) {
 			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, true)
+			if s.refusals.noted(peerId) {
+				s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
+			}
 			return nil, nil
 		}
 		statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, false)
@@ -91,6 +95,13 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 	res, err := s.tree.AddRawChangesFromPeer(ctx, peerId, rawChangesPayload)
 	if err != nil {
 		return nil, err
+	}
+	if s.refusals.refuses(peerId) && s.hasHeads(s.tree, contentUpdate.Heads) {
+		// the peer has nothing more to give and would refuse what this side has
+		if s.refusals.reads != nil {
+			s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
+		}
+		return nil, nil
 	}
 	if !slice.UnsortedEquals(res.Heads, contentUpdate.Heads) {
 		objectRequest, err = s.syncClient.CreateFullSyncRequest(peerId, s.tree)
@@ -213,22 +224,32 @@ func (s *syncHandler) HandleResponse(ctx context.Context, peerId, objectId strin
 	if !ok {
 		return ErrUnexpectedResponseType
 	}
-	if len(rsp.Changes) == 0 {
+	// reads tells that what the tree has read from the peer is noted
+	reads := s.refusals.noted(peerId)
+	if len(rsp.Changes) == 0 && !reads {
 		return nil
 	}
 	s.tree.Lock()
 	defer s.tree.Unlock()
-	rawChangesPayload := objecttree.RawChangesPayload{
-		NewHeads:     rsp.Heads,
-		RawChanges:   rsp.Changes,
-		SnapshotPath: rsp.SnapshotPath,
+	if len(rsp.Changes) != 0 {
+		rawChangesPayload := objecttree.RawChangesPayload{
+			NewHeads:     rsp.Heads,
+			RawChanges:   rsp.Changes,
+			SnapshotPath: rsp.SnapshotPath,
+		}
+		if _, err := s.tree.AddRawChangesFromPeer(ctx, peerId, rawChangesPayload); err != nil {
+			return err
+		}
 	}
-	_, err := s.tree.AddRawChangesFromPeer(ctx, peerId, rawChangesPayload)
-	return err
+	// the heads of a peer that is behind may lie below the snapshot the tree is loaded from
+	if reads && len(rsp.Heads) != 0 && s.hasChanges(ctx, rsp.Heads) {
+		s.refusals.peerHeads(peerId, s.tree, rsp.Heads)
+	}
+	return nil
 }
 
 func (s *syncHandler) ResponseCollector() syncdeps.ResponseCollector {
-	return newResponseCollector(s)
+	return newResponseCollector(s, s.spaceId, s.tree.Id())
 }
 
 func (s *syncHandler) hasHeads(ot objecttree.ObjectTree, heads []string) bool {
@@ -257,4 +278,34 @@ func (s *syncHandler) hasChanges(ctx context.Context, ids []string) bool {
 		}
 	}
 	return true
+}
+
+// refusals tell a tree which peers would refuse the changes of this account, and keep
+// what the tree has read from them.
+type refusals struct {
+	// gate is nil where every peer takes every change
+	gate syncdeps.PushGate
+	// reads is nil where nobody asks what was read
+	reads   syncdeps.PeerReads
+	spaceId string
+}
+
+// refuses reports whether the peer would refuse the changes of this account.
+func (r refusals) refuses(peerId string) bool {
+	return r.gate != nil && !r.gate.AllowPush(peerId, r.spaceId)
+}
+
+// noted reports whether what the tree has read from the peer is kept.
+func (r refusals) noted(peerId string) bool {
+	return r.reads != nil && r.refuses(peerId)
+}
+
+// peerHeads notes that the peer has the tree at heads and the tree has them all. A tree
+// at the heads of the peer does not differ: it is noted only while head sync waits for
+// it to be read. The peer is a noted one.
+func (r refusals) peerHeads(peerId string, tree objecttree.ObjectTree, heads []string) {
+	if slice.UnsortedEquals(tree.Heads(), heads) && r.reads.ReadStarted(peerId, tree.Id()) == "" {
+		return
+	}
+	r.reads.PeerHeads(peerId, tree.Id(), heads)
 }

@@ -3,17 +3,39 @@ package handshake
 import (
 	"context"
 	"net"
+	"slices"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/exp/slices"
-
 	"github.com/anyproto/any-sync/net/secureservice/handshake/handshakeproto"
+)
+
+const (
+	// MaxProtoHeaders is the most headers one proto handshake carries.
+	MaxProtoHeaders = 16
+	// MaxProtoHeadersSize is the most bytes the keys and values of one proto handshake take.
+	MaxProtoHeadersSize = 8 * 1024
 )
 
 type ProtoChecker struct {
 	AllowedProtoTypes  []handshakeproto.ProtoType
 	SupportedEncodings []handshakeproto.Encoding
+	// OnHeaders gets the headers the remote sent and owns them. It runs before the reply
+	// is written, so they are in place when the remote learns the handshake went through.
+	OnHeaders func(headers map[string][]byte)
+}
+
+// HeadersFit reports whether one proto handshake can carry the headers.
+// The receiver drops a set that does not fit and goes on with the handshake.
+func HeadersFit(headers map[string][]byte) bool {
+	if len(headers) > MaxProtoHeaders {
+		return false
+	}
+	var size int
+	for k, v := range headers {
+		size += len(k) + len(v)
+	}
+	return size <= MaxProtoHeadersSize
 }
 
 // OutgoingProtoHandshake negotiates the sub-connection protocol. On an I/O
@@ -169,6 +191,14 @@ func incomingProtoHandshake(h *handshake, conn net.Conn, pt ProtoChecker) (proto
 		return
 	}
 
+	if headers := msg.proto.Headers; len(headers) > 0 {
+		// unmarshalling allocates the map and its values, so they leave the pooled message as they are
+		msg.proto.Headers = nil
+		if pt.OnHeaders != nil && HeadersFit(headers) {
+			pt.OnHeaders(headers)
+		}
+	}
+
 	// write ack for old clients without encodings support
 	if len(msg.proto.Encodings) == 0 {
 		if err = h.writeAck(handshakeproto.Error_Null); err != nil {
@@ -204,11 +234,11 @@ func chooseEncoding(remoteEncodings, localEncodings []handshakeproto.Encoding) (
 	return noEncodings
 }
 
+// copyProto copies what the caller of a handshake needs out of the pooled message.
+// Headers are not part of it: they leave through ProtoChecker.OnHeaders.
 func copyProto(proto *handshakeproto.Proto) *handshakeproto.Proto {
-	res := &handshakeproto.Proto{
+	return &handshakeproto.Proto{
 		Proto:     proto.Proto,
-		Encodings: make([]handshakeproto.Encoding, len(proto.Encodings)),
+		Encodings: slices.Clone(proto.Encodings),
 	}
-	copy(res.Encodings, proto.Encodings)
-	return res
 }

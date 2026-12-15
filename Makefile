@@ -6,6 +6,8 @@ all:
 	@set -e;
 	@git config core.hooksPath .githooks;
 
+comma := ,
+
 PROTOC=protoc
 PROTOC_GEN_GO=deps/protoc-gen-go
 PROTOC_GEN_DRPC=deps/protoc-gen-go-drpc
@@ -28,6 +30,7 @@ define generate_drpc
 		--go_opt=$(1) \
 		--go-vtproto_out=:. --plugin protoc-gen-go-vtproto=$(PROTOC_GEN_VTPROTO) \
 		--go-vtproto_opt=features=marshal+unmarshal+size \
+		--go-vtproto_opt=$(1) \
 		--go-drpc_out=protolib=github.com/planetscale/vtprotobuf/codec/drpc:. $(wildcard $(2)/*.proto)
 endef
 
@@ -39,11 +42,14 @@ proto:
 	@$(eval P_CRYPTO_PATH_PB := util/crypto/cryptoproto)
 	@$(eval P_ACL_RECORDS := M$(P_ACL_RECORDS_PATH_PB)/protos/aclrecord.proto=github.com/anyproto/any-sync/$(P_ACL_RECORDS_PATH_PB))
 	@$(eval P_TREE_CHANGES := M$(P_TREE_CHANGES_PATH_PB)/protos/treechange.proto=github.com/anyproto/any-sync/$(P_TREE_CHANGES_PATH_PB))
+	@$(eval P_AUTH_PATH_PB := auth/authproto)
+	@$(eval P_AUTH := M$(P_AUTH_PATH_PB)/protos/auth.proto=github.com/anyproto/any-sync/$(P_AUTH_PATH_PB))
 
 	$(call generate_proto,$(P_ACL_RECORDS_PATH_PB)/protos)
 	$(call generate_proto,$(P_TREE_CHANGES_PATH_PB)/protos)
 	$(call generate_proto,$(P_CRYPTO_PATH_PB)/protos)
-	$(eval PKGMAP := $$(P_TREE_CHANGES)$(comma)$$(P_ACL_RECORDS))
+	$(eval PKGMAP := $$(P_TREE_CHANGES)$(comma)$$(P_ACL_RECORDS)$(comma)$$(P_AUTH))
+	$(call generate_drpc,,$(P_AUTH_PATH_PB)/protos)
 	$(call generate_drpc,$(PKGMAP),commonspace/spacesyncproto/protos)
 	$(call generate_drpc,$(PKGMAP),commonspace/clientspaceproto/protos)
 	$(call generate_drpc,$(PKGMAP),commonfile/fileproto/protos)
@@ -65,7 +71,8 @@ proto:
 
 deps:
 	go mod download
-	go build -o deps storj.io/drpc/cmd/protoc-gen-go-drpc
+	@# pinned: a newer generator calls MarshalAppend, which the vtprotobuf codec does not have
+	GOBIN=$(CURDIR)/deps go install storj.io/drpc/cmd/protoc-gen-go-drpc@v1.0.0
 	go build -o deps google.golang.org/protobuf/cmd/protoc-gen-go
 	go build -o deps github.com/planetscale/vtprotobuf/cmd/protoc-gen-go-vtproto
 	go build -o deps go.uber.org/mock/mockgen

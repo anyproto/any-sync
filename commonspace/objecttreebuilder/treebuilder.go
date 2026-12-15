@@ -23,6 +23,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/sync"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
 	"github.com/anyproto/any-sync/nodeconf"
 )
@@ -73,6 +74,10 @@ type treeBuilder struct {
 	spaceStorage    spacestorage.SpaceStorage
 	syncStatus      syncstatus.StatusUpdater
 	syncService     sync.SyncService
+	// pushGate is nil where every peer takes every write
+	pushGate syncdeps.PushGate
+	// peerReads is nil where nobody asks what was read from a peer that refuses
+	peerReads syncdeps.PeerReads
 
 	log       logger.CtxLogger
 	builder   objecttree.BuildObjectTreeFunc
@@ -129,6 +134,8 @@ func (t *treeBuilder) Init(a *app.App) (err error) {
 	t.peerManager = a.MustComponent(peermanager.CName).(peermanager.PeerManager)
 	t.log = log.With(zap.String("spaceId", t.spaceId))
 	t.syncClient = synctree.NewSyncClient(t.spaceId, t.syncService)
+	t.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
+	t.peerReads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	return nil
 }
 
@@ -160,6 +167,8 @@ func (t *treeBuilder) BuildTree(ctx context.Context, id string, opts BuildTreeOp
 		BuildObjectTree:    treeBuilder,
 		ValidateObjectTree: opts.TreeValidator,
 		StatsCollector:     t.treeStats,
+		PushGate:           t.pushGate,
+		PeerReads:          t.peerReads,
 		Probe:              opts.Probe,
 	}
 	t.treesUsed.Add(1)
@@ -260,6 +269,8 @@ func (t *treeBuilder) PutTree(ctx context.Context, payload treestorage.TreeStora
 		SyncStatus:      t.syncStatus,
 		PeerGetter:      t.peerManager,
 		BuildObjectTree: t.builder,
+		PushGate:        t.pushGate,
+		PeerReads:       t.peerReads,
 	}
 	ot, err = synctree.PutSyncTree(ctx, payload, deps)
 	if err != nil {

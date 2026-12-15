@@ -63,11 +63,18 @@ func (r *fullResponseCollector) NewResponse() syncdeps.Response {
 }
 
 type responseCollector struct {
-	handler syncdeps.ObjectSyncHandler
+	handler  syncdeps.ObjectSyncHandler
+	spaceId  string
+	objectId string
 }
 
-func newResponseCollector(handler syncdeps.ObjectSyncHandler) *responseCollector {
-	return &responseCollector{handler: handler}
+func newResponseCollector(handler syncdeps.ObjectSyncHandler, spaceId, objectId string) *responseCollector {
+	return &responseCollector{handler: handler, spaceId: spaceId, objectId: objectId}
+}
+
+// HeadsRequest returns the request for the heads the peer has of the tree.
+func (r *responseCollector) HeadsRequest(peerId string) syncdeps.Request {
+	return NewProbeRequest(peerId, r.spaceId, r.objectId)
 }
 
 func (r *responseCollector) CollectResponse(ctx context.Context, peerId, objectId string, resp syncdeps.Response) error {

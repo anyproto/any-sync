@@ -37,6 +37,7 @@ const (
 	ErrCodes_InvalidRequest    ErrCodes = 2   // malformed: empty spaceId, empty items, bad rootCid bytes
 	ErrCodes_QuerySizeExceeded ErrCodes = 3   // batch too large (too many items in one request)
 	ErrCodes_NotResponsible    ErrCodes = 4   // retryable routing signal: this node is not in the space's chash pair
+	ErrCodes_WriteGrantDenied  ErrCodes = 5   // the account holds no grant that covers the write
 	ErrCodes_ErrorOffset       ErrCodes = 800 // rpcerr.ErrGroup base for v2 (constant, never an error)
 )
 
@@ -48,6 +49,7 @@ var (
 		2:   "InvalidRequest",
 		3:   "QuerySizeExceeded",
 		4:   "NotResponsible",
+		5:   "WriteGrantDenied",
 		800: "ErrorOffset",
 	}
 	ErrCodes_value = map[string]int32{
@@ -56,6 +58,7 @@ var (
 		"InvalidRequest":    2,
 		"QuerySizeExceeded": 3,
 		"NotResponsible":    4,
+		"WriteGrantDenied":  5,
 		"ErrorOffset":       800,
 	}
 )
@@ -1316,14 +1319,15 @@ const file_commonfile_fileproto_fileprotov2_protos_filev2_proto_rawDesc = "" +
 	"\x11accountUsageBytes\x18\a \x01(\x04R\x11accountUsageBytes\"\r\n" +
 	"\vInfoRequest\"<\n" +
 	"\fInfoResponse\x12,\n" +
-	"\x11publicReadBaseUrl\x18\x01 \x01(\tR\x11publicReadBaseUrl*z\n" +
+	"\x11publicReadBaseUrl\x18\x01 \x01(\tR\x11publicReadBaseUrl*\x90\x01\n" +
 	"\bErrCodes\x12\x0e\n" +
 	"\n" +
 	"Unexpected\x10\x00\x12\r\n" +
 	"\tForbidden\x10\x01\x12\x12\n" +
 	"\x0eInvalidRequest\x10\x02\x12\x15\n" +
 	"\x11QuerySizeExceeded\x10\x03\x12\x12\n" +
-	"\x0eNotResponsible\x10\x04\x12\x10\n" +
+	"\x0eNotResponsible\x10\x04\x12\x14\n" +
+	"\x10WriteGrantDenied\x10\x05\x12\x10\n" +
 	"\vErrorOffset\x10\xa0\x06*\x8d\x01\n" +
 	"\aErrCode\x12\x06\n" +
 	"\x02Ok\x10\x00\x12\x11\n" +

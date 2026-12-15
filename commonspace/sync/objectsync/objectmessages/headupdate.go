@@ -24,6 +24,8 @@ func NewMessage() *spacesyncproto.ObjectSyncMessage {
 	objMsg.ReplyId = ""
 	objMsg.RequestId = ""
 	objMsg.Payload = objMsg.Payload[:0]
+	// a head update that read the notice keeps it; the next message starts without one
+	objMsg.WriteDenied = nil
 	return objMsg
 }
 
@@ -56,11 +58,18 @@ type ObjectMeta struct {
 }
 
 type HeadUpdate struct {
-	Meta       ObjectMeta
-	Bytes      []byte
-	Update     InnerHeadUpdate
-	objectType spacesyncproto.ObjectType
-	msg        *spacesyncproto.ObjectSyncMessage
+	Meta        ObjectMeta
+	Bytes       []byte
+	Update      InnerHeadUpdate
+	msg         *spacesyncproto.ObjectSyncMessage
+	writeDenied *spacesyncproto.WriteDenied
+	objectType  spacesyncproto.ObjectType
+}
+
+// WriteDenied returns the notice of a node that dropped writes of the receiving account;
+// nil for every other message. A notice has no space id and no payload: its space is in the notice.
+func (h *HeadUpdate) WriteDenied() *spacesyncproto.WriteDenied {
+	return h.writeDenied
 }
 
 func (h *HeadUpdate) MsgSize() uint64 {
@@ -90,6 +99,7 @@ func (h *HeadUpdate) SetProtoMessage(message protobuf.Message) error {
 		return fmt.Errorf("unexpected message type: %T", message)
 	}
 	h.msg = msg
+	h.writeDenied = msg.WriteDenied
 	h.Bytes = msg.GetPayload()
 	h.Meta.SpaceId = msg.SpaceId
 	h.Meta.ObjectId = msg.ObjectId
@@ -131,10 +141,11 @@ func (h *HeadUpdate) ObjectId() string {
 
 func (h *HeadUpdate) Copy() drpc.Message {
 	return &HeadUpdate{
-		Meta:       h.Meta,
-		Bytes:      h.Bytes,
-		Update:     h.Update,
-		msg:        h.msg,
-		objectType: h.objectType,
+		Meta:        h.Meta,
+		Bytes:       h.Bytes,
+		Update:      h.Update,
+		msg:         h.msg,
+		writeDenied: h.writeDenied,
+		objectType:  h.objectType,
 	}
 }

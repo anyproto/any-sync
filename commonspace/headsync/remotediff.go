@@ -17,7 +17,7 @@ type Client interface {
 type RemoteDiff interface {
 	ldiff.Remote
 	// DiffTypeCheck asks the remote for its total hash and compares it with the local diff
-	DiffTypeCheck(ctx context.Context, diff ldiff.Diff) (needsSync bool, err error)
+	DiffTypeCheck(ctx context.Context, diff ldiff.Diff) (remoteHash []byte, needsSync bool, err error)
 }
 
 func NewRemoteDiff(spaceId string, client Client) RemoteDiff {
@@ -72,7 +72,7 @@ func (r *remote) Ranges(ctx context.Context, ranges []ldiff.Range, resBuf []ldif
 	return
 }
 
-func (r *remote) DiffTypeCheck(ctx context.Context, diff ldiff.Diff) (needsSync bool, err error) {
+func (r *remote) DiffTypeCheck(ctx context.Context, diff ldiff.Diff) (remoteHash []byte, needsSync bool, err error) {
 	req := &spacesyncproto.HeadSyncRequest{
 		SpaceId:  r.spaceId,
 		DiffType: spacesyncproto.DiffType_V3,
@@ -83,16 +83,17 @@ func (r *remote) DiffTypeCheck(ctx context.Context, diff ldiff.Diff) (needsSync 
 		return
 	}
 	if resp.DiffType != spacesyncproto.DiffType_V3 {
-		return false, spacesyncproto.ErrUnexpected
+		return nil, false, spacesyncproto.ErrUnexpected
 	}
 	hashB, err := hex.DecodeString(diff.Hash())
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	if len(resp.Results) != 0 && bytes.Equal(hashB, resp.Results[0].Hash) {
-		return false, nil
+	if len(resp.Results) == 0 {
+		return nil, true, nil
 	}
-	return true, nil
+	remoteHash = resp.Results[0].Hash
+	return remoteHash, !bytes.Equal(hashB, remoteHash), nil
 }
 
 func HandleRangeRequest(ctx context.Context, d ldiff.Diff, req *spacesyncproto.HeadSyncRequest) (resp *spacesyncproto.HeadSyncResponse, err error) {

@@ -12,6 +12,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/metric"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -41,6 +42,8 @@ type syncService struct {
 	peerManager  peermanager.PeerManager
 	nodeConf     nodeconf.NodeConf
 	handler      syncdeps.SyncHandler
+	// writeGate is nil where every peer may write
+	writeGate    syncdeps.WriteGate
 	spaceId      string
 	metric       *syncMetric
 	commonMetric metric.Metric
@@ -69,6 +72,9 @@ func (s *syncService) Init(a *app.App) (err error) {
 	s.metric = &syncMetric{}
 	s.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
 	s.handler = a.MustComponent(syncdeps.CName).(syncdeps.SyncHandler)
+	if s.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
+		return err
+	}
 	s.receiveQueue = multiqueue.New[msgCtx](s.handleIncomingMessage, s.metric, syncdeps.MsgTypeIncoming, 100)
 	s.peerManager = a.MustComponent(peermanager.CName).(peermanager.PeerManager)
 	s.commonMetric, _ = a.Component(metric.CName).(metric.Metric)
@@ -116,6 +122,14 @@ func (s *syncService) HandleMessage(ctx context.Context, msg drpc.Message) error
 	idMsg, ok := msg.(syncdeps.Message)
 	if !ok {
 		return ErrUnexpectedMessage
+	}
+	// asked before the update is queued: a refused one starts no queue for its object
+	if s.writeGate != nil && !s.writeGate.AllowPeerWrite(ctx, s.spaceId, syncdeps.WriteHeadUpdate) {
+		// the handlers free the update they are given; a dropped one is freed here
+		if update, ok := msg.(*objectmessages.HeadUpdate); ok {
+			objectmessages.FreeHeadUpdate(update)
+		}
+		return nil
 	}
 	objectId := idMsg.ObjectId()
 	err := s.receiveQueue.Add(ctx, objectId, msgCtx{

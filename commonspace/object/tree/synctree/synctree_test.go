@@ -20,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus/mock_syncstatus"
 )
 
@@ -149,6 +150,32 @@ func Test_BuildSyncTree(t *testing.T) {
 		res, err := BuildSyncTreeOrGetRemote(ctx, "id", fx.deps)
 		require.NoError(t, err)
 		require.NotNil(t, res)
+	})
+	t.Run("the handler of the tree has the push gate and the reads of the deps", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish()
+		newTreeGetter = func(deps BuildDeps, treeId string) treeGetter {
+			return testTreeGetter{treeStorage: nil, peerId: ""}
+		}
+		gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
+		reads := mock_syncdeps.NewMockPeerReads(fx.ctrl)
+		fx.deps.PushGate = gate
+		fx.deps.PeerReads = reads
+		fx.deps.SpaceId = "spaceId"
+		fx.objTree.EXPECT().Heads().AnyTimes().Return([]string{"headId"})
+		fx.objTree.EXPECT().Id().AnyTimes().Return("id")
+		fx.objTree.EXPECT().IsDerived().AnyTimes().Return(false)
+		fx.listener.EXPECT().Rebuild(gomock.Any())
+		res, err := BuildSyncTreeOrGetRemote(ctx, "id", fx.deps)
+		require.NoError(t, err)
+		handler, ok := res.(*syncTree).ObjectSyncHandler.(*syncHandler)
+		require.True(t, ok)
+		require.Equal(t, &syncHandler{
+			tree:       res,
+			syncClient: fx.syncClient,
+			refusals:   refusals{gate: gate, reads: reads, spaceId: "spaceId"},
+			spaceId:    "spaceId",
+		}, handler)
 	})
 }
 

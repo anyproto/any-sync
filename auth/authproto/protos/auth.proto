@@ -1,0 +1,95 @@
+syntax = "proto3";
+package anySyncAuth;
+
+option go_package = "auth/authproto";
+
+service Auth {
+    // CheckAuth reports how the node sees the caller's sync receipt for an action. It is no write;
+    // the node takes the receipt of the connection into what it knows of the account
+    rpc CheckAuth(CheckAuthRequest) returns (CheckAuthResponse);
+}
+
+enum ErrCodes {
+    Unexpected = 0;
+    // GrantRequired - the account holds no grant that covers the write
+    GrantRequired = 1;
+    // ErrorOffset - error-code band for this proto package; see docs/rpc-error-offsets.md
+    ErrorOffset = 1400;
+}
+
+// TokenStatus is the state of the sync receipts a node holds for the account of a connection
+enum TokenStatus {
+    // TokenMissing - the node holds no receipt for the account
+    TokenMissing = 0;
+    // TokenValid - the receipt is verified and unexpired
+    TokenValid = 1;
+    // TokenExpired - the lifetime of the receipt is over
+    TokenExpired = 2;
+    // TokenInvalid - bad signature, wrong network, wrong account or a lifetime out of bounds
+    TokenInvalid = 3;
+    // PeerExempt - the caller is a peer of the network configuration
+    PeerExempt = 4;
+}
+
+// Permission is one right a grant gives. Unknown values never match
+enum Permission {
+    PermUnspecified = 0;
+    // SyncWrite - content writes to sync nodes and the coordinator
+    SyncWrite = 1;
+    // FileWrite - uploads to file nodes of both generations
+    FileWrite = 2;
+}
+
+message CheckAuthRequest {
+    Permission perm = 1;
+    // spaceId is the space of the action; empty asks about a grant for all spaces
+    string spaceId = 2;
+}
+
+message CheckAuthResponse {
+    // enforced tells whether the node denies a write that is not allowed
+    bool enforced = 1;
+    TokenStatus status = 2;
+    // allowed tells whether a grant or an exemption covers the action, whatever enforced is
+    bool allowed = 3;
+    // validUntil is the end of the latest grant that covers the action, in unix seconds; 0 if none
+    uint64 validUntil = 4;
+}
+
+// SignedReceipt is what a client stores and forwards as is
+message SignedReceipt {
+    // payload is a marshalled ReceiptPayload
+    bytes payload = 1;
+    // signature is made by the network key over "\x00any-sync-receipt-v1\x00" + payload
+    bytes signature = 2;
+}
+
+// ReceiptPayload is a snapshot of the grants of one account
+message ReceiptPayload {
+    uint32 version = 1;
+    string networkId = 2;
+    // accountIdentity is the marshalled public key of the account
+    bytes accountIdentity = 3;
+    // issuedAt is the coordinator time of signing, in unix seconds
+    uint64 issuedAt = 4;
+    // validUntil ends the receipt and every grant in it, in unix seconds, exclusive
+    uint64 validUntil = 5;
+    repeated Grant grants = 6;
+}
+
+// Grant gives permissions in a scope until validUntil
+message Grant {
+    repeated Permission perms = 1;
+    // validUntil is in unix seconds, exclusive
+    uint64 validUntil = 2;
+    // scope of an unknown kind makes the whole grant match nothing
+    oneof scope {
+        bool allSpaces = 3;
+        SpaceList spaces = 4;
+    }
+    reserved 5;
+}
+
+message SpaceList {
+    repeated string spaceIds = 1;
+}
