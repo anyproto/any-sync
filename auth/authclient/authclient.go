@@ -348,16 +348,16 @@ func (c *client) Refresh() {
 }
 
 func (c *client) ExpectGrants() {
+	now := c.now()
+	c.mu.Lock()
+	// load stores the state under the lock
 	snap := c.snap.Load()
 	if snap == nil {
 		// the wait begins when the saved state is loaded
-		c.mu.Lock()
 		c.expectEarly = true
 		c.mu.Unlock()
 		return
 	}
-	now := c.now()
-	c.mu.Lock()
 	c.plan.expectSince = now
 	c.plan.expectRights = snap.receipt.rights(now)
 	c.plan.force = true
@@ -651,12 +651,11 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 func (c *client) noteLost(now time.Time, held, rc *receipt) {
 	given := rc.rights(now)
 	maps.DeleteFunc(c.plan.lost, func(right string, _ struct{}) bool {
-		_, ok := given[right]
-		return ok
+		return gives(given, right)
 	})
 	var dropped bool
 	for right := range held.rights(now.Add(staleWindow)) {
-		if _, ok := given[right]; ok {
+		if gives(given, right) {
 			continue
 		}
 		if c.plan.lost == nil {

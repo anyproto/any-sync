@@ -1284,6 +1284,26 @@ func TestClient_DroppedRight(t *testing.T) {
 			assert.True(t, fx.canSync(testSpace), name)
 		}
 	})
+	t.Run("a right for a space that becomes one for all spaces is not dropped", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fx.grant(t, true, inSpaces(lasting, syncWrite, testSpace))
+		fx.stepAfter(0)
+		require.True(t, fx.canSync(testSpace))
+		fx.clock.add(time.Hour)
+
+		fx.grant(t, true, allSpaces(lasting, syncWrite))
+		fx.Refresh()
+		assert.Equal(t, 12*time.Hour, fx.stepAfter(0), "the schedule of the receipt")
+		fx.mu.Lock()
+		assert.Empty(t, fx.plan.lost)
+		assert.True(t, fx.plan.lostSince.IsZero())
+		fx.mu.Unlock()
+
+		// the other way a right is lost
+		fx.grant(t, true, inSpaces(lasting, syncWrite, "otherSpace"))
+		fx.Refresh()
+		assert.Equal(t, expectFast, fx.stepAfter(0))
+	})
 	t.Run("slower after two minutes, no more after fifteen", func(t *testing.T) {
 		fx := granted(t, lasting)
 		fx.grant(t, true)

@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/anyproto/any-sync/auth/authproto"
@@ -171,6 +172,16 @@ func (r *receipt) rights(local time.Time) map[string]struct{} {
 		}
 	}
 	return res
+}
+
+// gives reports whether the rights hold the right, as it is or for all spaces.
+func gives(rights map[string]struct{}, right string) bool {
+	if _, ok := rights[right]; ok {
+		return true
+	}
+	perm, _, _ := strings.Cut(right, "/")
+	_, ok := rights[perm+"/*"]
+	return ok
 }
 
 // sameReceipt reports whether the two are the same bytes, or both none.
