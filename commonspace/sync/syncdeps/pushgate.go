@@ -11,7 +11,9 @@ const CNamePushGate = "common.sync.pushgate"
 // are still read, and the connection and the stream stay as they are. A tree does not
 // ask such a peer only to be asked back, and where the tree syncer of the space is a
 // treesyncer.GatedSyncer a periodic head sync round compares the objects with the peer
-// only while it may have something to read.
+// only while it may have something to read. The head update of a local change goes out
+// through the PeerManager of the space, which is not asked here: it leaves out the peers
+// AllowPush refuses.
 type PushGate interface {
 	app.Component
 	// AllowPush reports whether the peer would take a write of this account to the space.
