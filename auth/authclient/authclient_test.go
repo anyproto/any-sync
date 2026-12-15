@@ -154,7 +154,9 @@ type fakePool struct {
 	picks map[string]int
 	// onPick runs on every pick, outside the lock
 	onPick func()
-	mu     sync.Mutex
+	// pickLimit is the time the last pick was given
+	pickLimit time.Duration
+	mu        sync.Mutex
 }
 
 func (p *fakePool) Init(*app.App) error         { return nil }
@@ -162,8 +164,12 @@ func (p *fakePool) Name() string                { return pool.CName }
 func (p *fakePool) Run(context.Context) error   { return nil }
 func (p *fakePool) Close(context.Context) error { return nil }
 
-func (p *fakePool) Pick(_ context.Context, id string) (peer.Peer, error) {
+func (p *fakePool) Pick(ctx context.Context, id string) (peer.Peer, error) {
 	p.mu.Lock()
+	p.pickLimit = 0
+	if deadline, ok := ctx.Deadline(); ok {
+		p.pickLimit = time.Until(deadline)
+	}
 	if p.picks == nil {
 		p.picks = map[string]int{}
 	}
@@ -1293,6 +1299,33 @@ func TestClient_DroppedRight(t *testing.T) {
 		assert.Equal(t, 13, countOf(paces, expectSlow), "every minute up to 15 minutes")
 		assert.Equal(t, defaultRetryAfter, paces[len(paces)-1], "then the schedule of the receipt")
 		assert.False(t, fx.canSync(testSpace))
+	})
+	t.Run("replicas that disagree for long are not asked without end", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		// answer makes the coordinator answer with a receipt of ten minutes, renewed after five
+		answer := func(spaceId string) {
+			now := fx.clock.Now()
+			raw := fx.issue(t, now, now.Add(10*time.Minute), inSpaces(lasting, syncWrite, spaceId))
+			fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: raw, Enforced: true}, nil)
+		}
+		answer("x")
+		fx.stepAfter(0)
+		fetches := func(during time.Duration) int {
+			before, end := fx.source.called(), fx.clock.Now().Add(during)
+			for next := time.Duration(0); !fx.clock.Now().Add(next).After(end); {
+				// every answer drops the right the last one gave
+				answer([]string{"x", "y"}[fx.source.called()%2])
+				next = fx.stepAfter(next)
+			}
+			fx.clock.set(end)
+			return fx.source.called() - before
+		}
+		first := fetches(lostPause)
+		assert.Greater(t, first, 25, "one wait")
+		assert.Less(t, first, 50, "that ends after fifteen minutes")
+		later := fetches(5 * lostPause)
+		assert.Greater(t, later, 100, "a wait begins again")
+		assert.Less(t, later, 5*50, "an hour after the last one began at the earliest")
 	})
 	t.Run("a right about to end is not waited for", func(t *testing.T) {
 		// an hour has passed: the grant has less left than the clocks of the replicas differ

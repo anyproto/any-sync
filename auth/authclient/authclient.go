@@ -175,10 +175,10 @@ type plan struct {
 	expectSince time.Time
 	// expectRights is the rights the receipt gave when the wait began and still gives
 	expectRights map[string]struct{}
-	// lostSince is when an answer last dropped a right the receipt held still gave, zero
-	// when every such right is back or the wait for it is over
+	// lostSince is when the last wait for a right an answer has dropped began: the
+	// receipt held still gave that right
 	lostSince time.Time
-	// lost is those rights
+	// lost is the rights waited for, none when the wait is over
 	lost map[string]struct{}
 	// endAt is when the next grant, or the receipt, ends; zero when none does
 	endAt time.Time
@@ -635,13 +635,16 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 // noteLost keeps the rights an answer has dropped though the receipt held gave them for
 // longer than the clocks of the replicas differ: a replica that is behind signs what it
 // knew, and the next answers are asked for at the pace of a purchase. A right an answer
-// gives again is lost no more. The lock is held.
+// gives again is lost no more. Replicas that disagree for long drop a right with every
+// answer: a wait begins lostPause after the last one began at the earliest. The lock is
+// held.
 func (c *client) noteLost(now time.Time, held, rc *receipt) {
 	given := rc.rights(now)
 	maps.DeleteFunc(c.plan.lost, func(right string, _ struct{}) bool {
 		_, ok := given[right]
 		return ok
 	})
+	var dropped bool
 	for right := range held.rights(now.Add(staleWindow)) {
 		if _, ok := given[right]; ok {
 			continue
@@ -650,21 +653,21 @@ func (c *client) noteLost(now time.Time, held, rc *receipt) {
 			c.plan.lost = map[string]struct{}{}
 		}
 		c.plan.lost[right] = struct{}{}
-		c.plan.lostSince = now
+		dropped = true
 	}
-	if len(c.plan.lost) == 0 {
-		c.plan.lostSince = time.Time{}
+	if dropped && (c.plan.lostSince.IsZero() || now.Sub(c.plan.lostSince) >= lostPause) {
+		c.plan.lostSince = now
 	}
 }
 
 // lostPace returns the time to the next fetch while a dropped right may come back, and
 // whether the wait goes on. The lock is held.
 func (c *client) lostPace(now time.Time) (pace time.Duration, waits bool) {
-	if c.plan.lostSince.IsZero() {
+	if len(c.plan.lost) == 0 {
 		return 0, false
 	}
 	if pace, waits = expectAfter(now.Sub(c.plan.lostSince)); !waits {
-		c.plan.lostSince, c.plan.lost = time.Time{}, nil
+		c.plan.lost = nil
 	}
 	return pace, waits
 }

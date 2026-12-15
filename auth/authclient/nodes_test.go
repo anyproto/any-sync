@@ -203,6 +203,18 @@ func TestClient_WriteDenied(t *testing.T) {
 		assert.Greater(t, fx.stepAfter(0), time.Hour, "then the signal is dropped")
 		assert.True(t, fx.canSync(testSpace))
 	})
+	t.Run("the pool is given the time of a question", func(t *testing.T) {
+		fx := newNodeFixture(t)
+		newNode(t, fx, treePeer, fx.networkId, true)
+		fx.grant(t, true)
+		fx.stepAfter(0)
+		fx.WriteDenied(treePeer, syncWrite, testSpace)
+		fx.stepAfter(0)
+		fx.pool.mu.Lock()
+		defer fx.pool.mu.Unlock()
+		assert.Greater(t, fx.pool.pickLimit, checkTimeout/2)
+		assert.LessOrEqual(t, fx.pool.pickLimit, checkTimeout)
+	})
 	t.Run("a node without a connection has refused nothing", func(t *testing.T) {
 		fx := newNodeFixture(t)
 		fx.grant(t, false)

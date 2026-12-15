@@ -32,6 +32,9 @@ const (
 	expectFastWindow = 2 * time.Minute
 	expectSlow       = time.Minute
 	expectWindow     = 15 * time.Minute
+	// lostPause is the shortest time between the starts of two waits for a right an
+	// answer has dropped
+	lostPause = time.Hour
 
 	fetchTimeout = 30 * time.Second
 	// saveRetry is the pause before a save that failed is tried again
