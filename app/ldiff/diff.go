@@ -56,7 +56,16 @@ type Differing struct {
 
 type CompareDiff interface {
 	CompareDiff(ctx context.Context, dl Remote) (newIds, ourChangedIds, theirChangedIds, removedIds []string, err error)
+	// CompareDiffWithHeads is CompareDiff that also tells the head the remote has for every new id
+	CompareDiffWithHeads(ctx context.Context, dl Remote) (res Compared, err error)
 	Diff
+}
+
+// Compared is what CompareDiff finds.
+type Compared struct {
+	NewIds, OurChangedIds, TheirChangedIds, RemovedIds []string
+	// NewHeads are the heads the remote has for NewIds, in their order
+	NewHeads []string
 }
 
 // New creates precalculated Diff container
@@ -306,8 +315,9 @@ func (d *diff) Ranges(ctx context.Context, ranges []Range, resBuf []RangeResult)
 
 type diffCtx struct {
 	newIds, changedIds, theirChangedIds, removedIds []string
-	// remoteHeads are the heads the remote has for changedIds, collected when withHeads is set
-	remoteHeads []string
+	// remoteHeads are the heads the remote has for changedIds, newHeads for newIds;
+	// collected when withHeads is set
+	remoteHeads, newHeads []string
 
 	toSend, prepare []Range
 	myRes, otherRes []RangeResult
@@ -359,6 +369,21 @@ func (d *diff) CompareDiff(ctx context.Context, dl Remote) (newIds, ourChangedId
 		return
 	}
 	return dctx.newIds, dctx.changedIds, dctx.theirChangedIds, dctx.removedIds, nil
+}
+
+func (d *diff) CompareDiffWithHeads(ctx context.Context, dl Remote) (res Compared, err error) {
+	dctx := &diffCtx{compareFunc: d.compareElementsGreater, withHeads: true}
+	dctx.toSend = append(dctx.toSend, Range{From: 0, To: math.MaxUint64})
+	if err = d.walk(ctx, dl, dctx); err != nil {
+		return
+	}
+	return Compared{
+		NewIds:          dctx.newIds,
+		OurChangedIds:   dctx.changedIds,
+		TheirChangedIds: dctx.theirChangedIds,
+		RemovedIds:      dctx.removedIds,
+		NewHeads:        dctx.newHeads,
+	}, nil
 }
 
 // walk compares the ranges in dctx.toSend with the remote and descends until the differing elements are known
@@ -498,6 +523,9 @@ func (d *diff) compareElementsGreater(dctx *diffCtx, my, other []Element) {
 	for _, el := range other {
 		if has, _, _ := find(my, el); !has {
 			dctx.newIds = append(dctx.newIds, el.Id)
+			if dctx.withHeads {
+				dctx.newHeads = append(dctx.newHeads, el.Head)
+			}
 		}
 	}
 }

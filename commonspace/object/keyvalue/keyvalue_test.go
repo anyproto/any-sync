@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -386,6 +387,37 @@ func TestKeyValueService_PeerReads(t *testing.T) {
 		reads.EXPECT().ReadStarted(serverPeer.Id(), storeId).Return("mark")
 		reads.EXPECT().ReadDone(serverPeer.Id(), storeId, "mark")
 		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+	})
+	t.Run("rows of the peer under a deletion of this side are not asked for", func(t *testing.T) {
+		fxClient, fxServer, serverPeer := prepareFixtures(t)
+		fxClient.add(t, "read/sp1/a", []byte("va"))
+		fxServer.add(t, "read/sp1/d", []byte("vd"))
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		require.NoError(t, fxClient.defaultStore.DeletePrefix(ctx, "read/sp1/"))
+
+		// the peer refuses the deletion and keeps the rows
+		reads := noted(t, fxClient, serverPeer, false)
+		opened := fxServer.ts.opened.Load()
+		reads.EXPECT().ReadStarted(serverPeer.Id(), storeId).Return("mark")
+		reads.EXPECT().ReadDone(serverPeer.Id(), storeId, "mark")
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		assert.Equal(t, opened, fxServer.ts.opened.Load(), "no exchange is opened")
+		assert.Len(t, prefixIds(t, fxServer.defaultStore, "read/sp1/"), 2)
+
+		// a row the peer gets after the deletion is read, alone
+		fxServer.add(t, "read/sp1/e", []byte("ve"))
+		sent := func() []string {
+			fxServer.ts.mu.Lock()
+			defer fxServer.ts.mu.Unlock()
+			return slices.Clone(fxServer.ts.sent)
+		}
+		served := len(sent())
+		fxClient.pushGate.(*mock_syncdeps.MockPushGate).EXPECT().AllowPush(serverPeer.Id(), fxClient.spaceId).Return(false)
+		reads.EXPECT().ReadStarted(serverPeer.Id(), storeId).Return("mark")
+		require.NoError(t, fxClient.syncWithPeer(ctx, serverPeer))
+		assert.True(t, fxClient.check(t, "read/sp1/e", []byte("ve")))
+		require.Len(t, sent(), served+1)
+		assert.True(t, strings.HasPrefix(sent()[served], "read/sp1/e-"))
 	})
 	t.Run("a value of the peer that does not apply leaves the store unread", func(t *testing.T) {
 		fxClient, fxServer, serverPeer := prepareFixtures(t)
