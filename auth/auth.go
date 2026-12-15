@@ -82,7 +82,9 @@ type configGetter interface {
 // It reads the account and the receipt from the request context and asks nobody.
 type AuthService interface {
 	// IsAllow reports whether the write may go on. Without a grant it counts the write
-	// and, unless enforcement is on, still allows it.
+	// and, unless enforcement is on, still allows it. The grants of a receipt count for
+	// every connection of its account from the first IsAllow or Inspect on the
+	// connection that carries it: a connection that only reads brings none.
 	IsAllow(ctx context.Context, action Action) bool
 	// Inspect returns the verdict on the action without counting it.
 	Inspect(ctx context.Context, action Action) State

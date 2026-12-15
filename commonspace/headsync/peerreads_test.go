@@ -167,7 +167,7 @@ func TestPeerReads(t *testing.T) {
 
 	t.Run("of rounds at once the one that has started last counts", func(t *testing.T) {
 		r := newReads()
-		first, last := r.startRound(), r.startRound()
+		const first, last = 1, 2
 		assert.ElementsMatch(t, []string{"x", "y"}, ids(r.unread(peerId, last, map[string]string{"x": head1, "y": head2})))
 		// the first round has walked before the peer has changed y: y stays asked for
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, first, map[string]string{"x": head1})))
@@ -182,8 +182,7 @@ func TestPeerReads(t *testing.T) {
 
 	t.Run("a round counts while none that has started later has walked", func(t *testing.T) {
 		r := newReads()
-		first := r.startRound()
-		r.startRound()
+		const first = 1
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, first, map[string]string{"x": head1})))
 		r.compared(peerId, comparison{at: start, hashes: hashA, round: first, complete: true})
 		r.ReadDone(peerId, "x", r.ReadStarted(peerId, "x"))

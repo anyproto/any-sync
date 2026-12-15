@@ -516,6 +516,9 @@ func TestDiffSyncer_PushGate(t *testing.T) {
 
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 		assert.Equal(t, []treesyncer.GatedRound{{Existing: []string{"changed"}, Missing: []string{"new"}, Withheld: []string{"removed"}, OtherUnread: true}}, syncer.rounds)
+		// a round has its number with or without the reads of the space
+		require.Nil(t, fx.diffSyncer.reads)
+		assert.Equal(t, []uint64{1}, syncer.numbers)
 	})
 
 	t.Run("a tree syncer without the extension gets everything", func(t *testing.T) {

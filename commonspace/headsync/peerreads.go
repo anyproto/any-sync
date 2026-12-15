@@ -43,8 +43,6 @@ func NewPeerReads() syncdeps.PeerReads {
 type peerReads struct {
 	peers  map[string]*peerRead
 	period time.Duration
-	// rounds counts the rounds that have started
-	rounds uint64
 	mu     sync.Mutex
 }
 
@@ -119,14 +117,6 @@ func (r *peerReads) skip(peerId string, round uint64, hashes totalHashes, now ti
 	}
 	st.round = max(st.round, round)
 	return true
-}
-
-// startRound returns the number of a new round.
-func (r *peerReads) startRound() uint64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.rounds++
-	return r.rounds
 }
 
 // unread returns the objects that may hold something to read, out of those the round

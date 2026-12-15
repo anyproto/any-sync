@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
@@ -76,6 +77,8 @@ type diffSyncer struct {
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
 	reads *peerReads
+	// rounds counts the rounds that have started
+	rounds atomic.Uint64
 }
 
 func (d *diffSyncer) Init() {
@@ -186,9 +189,7 @@ func (d *diffSyncer) newRound(p peer.Peer, client spacesyncproto.DRPCSpaceSyncCl
 		round.gated, _ = d.treeSyncer.(treesyncer.GatedSyncer)
 		round.tracked = round.gated != nil && d.reads != nil
 	}
-	if d.reads != nil {
-		round.number = d.reads.startRound()
-	}
+	round.number = d.rounds.Add(1)
 	if round.tracked {
 		// a change on this side after this point brings the next comparison forward
 		round.localHash = d.diffManager.diff.Hash()

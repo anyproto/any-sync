@@ -31,5 +31,7 @@ type WriteGate interface {
 	// AllowPeerWrite reports whether the peer behind peerCtx may make the write op to the
 	// space. peerCtx is the context of the peer's connection: it carries the peer id, the
 	// account and the headers the peer has sent. It is called for every write, so it must be cheap.
+	// A head update is asked about when it arrives and applies after its wait in the
+	// queue of its object, without another call.
 	AllowPeerWrite(peerCtx context.Context, spaceId, op string) bool
 }
