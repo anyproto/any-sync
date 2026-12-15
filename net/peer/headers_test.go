@@ -353,6 +353,42 @@ func TestPeer_RequestsDoNotWaitForSlowHeaderDelivery(t *testing.T) {
 	assert.Equal(t, []string{"v1"}, remote.wait(t, 2), "one delivery for the two requests")
 }
 
+// Deliveries that follow one another hold a request back for headerWait in all.
+func TestPeer_RequestWaitsOnceForHeaderDeliveries(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	const wait = 400 * time.Millisecond
+	fx.headerWait = wait
+	idleConn(t, fx)
+
+	first := make(chan struct{})
+	remote.hold.Store(&first)
+	provider.set("v1")
+	last := make(chan chan struct{}, 1)
+	go func() {
+		// each delivery ends after a quarter of the wait, with newer headers pending
+		held := first
+		for _, next := range []string{"v2", "v3", "v4"} {
+			time.Sleep(wait / 4)
+			provider.set(next)
+			hold := make(chan struct{})
+			remote.hold.Store(&hold)
+			close(held)
+			held = hold
+		}
+		last <- held
+	}()
+	start := time.Now()
+	conn, err := fx.AcquireDrpcConn(ctx)
+	took := time.Since(start)
+	require.NoError(t, err)
+	require.NotNil(t, conn)
+	close(<-last)
+	assert.GreaterOrEqual(t, took, wait)
+	assert.Less(t, took, wait+wait/2, "three deliveries and a full wait for the fourth take longer")
+}
+
 func TestPeer_HeadersSent(t *testing.T) {
 	provider := &testHeaderProvider{}
 	fx, remote := newHeaderFixture(t, provider)
@@ -617,8 +653,6 @@ func TestPeer_IncomingHeadersReachPeerContext(t *testing.T) {
 	assert.Greater(t, CtxPeerHeaders(streamCtx).Gen(), firstGen)
 }
 
-// A caller whose own context ends while it delivers gets that error, and its giving up
-// holds nobody back: the next request delivers.
 // A caller that gives up leaves at once. The delivery goes on, and how it ends tells of
 // the remote: a failure pauses the next one.
 func TestPeer_HeaderDeliveryOutlivesItsCaller(t *testing.T) {

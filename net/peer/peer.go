@@ -347,9 +347,10 @@ func (p *peer) pendingHeaders() (headers map[string][]byte, gen uint64) {
 // awaitHeaders gives the remote the current headers before the caller takes a sub conn,
 // as far as that is possible. Call it under mu. With handled it returns with mu released
 // and the caller starts over. The first caller starts the delivery, which goes on without
-// it. No caller waits for a delivery longer than headerWait: after that, and after a
-// failed delivery, it goes on with the headers the remote has.
-func (p *peer) awaitHeaders(ctx context.Context, gen uint64) (handled bool, err error) {
+// it. No call waits for deliveries longer than headerWait, counted from its first wait
+// in until: after that, and after a failed delivery, it goes on with the headers the
+// remote has.
+func (p *peer) awaitHeaders(ctx context.Context, gen uint64, until *time.Time) (handled bool, err error) {
 	if gen <= p.sentHeaderGen.Load() {
 		return false, nil
 	}
@@ -363,8 +364,15 @@ func (p *peer) awaitHeaders(ctx context.Context, gen uint64) (handled bool, err 
 		p.headerRefresh = refresh
 		go p.deliverHeaders(context.WithoutCancel(ctx), gen, refresh)
 	}
+	if until.IsZero() {
+		*until = time.Now().Add(p.headerWait)
+	}
+	left := time.Until(*until)
+	if left <= 0 {
+		return false, nil
+	}
 	p.mu.Unlock()
-	wait := time.NewTimer(p.headerWait)
+	wait := time.NewTimer(left)
 	defer wait.Stop()
 	select {
 	case <-refresh:
@@ -402,6 +410,12 @@ func (p *peer) deliverHeaders(ctx context.Context, gen uint64, refresh chan stru
 	close(refresh)
 	if err != nil {
 		log.Info("proto handshake headers are not delivered", zap.String("peerId", p.id), zap.Error(err))
+		return
+	}
+	select {
+	case p.subConnRelease <- nil:
+		// a caller that waits out the opening throttle takes the sub conn from the pool
+	default:
 	}
 }
 
@@ -409,8 +423,10 @@ func (p *peer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 	// one throttling deadline for the whole call: a retry may shorten the
 	// wait, never push it back, or steady wake-ups would starve the caller
 	var deadline time.Time
+	// and one limit for the waits for header deliveries
+	var headersUntil time.Time
 	for {
-		conn, retry, err := p.acquireDrpcConn(ctx, &deadline)
+		conn, retry, err := p.acquireDrpcConn(ctx, &deadline, &headersUntil)
 		if !retry {
 			return conn, err
 		}
@@ -419,14 +435,14 @@ func (p *peer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 
 // acquireDrpcConn makes one acquisition attempt; retry means start over with
 // a fresh look at the pool and the limiter wait recomputed (see deadline)
-func (p *peer) acquireDrpcConn(ctx context.Context, deadline *time.Time) (conn drpc.Conn, retry bool, err error) {
+func (p *peer) acquireDrpcConn(ctx context.Context, deadline, headersUntil *time.Time) (conn drpc.Conn, retry bool, err error) {
 	if p.IsClosed() {
 		return nil, false, transport.ErrConnClosed
 	}
 	// the provider is asked outside the lock
 	_, headerGen := p.pendingHeaders()
 	p.mu.Lock()
-	if handled, err := p.awaitHeaders(ctx, headerGen); handled {
+	if handled, err := p.awaitHeaders(ctx, headerGen, headersUntil); handled {
 		// start over: the headers are delivered, or the pool serves without them
 		return nil, err == nil, err
 	}
