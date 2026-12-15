@@ -28,6 +28,7 @@ import (
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	"github.com/anyproto/any-sync/testutil/accounttest"
 	"github.com/anyproto/any-sync/testutil/anymock"
+	"github.com/anyproto/any-sync/util/multiqueue"
 	"github.com/anyproto/any-sync/util/syncqueues"
 )
 
@@ -180,6 +181,7 @@ func TestSyncService_WriteGate(t *testing.T) {
 		refused := &testMessage{objectId: "objectId", objectType: spacesyncproto.ObjectType_Acl}
 		allowed := &testMessage{objectId: "objectId"}
 		require.NoError(t, f.HandleMessage(peerCtx, refused))
+		assert.ErrorIs(t, f.CloseReceiveQueue("objectId"), multiqueue.ErrThreadNotExists, "no queue for the object of a refused update")
 		require.NoError(t, f.HandleMessage(peerCtx, allowed))
 		f.Close(t)
 		assert.Equal(t, []*testMessage{allowed}, f.syncHandler.headUpdates)

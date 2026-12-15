@@ -103,14 +103,6 @@ func (s *syncService) BroadcastMessage(ctx context.Context, msg drpc.Message) er
 }
 
 func (s *syncService) handleIncomingMessage(msg msgCtx) {
-	// asked when the update is applied, not when it is queued: the answer may change in between
-	if s.writeGate != nil && !s.writeGate.AllowPeerWrite(msg.ctx, s.spaceId, syncdeps.WriteHeadUpdate) {
-		// the handlers free the update they are given; a dropped one is freed here
-		if update, ok := msg.Sizeable.(*objectmessages.HeadUpdate); ok {
-			objectmessages.FreeHeadUpdate(update)
-		}
-		return
-	}
 	req, err := s.handler.HandleHeadUpdate(msg.ctx, msg.Sizeable)
 	if err != nil {
 		log.Error("failed to handle head update", zap.Error(err))
@@ -128,6 +120,14 @@ func (s *syncService) HandleMessage(ctx context.Context, msg drpc.Message) error
 	idMsg, ok := msg.(syncdeps.Message)
 	if !ok {
 		return ErrUnexpectedMessage
+	}
+	// asked before the update is queued: a refused one starts no queue for its object
+	if s.writeGate != nil && !s.writeGate.AllowPeerWrite(ctx, s.spaceId, syncdeps.WriteHeadUpdate) {
+		// the handlers free the update they are given; a dropped one is freed here
+		if update, ok := msg.(*objectmessages.HeadUpdate); ok {
+			objectmessages.FreeHeadUpdate(update)
+		}
+		return nil
 	}
 	objectId := idMsg.ObjectId()
 	err := s.receiveQueue.Add(ctx, objectId, msgCtx{
