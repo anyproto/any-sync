@@ -57,9 +57,9 @@ func New() SecureService {
 }
 
 type SecureService interface {
-	SecureOutbound(ctx context.Context, conn net.Conn, serverName string) (cctx context.Context, err error)
+	SecureOutbound(ctx context.Context, conn net.Conn, serverName string) (cctx context.Context, rwc net.Conn, err error)
 	HandshakeOutbound(ctx context.Context, conn io.ReadWriteCloser, peerId string) (cctx context.Context, err error)
-	SecureInbound(ctx context.Context, conn net.Conn) (cctx context.Context, err error)
+	SecureInbound(ctx context.Context, conn net.Conn) (cctx context.Context, rwc net.Conn, err error)
 	HandshakeInbound(ctx context.Context, conn io.ReadWriteCloser, remotePeerId string) (cctx context.Context, err error)
 	TlsConfig(serverName string) (*tls.Config, <-chan crypto.PubKey, error)
 	// SetHeaderProvider sets the source of the proto-handshake headers that connections
@@ -150,14 +150,22 @@ func (s *secureService) SetHeaderProvider(hp peer.HeaderProvider) {
 	s.headerProvider.Store(&hp)
 }
 
-func (s *secureService) SecureInbound(ctx context.Context, conn net.Conn) (cctx context.Context, err error) {
+func (s *secureService) SecureInbound(ctx context.Context, conn net.Conn) (cctx context.Context, rwc net.Conn, err error) {
 	sc, err := s.p2pTr.SecureInbound(ctx, conn, "")
 	if err != nil {
-		return nil, handshake.HandshakeError{
+		return nil, nil, handshake.HandshakeError{
 			Err: err,
 		}
 	}
-	return s.HandshakeInbound(ctx, sc, sc.RemotePeer().String())
+	if cctx, err = s.HandshakeInbound(ctx, sc, sc.RemotePeer().String()); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	if rwc, err = s.wrapConn(cctx, conn, sc); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	return cctx, rwc, nil
 }
 
 // HandshakeInbound runs the inbound handshake. A ctx carrying
@@ -183,37 +191,25 @@ func (s *secureService) HandshakeInbound(ctx context.Context, conn io.ReadWriteC
 
 // SecureOutbound runs the libp2p TLS handshake by hand rather than through
 // p2pTr, which has no way to set the SNI
-func (s *secureService) SecureOutbound(ctx context.Context, conn net.Conn, serverName string) (cctx context.Context, err error) {
+func (s *secureService) SecureOutbound(ctx context.Context, conn net.Conn, serverName string) (cctx context.Context, rwc net.Conn, err error) {
 	conf, keyCh := s.p2pIdn.ConfigForPeer("")
 	conf.ServerName = s.sniServerName(serverName)
-	tlsConn := tls.Client(conn, conf)
-	remotePeerId, err := tlsClientHandshake(ctx, tlsConn, keyCh)
+	sc := tls.Client(conn, conf)
+	remotePeerId, err := tlsClientHandshake(ctx, sc, keyCh)
 	if err != nil {
 		// libp2p closed the conn when its TLS handshake failed, keep doing so
 		_ = conn.Close()
-		return nil, handshake.HandshakeError{Err: err}
+		return nil, nil, handshake.HandshakeError{Err: err}
 	}
-	return s.HandshakeOutbound(ctx, tlsConn, remotePeerId)
-}
-
-// tlsClientHandshake runs the TLS handshake and returns the peer id proven by the server certificate
-func tlsClientHandshake(ctx context.Context, tlsConn *tls.Conn, keyCh <-chan crypto.PubKey) (string, error) {
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
-		return "", err
+	if cctx, err = s.HandshakeOutbound(ctx, sc, remotePeerId); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
 	}
-	var remotePubKey crypto.PubKey
-	select {
-	case remotePubKey = <-keyCh:
-	default:
+	if rwc, err = s.wrapConn(cctx, conn, sc); err != nil {
+		_ = conn.Close()
+		return nil, nil, err
 	}
-	if remotePubKey == nil {
-		return "", errors.New("libp2p tls handshake bug: no key")
-	}
-	remotePeerId, err := libp2ppeer.IDFromPublicKey(remotePubKey)
-	if err != nil {
-		return "", err
-	}
-	return remotePeerId.String(), nil
+	return cctx, rwc, nil
 }
 
 func (s *secureService) HandshakeOutbound(ctx context.Context, conn io.ReadWriteCloser, peerId string) (cctx context.Context, err error) {
@@ -262,6 +258,37 @@ func (s *secureService) sniServerName(serverName string) string {
 	return serverName
 }
 
+func (s *secureService) wrapConn(cctx context.Context, base, sc net.Conn) (net.Conn, error) {
+	v, err := peer.CtxProtoVersion(cctx)
+	if err != nil {
+		return nil, err
+	}
+	if s.protoVersion >= 14 && v >= 14 {
+		return &boundConn{Conn: sc, base: base}, nil
+	}
+	return base, nil
+}
+
+// tlsClientHandshake runs the TLS handshake and returns the peer id proven by the server certificate
+func tlsClientHandshake(ctx context.Context, tlsConn *tls.Conn, keyCh <-chan crypto.PubKey) (string, error) {
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return "", err
+	}
+	var remotePubKey crypto.PubKey
+	select {
+	case remotePubKey = <-keyCh:
+	default:
+	}
+	if remotePubKey == nil {
+		return "", errors.New("libp2p tls handshake bug: no key")
+	}
+	remotePeerId, err := libp2ppeer.IDFromPublicKey(remotePubKey)
+	if err != nil {
+		return "", err
+	}
+	return remotePeerId.String(), nil
+}
+
 // currentHeaderProvider hands out the headers of the provider that is set when a
 // connection asks, so a provider set after the dial still reaches the connection.
 type currentHeaderProvider struct {
@@ -274,4 +301,13 @@ func (p currentHeaderProvider) ProtoHeaders(peerId string) (headers map[string][
 		return nil, 0
 	}
 	return (*hp).ProtoHeaders(peerId)
+}
+
+type boundConn struct {
+	net.Conn
+	base io.Closer
+}
+
+func (c *boundConn) Close() error {
+	return c.base.Close()
 }

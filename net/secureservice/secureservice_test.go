@@ -24,9 +24,11 @@ var ctx = context.Background()
 
 func TestHandshake(t *testing.T) {
 	nc := testnodeconf.GenNodeConfig(2)
-	fxS := newFixture(t, nc, nc.GetAccountService(0), 1, []uint32{1})
+	fxS := newFixture(t, nc, nc.GetAccountService(0), 0, nil)
 	defer fxS.Finish(t)
 	sc, cc := net.Pipe()
+	defer sc.Close()
+	defer cc.Close()
 
 	type acceptRes struct {
 		ctx  context.Context
@@ -36,14 +38,14 @@ func TestHandshake(t *testing.T) {
 	resCh := make(chan acceptRes)
 	go func() {
 		var ar acceptRes
-		ar.ctx, ar.err = fxS.SecureInbound(ctx, sc)
+		ar.ctx, ar.conn, ar.err = fxS.SecureInbound(ctx, sc)
 		resCh <- ar
 	}()
 
-	fxC := newFixture(t, nc, nc.GetAccountService(1), 1, []uint32{1})
+	fxC := newFixture(t, nc, nc.GetAccountService(1), 0, nil)
 	defer fxC.Finish(t)
 
-	cctx, err := fxC.SecureOutbound(ctx, cc, "node1.example.org")
+	cctx, cconn, err := fxC.SecureOutbound(ctx, cc, "node1.example.org")
 	require.NoError(t, err)
 	ctxPeerId, err := peer.CtxPeerId(cctx)
 	require.NoError(t, err)
@@ -57,6 +59,7 @@ func TestHandshake(t *testing.T) {
 	marshalledId, _ := nc.GetAccountService(1).Account().SignKey.GetPublic().Marshall()
 	assert.Equal(t, nc.GetAccountService(1).Account().PeerId, peerId)
 	assert.Equal(t, marshalledId, accId)
+	assertConnRoundTrip(t, cconn, res.conn)
 }
 
 func TestHandshakeIncompatibleVersion(t *testing.T) {
@@ -73,12 +76,12 @@ func TestHandshakeIncompatibleVersion(t *testing.T) {
 	resCh := make(chan acceptRes)
 	go func() {
 		var ar acceptRes
-		ar.ctx, ar.err = fxS.SecureInbound(ctx, sc)
+		ar.ctx, ar.conn, ar.err = fxS.SecureInbound(ctx, sc)
 		resCh <- ar
 	}()
 	fxC := newFixture(t, nc, nc.GetAccountService(1), 2, []uint32{2, 3})
 	defer fxC.Finish(t)
-	_, err := fxC.SecureOutbound(ctx, cc, "")
+	_, _, err := fxC.SecureOutbound(ctx, cc, "")
 	require.Equal(t, handshake.ErrIncompatibleVersion, err)
 	res := <-resCh
 	require.Equal(t, handshake.ErrIncompatibleVersion, res.err)
@@ -113,10 +116,10 @@ func TestHandshakeWithPreviousVersion(t *testing.T) {
 			resCh := make(chan acceptRes)
 			go func() {
 				var ar acceptRes
-				ar.ctx, ar.err = acceptor.SecureInbound(ctx, sc)
+				ar.ctx, _, ar.err = acceptor.SecureInbound(ctx, sc)
 				resCh <- ar
 			}()
-			dialCtx, err := dialer.SecureOutbound(ctx, cc, "")
+			dialCtx, _, err := dialer.SecureOutbound(ctx, cc, "")
 			require.NoError(t, err)
 			res := <-resCh
 			require.NoError(t, res.err)
@@ -152,7 +155,7 @@ func TestOutboundServerName(t *testing.T) {
 
 			t.Run("SecureOutbound", func(t *testing.T) {
 				assert.Equal(t, tc.wantTCP, sentServerName(t, func(conn net.Conn) {
-					_, _ = fx.SecureOutbound(ctx, conn, tc.serverName)
+					_, _, _ = fx.SecureOutbound(ctx, conn, tc.serverName)
 				}))
 			})
 			t.Run("TlsConfig", func(t *testing.T) {
@@ -177,7 +180,7 @@ func TestSecureOutboundClosesConnOnTLSFailure(t *testing.T) {
 	go func() { _, _ = sc.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n")) }()
 
 	conn := &closeRecordingConn{Conn: cc}
-	_, err := fx.SecureOutbound(ctx, conn, "node1.example.org")
+	_, _, err := fx.SecureOutbound(ctx, conn, "node1.example.org")
 	require.Error(t, err)
 	assert.True(t, conn.closed.Load(), "conn must be closed when the TLS handshake fails")
 }
@@ -303,10 +306,10 @@ func TestHandshakeOutbound_HeaderProvider(t *testing.T) {
 		resCh := make(chan acceptRes)
 		go func() {
 			var ar acceptRes
-			ar.ctx, ar.err = acceptor.SecureInbound(ctx, sc)
+			ar.ctx, _, ar.err = acceptor.SecureInbound(ctx, sc)
 			resCh <- ar
 		}()
-		dialCtx, err := dialer.SecureOutbound(ctx, cc, "")
+		dialCtx, _, err := dialer.SecureOutbound(ctx, cc, "")
 		require.NoError(t, err)
 		res := <-resCh
 		require.NoError(t, res.err)
@@ -352,8 +355,8 @@ func TestSetHeaderProvider_AfterDial(t *testing.T) {
 	defer dialer.Finish(t)
 
 	sc, cc := net.Pipe()
-	go func() { _, _ = acceptor.SecureInbound(ctx, sc) }()
-	dialCtx, err := dialer.SecureOutbound(ctx, cc, "")
+	go func() { _, _, _ = acceptor.SecureInbound(ctx, sc) }()
+	dialCtx, _, err := dialer.SecureOutbound(ctx, cc, "")
 	require.NoError(t, err)
 	hp := peer.CtxHeaderProvider(dialCtx)
 	require.NotNil(t, hp)
@@ -368,4 +371,19 @@ func TestSetHeaderProvider_AfterDial(t *testing.T) {
 	dialer.SetHeaderProvider(nil)
 	_, gen = hp.ProtoHeaders("peer")
 	assert.Zero(t, gen)
+}
+
+func assertConnRoundTrip(t *testing.T, a, b net.Conn) {
+	t.Helper()
+	want := []byte("ping")
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := a.Write(want)
+		errCh <- err
+	}()
+	got := make([]byte, len(want))
+	_, err := io.ReadFull(b, got)
+	require.NoError(t, err)
+	require.NoError(t, <-errCh)
+	assert.Equal(t, want, got)
 }

@@ -123,15 +123,17 @@ func (y *yamuxTransport) Dial(ctx context.Context, addr string) (mc transport.Mu
 	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	host, _, _ := net.SplitHostPort(addr)
-	cctx, err := y.secure.SecureOutbound(ctx, conn, host)
+	tconn := connutil.NewTimeout(conn, time.Duration(y.conf.WriteTimeoutSec)*time.Second)
+	cctx, rwc, err := y.secure.SecureOutbound(ctx, tconn, host)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	luc := connutil.NewLastUsageConn(connutil.NewTimeout(conn, time.Duration(y.conf.WriteTimeoutSec)*time.Second))
+	luc := connutil.NewLastUsageConn(rwc)
 	sess, err := yamux.Client(luc, y.yamuxConf)
 	if err != nil {
-		return
+		_ = rwc.Close()
+		return nil, err
 	}
 	mc = NewMultiConn(cctx, luc, addr, sess)
 	return
@@ -169,19 +171,23 @@ func (y *yamuxTransport) acceptLoop(ctx context.Context, list net.Listener) {
 func (y *yamuxTransport) accept(conn net.Conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(y.conf.DialTimeoutSec)*time.Second)
 	defer cancel()
-	cctx, err := y.secure.SecureInbound(ctx, conn)
+	tconn := connutil.NewTimeout(conn, time.Duration(y.conf.WriteTimeoutSec)*time.Second)
+	cctx, rwc, err := y.secure.SecureInbound(ctx, tconn)
 	if err != nil {
+		_ = conn.Close()
 		log.Info("incoming connection handshake error", zap.Error(err), zap.String("remoteAddr", conn.RemoteAddr().String()))
 		return
 	}
-	luc := connutil.NewLastUsageConn(connutil.NewTimeout(conn, time.Duration(y.conf.WriteTimeoutSec)*time.Second))
+	luc := connutil.NewLastUsageConn(rwc)
 	sess, err := yamux.Server(luc, y.yamuxConf)
 	if err != nil {
+		_ = rwc.Close()
 		log.Info("incoming connection yamux session error", zap.Error(err), zap.String("remoteAddr", conn.RemoteAddr().String()))
 		return
 	}
 	mc := NewMultiConn(cctx, luc, conn.RemoteAddr().String(), sess)
 	if err = y.accepter.Accept(mc); err != nil {
+		_ = mc.Close()
 		log.Info("connection accept error", zap.Error(err), zap.String("remoteAddr", conn.RemoteAddr().String()))
 	}
 }
