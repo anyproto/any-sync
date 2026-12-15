@@ -55,14 +55,16 @@ type Action struct {
 	Perm authproto.Permission
 }
 
-// State is the verdict of a node on an action.
+// State is the verdict of a node on an action of the account behind a connection.
 type State struct {
 	// ValidUntil is the end of the latest grant that covers the action, 0 if none does.
 	ValidUntil uint64
-	Status     authproto.TokenStatus
+	// Status is that of the receipts the account has presented, on this connection or
+	// another: a valid receipt may cover no grant for the action.
+	Status authproto.TokenStatus
 	// Enforced tells whether the node denies the write when Allowed is false.
 	Enforced bool
-	// Allowed tells whether a grant covers the action, whatever Enforced is.
+	// Allowed tells whether a grant or an exemption covers the action, whatever Enforced is.
 	Allowed bool
 }
 
@@ -93,9 +95,12 @@ type AuthService interface {
 	app.ComponentRunnable
 }
 
-// New creates the service. Register it after nodeconf, metric and the dRPC server: it
-// registers its metrics and mounts Auth.CheckAuth in Init, when the app has them. It takes
-// its Config from a config component that has GetAuth.
+// New creates the service. Register it after nodeconf, metric and the dRPC server and
+// before the transports: it registers its metrics and mounts Auth.CheckAuth in Init,
+// when the app has them, and loads the past configurations in Run. It takes its Config
+// from a config component with GetAuth() Config; without one nothing is enforced.
+// The service refuses nothing by itself. A node asks it from the syncdeps.WriteGate of
+// its root app, from the PublishGate of pubsub and from its file handlers.
 func New() AuthService {
 	return &authService{
 		accounts:    map[accountKey]*accountGrants{},

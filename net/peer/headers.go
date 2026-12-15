@@ -13,7 +13,8 @@ type HeaderProvider interface {
 	// connection sends each generation once, with a new sub conn, and requests wait for
 	// it. A generation that is not above the last one sent, and one without headers,
 	// sends nothing: the remote keeps what it has. Every request asks, so the call must
-	// be cheap; the peer does not change the map.
+	// be cheap. The peer does not change the map, and the provider does not change it
+	// or its values once it has returned them.
 	ProtoHeaders(peerId string) (headers map[string][]byte, gen uint64)
 }
 
@@ -22,7 +23,7 @@ type HeaderProvider interface {
 // it once it holds a sub conn: a failed delivery leaves requests on the headers before.
 type HeaderSender interface {
 	// HeadersSent returns the newest generation of the provider's headers that a
-	// handshake of the connection has delivered, 0 if none.
+	// handshake of the connection has delivered or that had none to deliver, 0 if none.
 	HeadersSent() uint64
 }
 
@@ -58,6 +59,7 @@ func (h *Headers) Gen() uint64 {
 
 // Memo returns what compute made of the header on the first call for this set.
 // A value that is costly to check is checked once per set, however many requests ask.
+// The first compute stands for every later call with the key: a header has one consumer.
 func (h *Headers) Memo(key string, compute func(val []byte) any) any {
 	if h == nil {
 		return compute(nil)

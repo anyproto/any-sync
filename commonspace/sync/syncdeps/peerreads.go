@@ -6,9 +6,10 @@ import "github.com/anyproto/any-sync/app"
 const CNamePeerReads = "common.sync.peerreads"
 
 // PeerReads knows, for the peers that would refuse the writes of this account (see
-// PushGate), which of their objects this side has in full. A space of a client with a
-// PushGate has one. Head sync asks it which objects that differ may still hold
-// something to read, and the sync components tell it of what they have read.
+// PushGate), which of their objects this side has in full. A space has one where the
+// app has a PushGate and the tree syncer of the space is a treesyncer.GatedSyncer, and
+// none otherwise. Head sync asks it which objects that differ may still hold something
+// to read, and the sync components tell it of what they have read.
 type PeerReads interface {
 	app.Component
 	// PeerHeads tells that the peer has the object at heads and this side has them all.

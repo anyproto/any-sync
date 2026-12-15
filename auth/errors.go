@@ -25,7 +25,9 @@ const (
 )
 
 // IsGrantDenied reports whether err is a write denial for a missing grant, from any node kind.
-// A denied write is not worth retrying until the account gets a new receipt.
+// A client tells authclient.Client.WriteDenied of it and sends the write again while
+// CanWrite allows it: the answer may follow from a receipt before the current one.
+// A pubsub Status carries pubsubproto.ErrCodes_GrantRequired as it is, not this error.
 func IsGrantDenied(err error) bool {
 	if err == nil {
 		return false

@@ -17,7 +17,7 @@ enum ErrCodes {
     ErrorOffset = 1400;
 }
 
-// TokenStatus is the state of the sync receipt a node holds for a connection
+// TokenStatus is the state of the sync receipts a node holds for the account of a connection
 enum TokenStatus {
     // TokenMissing - the node holds no receipt for the account
     TokenMissing = 0;

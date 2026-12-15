@@ -72,7 +72,7 @@ func (ErrCodes) EnumDescriptor() ([]byte, []int) {
 	return file_auth_authproto_protos_auth_proto_rawDescGZIP(), []int{0}
 }
 
-// TokenStatus is the state of the sync receipt a node holds for a connection
+// TokenStatus is the state of the sync receipts a node holds for the account of a connection
 type TokenStatus int32
 
 const (

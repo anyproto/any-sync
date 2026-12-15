@@ -51,7 +51,9 @@ type Relay interface {
 type StatusHandler func(peerId string, status *pubsubproto.Status)
 
 // PublishGate decides whether the peer behind ctx may publish to a space. A refused
-// message is not relayed and its publisher gets ErrGrantRequired; subscriptions stay.
+// message is not relayed; subscriptions stay. The Publish of its publisher has
+// returned by then: the refusal comes as a Status with the code
+// ErrCodes_GrantRequired, to its StatusHandler.
 type PublishGate interface {
 	AllowPublish(ctx context.Context, spaceId string) bool
 }

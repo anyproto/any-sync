@@ -11,8 +11,11 @@ import (
 )
 
 // NewPushGate returns the syncdeps.PushGate of an app that has a Client. The spaces
-// offer a tree node no write that CanWrite tells it would refuse, and a grant denial
-// of a node reaches WriteDenied. Every other peer is offered everything.
+// offer a tree node no write that CanWrite tells it would refuse. Every other peer is
+// offered everything. Of the refusals of a node the gate passes that of a space push
+// to WriteDenied. A node that drops a head update or key-value values says so with a
+// notice on the sync stream, where its WriteGate sends one: the app that takes the
+// HeadUpdate passes its WriteDenied to the Client.
 func NewPushGate() syncdeps.PushGate {
 	return &pushGate{}
 }
