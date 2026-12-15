@@ -129,6 +129,10 @@ func (c *client) checkNodes(ctx context.Context) {
 // presented tells whether the node has the receipt of the generation, or is gone and
 // gets it with its next handshake. An answer of a node without it is no answer.
 func (c *client) ask(ctx context.Context, peerId string, w write, gen uint64) (v verdict, presented bool) {
+	if !c.presentsTo(peerId) {
+		// a node that has left the configuration gets no receipt, and its word counts no more
+		return verdictGone, true
+	}
 	// the pool may wait for a dial on its way
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()

@@ -229,8 +229,10 @@ type client struct {
 	// been woken or waits for a trigger only
 	wakeAt       atomic.Int64
 	lastObserver uint64
-	mu           sync.Mutex
-	disabled     bool
+	// expectEarly tells that ExpectGrants was called before the saved state was loaded
+	expectEarly bool
+	mu          sync.Mutex
+	disabled    bool
 }
 
 func (c *client) Name() string {
@@ -300,6 +302,10 @@ func (c *client) load(ctx context.Context) {
 		suspects:   map[write]suspect{},
 		verifiedAt: map[write]time.Time{},
 	}
+	if c.expectEarly {
+		c.expectEarly = false
+		c.plan.expectSince, c.plan.expectRights = now, snap.receipt.rights(now)
+	}
 }
 
 func (c *client) Close(ctx context.Context) (err error) {
@@ -344,6 +350,10 @@ func (c *client) Refresh() {
 func (c *client) ExpectGrants() {
 	snap := c.snap.Load()
 	if snap == nil {
+		// the wait begins when the saved state is loaded
+		c.mu.Lock()
+		c.expectEarly = true
+		c.mu.Unlock()
 		return
 	}
 	now := c.now()

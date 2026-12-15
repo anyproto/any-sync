@@ -3,6 +3,7 @@ package authclient
 import (
 	"errors"
 	"math"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/net/rpc/rpctest/multiconntest"
 	"github.com/anyproto/any-sync/net/secureservice"
+	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -202,6 +204,23 @@ func TestClient_WriteDenied(t *testing.T) {
 		}
 		assert.Greater(t, fx.stepAfter(0), time.Hour, "then the signal is dropped")
 		assert.True(t, fx.canSync(testSpace))
+	})
+	t.Run("a refusal of a node that has left the configuration ends", func(t *testing.T) {
+		fx := newNodeFixture(t)
+		newNode(t, fx, treePeer, fx.networkId, true)
+		fx.grant(t, false)
+		fx.stepAfter(0)
+		fx.WriteDenied(treePeer, syncWrite, testSpace)
+		fx.stepAfter(0)
+		require.False(t, fx.canSync(testSpace))
+
+		// its connection stays open, and it gets no receipt any more
+		fx.nodeConf.conf.Nodes = slices.DeleteFunc(fx.nodeConf.conf.Nodes, func(n nodeconf.Node) bool { return n.PeerId == treePeer })
+		fx.stepAfter(denialRecheck)
+		assert.True(t, fx.canSync(testSpace))
+		fx.mu.Lock()
+		assert.True(t, fx.plan.checkAt.IsZero(), "nothing is left to ask")
+		fx.mu.Unlock()
 	})
 	t.Run("the pool is given the time of a question", func(t *testing.T) {
 		fx := newNodeFixture(t)

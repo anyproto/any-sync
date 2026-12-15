@@ -1386,6 +1386,17 @@ func TestClient_ExpectGrants(t *testing.T) {
 		assert.Equal(t, life/2, fx.stepAfter(life/2))
 		assert.True(t, fx.canSync(testSpace))
 	})
+	t.Run("a call before the client has loaded its state counts", func(t *testing.T) {
+		fx := newIdleFixture(t, fixtureParams{})
+		require.NoError(t, fx.client.Init(fx.a))
+		fx.ExpectGrants()
+		fx.client.load(ctx)
+		fx.grant(t, true)
+		assert.Equal(t, expectFast, fx.stepAfter(0))
+		assert.Equal(t, expectFast, fx.stepAfter(expectFast))
+		fx.grant(t, true, allSpaces(lasting, syncWrite))
+		assert.Equal(t, 12*time.Hour, fx.stepAfter(expectFast))
+	})
 	t.Run("slower after two minutes, no more after fifteen", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{})
 		fx.grant(t, true)
