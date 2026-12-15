@@ -29,7 +29,6 @@ import (
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/secureservice"
-	"github.com/anyproto/any-sync/net/secureservice/handshake"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 )
@@ -520,11 +519,15 @@ func (c *client) fetch(ctx context.Context) {
 }
 
 // read takes the base fields of a receipt, once. It checks that the receipt is for this
-// account in this network and nothing else: the nodes verify it. arrived is the local
+// account in this network and that a handshake can carry it, nothing else: the nodes
+// verify it. arrived is the local
 // time a fresh receipt came, zero for a saved one.
 func (c *client) read(raw []byte, arrived time.Time) (rc *receipt, err error) {
 	if len(raw) == 0 {
 		return nil, nil
+	}
+	if len(raw) > auth.MaxReceiptSize {
+		return nil, auth.ErrReceiptSize
 	}
 	payload, err := auth.ParseReceipt(raw)
 	if err != nil {
@@ -570,9 +573,6 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 	default:
 		next.gen++
 		next.headers = map[string][]byte{auth.HeaderSyncReceipt: rc.raw}
-		if !handshake.HeadersFit(next.headers) {
-			log.Warn("the sync receipt is too large for a handshake: the nodes will not get it", zap.Int("size", len(rc.raw)))
-		}
 	}
 	if replaced {
 		next.denied = stillDenied(prev.denied, rc, now)

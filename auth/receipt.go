@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/anyproto/any-sync/auth/authproto"
+	"github.com/anyproto/any-sync/net/secureservice/handshake"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -17,6 +18,9 @@ const (
 	// receiptDomain starts with 0x00, an illegal protobuf tag, so the signed
 	// bytes can never be read as another payload the network key signs.
 	receiptDomain = "\x00any-sync-receipt-v1\x00"
+	// MaxReceiptSize is the most bytes of a signed receipt: what a proto handshake
+	// carries in its header.
+	MaxReceiptSize = handshake.MaxProtoHeadersSize - len(HeaderSyncReceipt)
 )
 
 var (
@@ -30,6 +34,8 @@ var (
 	ErrReceiptNetwork = errors.New("sync receipt network is incorrect")
 	// ErrReceiptPeriod is a receipt signed for longer than a node accepts.
 	ErrReceiptPeriod = errors.New("sync receipt lifetime is out of bounds")
+	// ErrReceiptSize is a receipt of more than MaxReceiptSize bytes: no node gets it.
+	ErrReceiptSize = errors.New("sync receipt is too large")
 )
 
 // ReceiptParams describes a receipt to issue.
@@ -82,7 +88,13 @@ func SignReceipt(networkKey crypto.PrivKey, payload *authproto.ReceiptPayload) (
 	if err != nil {
 		return nil, err
 	}
-	return (&authproto.SignedReceipt{Payload: data, Signature: sign}).MarshalVT()
+	if raw, err = (&authproto.SignedReceipt{Payload: data, Signature: sign}).MarshalVT(); err != nil {
+		return nil, err
+	}
+	if len(raw) > MaxReceiptSize {
+		return nil, ErrReceiptSize
+	}
+	return raw, nil
 }
 
 // VerifyReceipt checks a raw SignedReceipt against the network id and returns its payload.

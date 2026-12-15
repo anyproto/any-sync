@@ -6,6 +6,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -919,10 +920,22 @@ func TestClient_ForeignReceipt(t *testing.T) {
 	ofNetwork, err := auth.IssueReceipt(otherNetwork, auth.ReceiptParams{Account: fx.account.SignKey.GetPublic(), IssuedAt: 1, ValidUntil: 2})
 	require.NoError(t, err)
 
+	// signed by the network for the account, and more than a handshake carries
+	payload, err := auth.ParseReceipt(mine)
+	require.NoError(t, err)
+	payload.Grants = append(payload.Grants, &authproto.Grant{Scope: &authproto.Grant_Spaces{
+		Spaces: &authproto.SpaceList{SpaceIds: []string{strings.Repeat("s", auth.MaxReceiptSize)}},
+	}})
+	data, err := payload.MarshalVT()
+	require.NoError(t, err)
+	tooLarge, err := (&authproto.SignedReceipt{Payload: data, Signature: []byte("the client checks no signature")}).MarshalVT()
+	require.NoError(t, err)
+
 	for name, raw := range map[string][]byte{
 		"of another account": ofStranger,
 		"of another network": ofNetwork,
 		"garbage":            []byte("garbage"),
+		"too large":          tooLarge,
 	} {
 		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: raw, Enforced: true}, nil)
 		fx.Refresh()

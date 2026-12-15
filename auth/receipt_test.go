@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"os"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/anyproto/any-sync/auth/authproto"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/secureservice/handshake"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -441,4 +443,31 @@ func TestReceiptSize(t *testing.T) {
 	raw, err := IssueReceipt(fx.networkKey, fx.params())
 	require.NoError(t, err)
 	assert.Less(t, len(raw), 256, "a receipt with the two write grants stays small in the handshake")
+
+	// a receipt no handshake can carry is not issued
+	spaces := func(n int) *authproto.Grant {
+		ids := make([]string, n)
+		for i := range ids {
+			ids[i] = fmt.Sprintf("bafyreigv2q3ozl4yjkxfh5e3bq7qqk6m3q4z5q2f7vqk2z7x3e5w6n%04d.2lhdbvetdrq52", i)
+		}
+		return &authproto.Grant{Perms: []authproto.Permission{authproto.Permission_SyncWrite}, ValidUntil: fx.params().ValidUntil,
+			Scope: &authproto.Grant_Spaces{Spaces: &authproto.SpaceList{SpaceIds: ids}}}
+	}
+	issue := func(n int) (raw []byte, err error) {
+		p := fx.params()
+		p.Grants = []*authproto.Grant{spaces(n)}
+		return IssueReceipt(fx.networkKey, p)
+	}
+	fits := 1
+	for ; ; fits++ {
+		if _, err = issue(fits + 1); err != nil {
+			break
+		}
+	}
+	assert.ErrorIs(t, err, ErrReceiptSize)
+	raw, err = issue(fits)
+	require.NoError(t, err)
+	assert.LessOrEqual(t, len(raw), MaxReceiptSize)
+	assert.True(t, handshake.HeadersFit(map[string][]byte{HeaderSyncReceipt: raw}))
+	assert.Greater(t, fits, 50, "a list of spaces fits")
 }
