@@ -446,8 +446,8 @@ func (p *peer) acquireDrpcConn(ctx context.Context, deadline *time.Time) (conn d
 		p.openingWaitCount.Add(1)
 		defer p.openingWaitCount.Add(-1)
 		// a sub conn opened while a delivery is paused carries the headers too, so one
-		// lost handshake costs no pause. When handshakes with headers keep failing it
-		// goes without them: requests never depend on the headers.
+		// lost handshake costs no pause. A request fails with a handshake that fails;
+		// after headerBareAfter of them in a row the sub conns go without the headers.
 		withHeaders := p.headerFails < headerBareAfter
 		p.mu.Unlock()
 		if wait != nil {

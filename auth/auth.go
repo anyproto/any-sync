@@ -66,7 +66,8 @@ type State struct {
 
 // Config configures the receipt checks of a node.
 type Config struct {
-	// MaxReceiptPeriod is the longest signed lifetime of a receipt the node accepts; 24h by default.
+	// MaxReceiptPeriod is the longest signed lifetime of a receipt the node accepts, 24h by
+	// default. The leeway for the issuer's clock comes on top, at both ends.
 	MaxReceiptPeriod time.Duration `yaml:"maxReceiptPeriod"`
 	// Enforced makes the node deny writes without a grant. While false it only counts them.
 	Enforced bool `yaml:"enforced"`

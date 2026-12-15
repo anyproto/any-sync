@@ -129,14 +129,15 @@ func (c *client) checkNodes(ctx context.Context) {
 // presented tells whether the node has the receipt of the generation, or is gone and
 // gets it with its next handshake. An answer of a node without it is no answer.
 func (c *client) ask(ctx context.Context, peerId string, w write, gen uint64) (v verdict, presented bool) {
+	// the pool may wait for a dial on its way
+	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
 	p, err := c.pool.Pick(ctx, peerId)
 	if err != nil {
 		return verdictGone, true
 	}
 	sender, _ := p.(peer.HeaderSender)
 	has := func() bool { return sender == nil || sender.HeadersSent() >= gen }
-	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
-	defer cancel()
 	var resp *authproto.CheckAuthResponse
 	err = p.DoDrpc(ctx, func(conn drpc.Conn) (err error) {
 		// a delivery that failed leaves the call on a sub conn of the receipt before

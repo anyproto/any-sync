@@ -64,7 +64,9 @@ type SecureService interface {
 	TlsConfig(serverName string) (*tls.Config, <-chan crypto.PubKey, error)
 	// SetHeaderProvider sets the source of the proto-handshake headers that connections
 	// to the peers of the network configuration send, the ones already open included.
-	// No other peer gets headers. A provider that replaces another goes on from its generations.
+	// A connection to any other peer has no provider. One that is open when its peer
+	// leaves the configuration keeps asking: the provider decides by the peer id it gets.
+	// A provider that replaces another goes on from its generations.
 	SetHeaderProvider(hp peer.HeaderProvider)
 	app.Component
 }
