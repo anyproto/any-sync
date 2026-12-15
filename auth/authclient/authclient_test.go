@@ -875,6 +875,33 @@ func TestClient_OpenNetwork(t *testing.T) {
 	}
 }
 
+// One coordinator of several may be a build without the call.
+func TestClient_OpenNetworkKeepsLiveReceipt(t *testing.T) {
+	unknown := errors.New(`protocol error: unknown rpc: "/coordinator.Coordinator/GetSyncReceipt"`)
+	store := &memStore{}
+	fx := newFixture(t, fixtureParams{store: store})
+	raw := fx.grant(t, true, allSpaces(testStart.Add(time.Hour), authproto.Permission_SyncWrite))
+	fx.stepAfter(0)
+	require.True(t, fx.canSync(testSpace))
+
+	// the receipt gives a right: the answer is a failed fetch
+	fx.source.answer(nil, unknown)
+	fx.Refresh()
+	assert.Equal(t, 30*time.Second, fx.stepAfter(0))
+	assert.Equal(t, raw, fx.State().Receipt)
+	assert.True(t, fx.canSync(testSpace))
+	headers, _ := fx.ProtoHeaders(treePeer)
+	assert.Equal(t, raw, headers[auth.HeaderSyncReceipt])
+	assert.Equal(t, raw, store.only(t).Receipt)
+
+	// it gives none any more: the network has no grants
+	fx.Refresh()
+	fx.stepAfter(2 * time.Hour)
+	assert.Equal(t, State{Fetched: true}, fx.State())
+	assert.True(t, fx.canSync(testSpace))
+	assert.Equal(t, Saved{}, store.only(t))
+}
+
 // A server built before a call exists has no entry for it: its answer carries no code.
 func TestIsUnknownRPC(t *testing.T) {
 	cliConn, srvConn := net.Pipe()
@@ -1400,6 +1427,27 @@ func TestClient_Worker(t *testing.T) {
 		}
 		fx.Refresh()
 		require.Eventually(t, func() bool { return fx.source.called() == 2 }, 5*time.Second, time.Millisecond)
+	})
+	t.Run("tells of the saved state at the start, with a fetch that fails", func(t *testing.T) {
+		store := &memStore{}
+		first := newFixture(t, fixtureParams{store: store})
+		raw := first.grant(t, true, allSpaces(testStart.Add(24*time.Hour), authproto.Permission_SyncWrite))
+		first.stepAfter(0)
+		require.Equal(t, raw, store.only(t).Receipt)
+
+		fx := newIdleFixture(t, fixtureParams{store: store, account: first.account, networkKey: first.networkKey})
+		fx.source.answer(nil, errors.New("no connection"))
+		changed := make(chan State, 4)
+		fx.Observe(func(st State) { changed <- st })
+		require.NoError(t, fx.a.Start(ctx))
+		defer func() { require.NoError(t, fx.a.Close(ctx)) }()
+		select {
+		case st := <-changed:
+			assert.Equal(t, State{Receipt: raw, ValidUntil: st.ValidUntil, Enforced: true}, st)
+			assert.NotZero(t, st.ValidUntil)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the saved state is not told")
+		}
 	})
 	t.Run("a connection wakes a worker that slept through its time", func(t *testing.T) {
 		fx := newIdleFixture(t, fixtureParams{})

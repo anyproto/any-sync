@@ -418,6 +418,10 @@ func (c *client) notify() {
 // loop is the one worker of the client: every fetch and every question to a node runs here.
 func (c *client) loop(ctx context.Context) {
 	defer close(c.done)
+	// the first fetch may fail: the observers learn of the saved state now
+	if st := c.State(); st.Receipt != nil || st.Enforced {
+		c.notify()
+	}
 	for {
 		next := c.step(ctx)
 		if ctx.Err() != nil {
@@ -504,8 +508,10 @@ func (c *client) fetch(ctx context.Context) {
 	switch {
 	case err == nil:
 		rc, err = c.read(resp.Receipt, now)
-	case isUnknownRPC(err):
-		// a coordinator without the call serves a network without grants
+	case isUnknownRPC(err) && len(c.snap.Load().receipt.rights(now)) == 0:
+		// a coordinator without the call serves a network without grants. With a
+		// receipt that still gives a right it is one coordinator of several, behind
+		// the others: the fetch has failed
 		resp, err = &coordinatorproto.GetSyncReceiptResponse{}, nil
 	}
 	if err != nil {
