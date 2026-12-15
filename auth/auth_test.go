@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -288,6 +289,16 @@ func TestAuth_DrainedTreeNodes(t *testing.T) {
 			assert.True(t, exempt(peerId), peerId)
 		}
 		assert.False(t, exempt("file3"), "only tree nodes drain")
+	})
+	t.Run("a configuration saved after the current one was read is no past one", func(t *testing.T) {
+		// the first refresh of the configuration has saved the next epoch already
+		ahead := &testHistory{confs: append(slices.Clone(history.confs), conf(fx.conf.Epoch+1, tree("treeNext")))}
+		fx := newFixture(t, fixtureParams{history: ahead, conf: Config{Enforced: true}})
+		exempt := func(peerId string) bool {
+			return fx.IsAllow(peer.CtxWithPeerId(context.Background(), peerId), syncWrite)
+		}
+		assert.True(t, exempt("tree2"), "the oldest of the window stays in it")
+		assert.False(t, exempt("treeNext"))
 	})
 	t.Run("the write path reads no storage", func(t *testing.T) {
 		reads := history.reads

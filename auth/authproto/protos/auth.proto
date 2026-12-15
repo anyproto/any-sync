@@ -4,7 +4,8 @@ package anySyncAuth;
 option go_package = "auth/authproto";
 
 service Auth {
-    // CheckAuth reports how the node sees the caller's sync receipt for an action. It changes nothing
+    // CheckAuth reports how the node sees the caller's sync receipt for an action. It is no write;
+    // the node takes the receipt of the connection into what it knows of the account
     rpc CheckAuth(CheckAuthRequest) returns (CheckAuthResponse);
 }
 

@@ -241,8 +241,9 @@ func (s *spaceService) NewSpace(ctx context.Context, id string, deps Deps) (Spac
 	if deps.recordVerifier != nil {
 		recordVerifier = deps.recordVerifier
 	}
-	if s.app.Component(syncdeps.CNamePushGate) != nil {
-		// some peers may refuse the writes of this account: what is read from them is kept
+	if _, gated := deps.TreeSyncer.(treesyncer.GatedSyncer); gated && s.app.Component(syncdeps.CNamePushGate) != nil {
+		// some peers may refuse the writes of this account: what is read from them is
+		// kept for a tree syncer that asks only for what is left to read
 		spaceApp.Register(headsync.NewPeerReads())
 	}
 	spaceApp.Register(state).

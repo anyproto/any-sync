@@ -58,6 +58,9 @@ func (e *exemptPeers) loadHistory(ctx context.Context, history nodeconf.HistoryS
 		log.Warn("can't read the configuration history", zap.Error(err))
 		return
 	}
+	// a configuration saved after the current one was read is no past one: its change
+	// brings it
+	epochs = slices.DeleteFunc(epochs, func(epoch uint64) bool { return epoch > current.Epoch })
 	// the store retains the configuration in use too, and it is no past one
 	if len(epochs) > historyEpochs+1 {
 		epochs = epochs[len(epochs)-historyEpochs-1:]

@@ -11,9 +11,11 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/response"
+	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
 	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -39,8 +41,9 @@ func (g *askedGate) PushFailed(string, string, error) {}
 
 func TestSpace_PeerReads(t *testing.T) {
 	ctx := context.Background()
-	// newSpace returns a space of an app that has comps
-	newSpace := func(t *testing.T, comps ...app.Component) (*spaceFixture, *space) {
+	// newSpace returns a space of an app that has comps; gated gives it a tree syncer
+	// that is a treesyncer.GatedSyncer
+	newSpace := func(t *testing.T, gated bool, comps ...app.Component) (*spaceFixture, *space) {
 		fx := newFixture(t, comps...)
 		acc := fx.account.Account()
 		metaKey, _, err := crypto.GenerateRandomEd25519KeyPair()
@@ -54,7 +57,11 @@ func TestSpace_PeerReads(t *testing.T) {
 			MasterKey:      acc.PeerKey,
 		})
 		require.NoError(t, err)
-		spc, err := fx.spaceService.NewSpace(ctx, id, mockDeps())
+		deps := mockDeps()
+		if gated {
+			deps.TreeSyncer = gatedTreeSyncer{}
+		}
+		spc, err := fx.spaceService.NewSpace(ctx, id, deps)
 		require.NoError(t, err)
 		fx.treeManager.space = spc
 		require.NoError(t, spc.Init(ctx))
@@ -83,7 +90,7 @@ func TestSpace_PeerReads(t *testing.T) {
 
 	t.Run("a space of an account with a push gate keeps what is read from the peers, for its trees too", func(t *testing.T) {
 		gate := &askedGate{}
-		fx, spc := newSpace(t, gate)
+		fx, spc := newSpace(t, true, gate)
 		defer fx.app.Close(ctx)
 		reads, ok := spc.app.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 		require.True(t, ok)
@@ -103,9 +110,29 @@ func TestSpace_PeerReads(t *testing.T) {
 	})
 
 	t.Run("a space of an account without a push gate keeps nothing", func(t *testing.T) {
-		fx, spc := newSpace(t)
+		fx, spc := newSpace(t, true)
 		defer fx.app.Close(ctx)
 		assert.Nil(t, spc.app.Component(syncdeps.CNamePeerReads))
 		answered(t, putTree(t, fx, spc))
 	})
+
+	t.Run("a space whose tree syncer gets every object in every round keeps nothing", func(t *testing.T) {
+		fx, spc := newSpace(t, false, &askedGate{})
+		defer fx.app.Close(ctx)
+		assert.Nil(t, spc.app.Component(syncdeps.CNamePeerReads))
+		answered(t, putTree(t, fx, spc))
+	})
+}
+
+// gatedTreeSyncer is a tree syncer that asks only for what is left to read.
+type gatedTreeSyncer struct {
+	mockTreeSyncer
+}
+
+func (gatedTreeSyncer) SyncGated(context.Context, peer.Peer, treesyncer.GatedRound) error {
+	return nil
+}
+
+func (gatedTreeSyncer) SyncUnchanged(context.Context, peer.Peer, uint64) error {
+	return nil
 }
