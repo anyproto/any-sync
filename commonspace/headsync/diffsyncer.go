@@ -166,7 +166,7 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic boo
 	opts := walkOpts{heads: round.tracked}
 	if round.tracked && periodic {
 		opts.skip = func(remoteHash []byte) bool {
-			return d.reads.skip(p.Id(), totalHashes{local: round.localHash, remote: remoteHash}, round.startedAt)
+			return d.reads.skip(p.Id(), round.number, totalHashes{local: round.localHash, remote: remoteHash}, round.startedAt)
 		}
 	}
 	ids, err := d.diffManager.tryDiff(ctx, NewRemoteDiff(d.spaceId, round.client), opts)

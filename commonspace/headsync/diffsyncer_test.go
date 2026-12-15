@@ -866,6 +866,8 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 		require.Len(t, fx.syncer.numbers, 3)
 		assert.IsIncreasing(t, fx.syncer.numbers)
 		assert.NotZero(t, fx.syncer.numbers[0])
+		// and the round that skips is the last one for what is read from the peer
+		assert.Equal(t, fx.syncer.numbers[2], fx.reads.peers[peerId].round)
 	})
 
 	t.Run("a new hash of this side is walked a period after the last walk", func(t *testing.T) {

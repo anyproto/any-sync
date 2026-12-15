@@ -97,8 +97,9 @@ func (r *peerReads) ReadDone(peerId, objectId, mark string) {
 }
 
 // skip reports whether a periodic round at now, with the hashes of the two sides, leaves
-// the walk with the peer out.
-func (r *peerReads) skip(peerId string, hashes totalHashes, now time.Time) bool {
+// the walk with the peer out. A round that has started earlier and still walks records
+// nothing after that: the tree syncer takes the round that skips for the later one.
+func (r *peerReads) skip(peerId string, round uint64, hashes totalHashes, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	st, ok := r.peers[peerId]
@@ -109,11 +110,15 @@ func (r *peerReads) skip(peerId string, hashes totalHashes, now time.Time) bool 
 	if !bytes.Equal(st.hashes.remote, hashes.remote) {
 		return false
 	}
-	since := now.Sub(st.walkedAt)
+	every := r.period
 	if st.hashes.local == hashes.local {
-		return since < sameHashWalkEvery
+		every = sameHashWalkEvery
 	}
-	return since < r.period
+	if now.Sub(st.walkedAt) >= every {
+		return false
+	}
+	st.round = max(st.round, round)
+	return true
 }
 
 // startRound returns the number of a new round.
