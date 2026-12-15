@@ -13,10 +13,18 @@ type PeerReads interface {
 	app.Component
 	// PeerHeads tells that the peer has the object at heads and this side has them all.
 	PeerHeads(peerId, objectId string, heads []string)
-	// ReadStarted is called before a component asks the peer for all that this side
-	// lacks of the object. It returns a mark for ReadDone; an empty one means that head
-	// sync waits for no read of the object.
+	// ReadStarted returns the mark of the read of the object that head sync waits for,
+	// empty when it waits for none. A component takes it before it compares the object
+	// with the peer.
 	ReadStarted(peerId, objectId string) (mark string)
-	// ReadDone tells that the read has brought everything the peer had when it started.
+	// ReadDone tells that a comparison made after the mark was taken has found nothing
+	// of the peer that this side lacks.
 	ReadDone(peerId, objectId, mark string)
+}
+
+// PeerHeadsAsker is an optional extension of a ResponseCollector. HeadsRequest returns
+// the request that asks the peer for the heads it has of the object, without the
+// changes; the collector takes the answer.
+type PeerHeadsAsker interface {
+	HeadsRequest(peerId string) Request
 }

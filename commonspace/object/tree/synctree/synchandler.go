@@ -96,14 +96,14 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 	if err != nil {
 		return nil, err
 	}
-	if !slice.UnsortedEquals(res.Heads, contentUpdate.Heads) {
-		if s.refusals.refuses(peerId) && s.hasHeads(s.tree, contentUpdate.Heads) {
-			// the peer has nothing more to give and would refuse what this side has
-			if s.refusals.reads != nil {
-				s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
-			}
-			return nil, nil
+	if s.refusals.refuses(peerId) && s.hasHeads(s.tree, contentUpdate.Heads) {
+		// the peer has nothing more to give and would refuse what this side has
+		if s.refusals.reads != nil {
+			s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
 		}
+		return nil, nil
+	}
+	if !slice.UnsortedEquals(res.Heads, contentUpdate.Heads) {
 		objectRequest, err = s.syncClient.CreateFullSyncRequest(peerId, s.tree)
 		return
 	}
@@ -249,7 +249,7 @@ func (s *syncHandler) HandleResponse(ctx context.Context, peerId, objectId strin
 }
 
 func (s *syncHandler) ResponseCollector() syncdeps.ResponseCollector {
-	return newResponseCollector(s)
+	return newResponseCollector(s, s.spaceId, s.tree.Id())
 }
 
 func (s *syncHandler) hasHeads(ot objecttree.ObjectTree, heads []string) bool {
@@ -300,10 +300,12 @@ func (r refusals) noted(peerId string) bool {
 	return r.reads != nil && r.refuses(peerId)
 }
 
-// peerHeads notes that the peer has the tree at heads and the tree has them all, unless
-// the two are at the same heads: such a tree does not differ. The peer is a noted one.
+// peerHeads notes that the peer has the tree at heads and the tree has them all. A tree
+// at the heads of the peer does not differ: it is noted only while head sync waits for
+// it to be read. The peer is a noted one.
 func (r refusals) peerHeads(peerId string, tree objecttree.ObjectTree, heads []string) {
-	if !slice.UnsortedEquals(tree.Heads(), heads) {
-		r.reads.PeerHeads(peerId, tree.Id(), heads)
+	if slice.UnsortedEquals(tree.Heads(), heads) && r.reads.ReadStarted(peerId, tree.Id()) == "" {
+		return
 	}
+	r.reads.PeerHeads(peerId, tree.Id(), heads)
 }

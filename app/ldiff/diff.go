@@ -308,11 +308,11 @@ type diffCtx struct {
 	newIds, changedIds, theirChangedIds, removedIds []string
 	// remoteHeads are the heads the remote has for changedIds, collected when withHeads is set
 	remoteHeads []string
-	withHeads   bool
 
 	toSend, prepare []Range
 	myRes, otherRes []RangeResult
 	compareFunc     func(dctx *diffCtx, my, other []Element)
+	withHeads       bool
 }
 
 var (

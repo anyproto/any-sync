@@ -143,20 +143,29 @@ func (o *objectSync) ApplyRequest(ctx context.Context, rq syncdeps.Request, requ
 			return fmt.Errorf("object %s does not support sync", obj.Id())
 		}
 		collector := objHandler.ResponseCollector()
-		if o.reads == nil {
-			return requestSender.SendRequest(ctx, rq, collector)
-		}
-		mark := o.reads.ReadStarted(rq.PeerId(), rq.ObjectId())
 		err = requestSender.SendRequest(ctx, rq, collector)
-		if mark != "" && errors.Is(err, io.EOF) {
-			// no response: the peer has nothing this side lacks. A response tells the
-			// heads of the peer, and the handler of the object notes them.
-			o.reads.ReadDone(rq.PeerId(), rq.ObjectId(), mark)
+		// a stream that ends with no response ends with io.EOF
+		if o.reads != nil && (err == nil || errors.Is(err, io.EOF)) {
+			o.askHeads(ctx, rq, requestSender, collector)
 		}
 		return err
 	}
 	_, err = o.manager.GetObject(ctx, rq.ObjectId())
 	return err
+}
+
+// askHeads asks the peer for its heads of the object when head sync still waits for
+// the object to be read after a request to the peer has ended. The answer to a request
+// does not always tell all the heads of the peer, and the end of its stream tells
+// nothing: a connection that breaks may end it the same way.
+func (o *objectSync) askHeads(ctx context.Context, rq syncdeps.Request, sender syncdeps.RequestSender, collector syncdeps.ResponseCollector) {
+	asker, ok := collector.(syncdeps.PeerHeadsAsker)
+	if !ok || o.reads.ReadStarted(rq.PeerId(), rq.ObjectId()) == "" {
+		return
+	}
+	if err := sender.SendRequest(ctx, asker.HeadsRequest(rq.PeerId()), collector); err != nil {
+		log.Debug("failed to ask the peer for its heads", zap.String("objectId", rq.ObjectId()), zap.Error(err))
+	}
 }
 
 func (o *objectSync) SendStreamRequest(ctx context.Context, rq syncdeps.Request, receive func(stream drpc.Stream) error) (err error) {

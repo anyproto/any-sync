@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus/mock_syncstatus"
 	"github.com/anyproto/any-sync/net/peer"
@@ -864,13 +865,23 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		assert.Nil(t, req)
 	})
 
-	t.Run("a head update without changes: a tree at the heads of the peer does not differ, nothing is noted", func(t *testing.T) {
-		fx, _ := noted(t, false, theirHeads)
+	t.Run("a head update without changes: a tree at the heads of the peer is noted only while head sync waits for it", func(t *testing.T) {
+		fx, reads := noted(t, false, theirHeads)
 		defer fx.finish()
 		update := headUpdate(t, fx, false)
 		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, true)
+		reads.EXPECT().ReadStarted(peerId, objectId).Return("")
 
 		req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
+		require.NoError(t, err)
+		assert.Nil(t, req)
+
+		update = headUpdate(t, fx, false)
+		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, true)
+		reads.EXPECT().ReadStarted(peerId, objectId).Return("mark")
+		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
+
+		req, err = fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
 		require.NoError(t, err)
 		assert.Nil(t, req)
 	})
@@ -896,6 +907,44 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
 
 		req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
+		require.NoError(t, err)
+		assert.Nil(t, req)
+	})
+
+	t.Run("a head update with changes the tree has: the heads of a peer that refuses are noted when the tree is ahead", func(t *testing.T) {
+		fx, reads := noted(t, false, ahead)
+		defer fx.finish()
+		update := headUpdate(t, fx, true)
+		fx.tree.EXPECT().AddRawChangesFromPeer(gomock.Any(), peerId, gomock.Any()).Return(objecttree.AddResult{
+			OldHeads: theirHeads,
+			Heads:    theirHeads,
+			Mode:     objecttree.Nothing,
+		}, nil)
+		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(true)
+		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
+
+		req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
+		require.NoError(t, err)
+		assert.Nil(t, req)
+	})
+
+	t.Run("a head update with changes: a tree at the heads of the peer after it is noted only while head sync waits for it", func(t *testing.T) {
+		fx, reads := noted(t, false, theirHeads)
+		defer fx.finish()
+		update := headUpdate(t, fx, true)
+		added(fx, theirHeads)
+		reads.EXPECT().ReadStarted(peerId, objectId).Return("")
+
+		req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
+		require.NoError(t, err)
+		assert.Nil(t, req)
+
+		update = headUpdate(t, fx, true)
+		added(fx, theirHeads)
+		reads.EXPECT().ReadStarted(peerId, objectId).Return("mark")
+		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
+
+		req, err = fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
 		require.NoError(t, err)
 		assert.Nil(t, req)
 	})
@@ -967,8 +1016,8 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		require.NoError(t, fx.syncHandler.HandleResponse(ctx, peerId, objectId, &response.Response{Heads: theirHeads}))
 	})
 
-	t.Run("a response without changes: nothing is noted of heads the tree lacks, of no heads, of a tree at the heads", func(t *testing.T) {
-		fx, _ := noted(t, false, ahead)
+	t.Run("a response without changes: nothing is noted of heads the tree lacks, of no heads, of a tree at the heads that nobody waits for", func(t *testing.T) {
+		fx, reads := noted(t, false, ahead)
 		defer fx.finish()
 		fx.tree.EXPECT().HasChanges("other").Return(false)
 		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: objectId})
@@ -977,7 +1026,38 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 
 		fx.tree.EXPECT().HasChanges(ahead[0]).Return(true)
 		fx.tree.EXPECT().HasChanges(ahead[1]).Return(true)
+		reads.EXPECT().ReadStarted(peerId, objectId).Return("")
 		require.NoError(t, fx.syncHandler.HandleResponse(ctx, peerId, objectId, &response.Response{Heads: ahead}))
+	})
+
+	t.Run("a response without changes: a tree at the heads of the peer is noted while head sync waits for it", func(t *testing.T) {
+		fx, reads := noted(t, false, theirHeads)
+		defer fx.finish()
+		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(true)
+		reads.EXPECT().ReadStarted(peerId, objectId).Return("mark")
+		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
+
+		require.NoError(t, fx.syncHandler.HandleResponse(ctx, peerId, objectId, &response.Response{Heads: theirHeads}))
+	})
+
+	t.Run("the collector of the responses asks a peer for its heads of the tree only", func(t *testing.T) {
+		fx, _ := noted(t, false, ahead)
+		defer fx.finish()
+		asker, ok := fx.syncHandler.ResponseCollector().(syncdeps.PeerHeadsAsker)
+		require.True(t, ok)
+		req := asker.HeadsRequest(peerId)
+		assert.Equal(t, peerId, req.PeerId())
+		assert.Equal(t, objectId, req.ObjectId())
+		msg, err := req.Proto()
+		require.NoError(t, err)
+		syncMsg := msg.(*spacesyncproto.ObjectSyncMessage)
+		assert.Equal(t, spaceId, syncMsg.SpaceId)
+		treeMsg := &treechangeproto.TreeSyncMessage{}
+		require.NoError(t, treeMsg.UnmarshalVT(syncMsg.Payload))
+		fullReq := treeMsg.GetContent().GetFullSyncRequest()
+		require.NotNil(t, fullReq)
+		assert.True(t, fullReq.Probe)
+		assert.Empty(t, fullReq.Heads)
 	})
 
 	t.Run("a response of a peer that takes writes: nothing is noted, and the tree is left alone without changes", func(t *testing.T) {

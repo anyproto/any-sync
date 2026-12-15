@@ -245,45 +245,94 @@ func TestObjectSync_ApplyRequest(t *testing.T) {
 	})
 }
 
+// headsCollector is a response collector that asks a peer for its heads with rq.
+type headsCollector struct {
+	*mock_syncdeps.MockResponseCollector
+	rq syncdeps.Request
+	// peers are the peers a request was made for
+	peers []string
+}
+
+func (c *headsCollector) HeadsRequest(peerId string) syncdeps.Request {
+	c.peers = append(c.peers, peerId)
+	return c.rq
+}
+
 func TestObjectSync_ApplyRequest_PeerReads(t *testing.T) {
 	rq := synctree.NewRequest("peerId", "spaceId", "objectId", nil, nil, nil)
+	headsRq := synctree.NewProbeRequest("peerId", "spaceId", "objectId")
 	peerCtx := peer.CtxWithPeerId(ctx, "peerId")
-	// sent returns a fixture with the reads of the space, whose request for an object
-	// with the mark ends with sendErr
-	sent := func(t *testing.T, mark string, sendErr error) (*fixture, *mock_syncdeps.MockRequestSender) {
-		fx := newFixtureWithReads(t)
+	failed := fmt.Errorf("failed")
+	// sent returns a fixture, with the reads of the space when reads is set, whose
+	// request for an object ends with sendErr
+	sent := func(t *testing.T, reads bool, sendErr error) (*fixture, *mock_syncdeps.MockRequestSender, *headsCollector) {
+		fx := newFixture(t)
+		if reads {
+			fx = newFixtureWithReads(t)
+		}
 		requestSender := mock_syncdeps.NewMockRequestSender(fx.ctrl)
 		objHandler := mock_syncdeps.NewMockObjectSyncHandler(fx.ctrl)
-		responseCollector := mock_syncdeps.NewMockResponseCollector(fx.ctrl)
+		collector := &headsCollector{MockResponseCollector: mock_syncdeps.NewMockResponseCollector(fx.ctrl), rq: headsRq}
 		fx.objectManager.EXPECT().GetObject(context.Background(), "objectId").Return(syncGetter{objHandler}, nil)
-		objHandler.EXPECT().ResponseCollector().Return(responseCollector)
-		gomock.InOrder(
-			fx.reads.EXPECT().ReadStarted("peerId", "objectId").Return(mark),
-			requestSender.EXPECT().SendRequest(peerCtx, rq, responseCollector).Return(sendErr),
-		)
-		return fx, requestSender
+		objHandler.EXPECT().ResponseCollector().Return(collector)
+		requestSender.EXPECT().SendRequest(peerCtx, rq, collector).Return(sendErr)
+		return fx, requestSender, collector
 	}
 
-	t.Run("a request the peer answers with nothing has read the object", func(t *testing.T) {
-		fx, requestSender := sent(t, "mark", io.EOF)
+	for _, tc := range []struct {
+		name    string
+		sendErr error
+	}{
+		{name: "a request with responses", sendErr: nil},
+		{name: "a request with no response", sendErr: io.EOF},
+	} {
+		t.Run("the peer is asked for its heads while head sync waits for the object after "+tc.name, func(t *testing.T) {
+			fx, requestSender, collector := sent(t, true, tc.sendErr)
+			defer fx.close(t)
+			gomock.InOrder(
+				fx.reads.EXPECT().ReadStarted("peerId", "objectId").Return("mark"),
+				requestSender.EXPECT().SendRequest(peerCtx, headsRq, collector).Return(nil),
+			)
+			require.ErrorIs(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender), tc.sendErr)
+			assert.Equal(t, []string{"peerId"}, collector.peers)
+		})
+	}
+	t.Run("a failure to ask for the heads does not fail the request", func(t *testing.T) {
+		fx, requestSender, collector := sent(t, true, nil)
 		defer fx.close(t)
-		fx.reads.EXPECT().ReadDone("peerId", "objectId", "mark")
-		require.ErrorIs(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender), io.EOF)
-	})
-	t.Run("a request with responses tells nothing: the handler of the object does", func(t *testing.T) {
-		fx, requestSender := sent(t, "mark", nil)
-		defer fx.close(t)
+		fx.reads.EXPECT().ReadStarted("peerId", "objectId").Return("mark")
+		requestSender.EXPECT().SendRequest(peerCtx, headsRq, collector).Return(failed)
 		require.NoError(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
 	})
-	t.Run("a request that fails has read nothing", func(t *testing.T) {
-		fx, requestSender := sent(t, "mark", fmt.Errorf("failed"))
+	t.Run("the peer is not asked for its heads of an object nobody waits for", func(t *testing.T) {
+		fx, requestSender, collector := sent(t, true, nil)
 		defer fx.close(t)
-		require.Error(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
+		fx.reads.EXPECT().ReadStarted("peerId", "objectId").Return("")
+		require.NoError(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
+		assert.Empty(t, collector.peers)
 	})
-	t.Run("a request for an object nobody waits for tells nothing", func(t *testing.T) {
-		fx, requestSender := sent(t, "", io.EOF)
+	t.Run("the peer is not asked for its heads after a request that has failed", func(t *testing.T) {
+		fx, requestSender, collector := sent(t, true, failed)
 		defer fx.close(t)
-		require.ErrorIs(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender), io.EOF)
+		require.ErrorIs(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender), failed)
+		assert.Empty(t, collector.peers)
+	})
+	t.Run("the peer is not asked for its heads in a space without reads", func(t *testing.T) {
+		fx, requestSender, collector := sent(t, false, nil)
+		defer fx.close(t)
+		require.NoError(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
+		assert.Empty(t, collector.peers)
+	})
+	t.Run("an object whose collector cannot ask for heads is left as it is", func(t *testing.T) {
+		fx := newFixtureWithReads(t)
+		defer fx.close(t)
+		requestSender := mock_syncdeps.NewMockRequestSender(fx.ctrl)
+		objHandler := mock_syncdeps.NewMockObjectSyncHandler(fx.ctrl)
+		collector := mock_syncdeps.NewMockResponseCollector(fx.ctrl)
+		fx.objectManager.EXPECT().GetObject(context.Background(), "objectId").Return(syncGetter{objHandler}, nil)
+		objHandler.EXPECT().ResponseCollector().Return(collector)
+		requestSender.EXPECT().SendRequest(peerCtx, rq, collector).Return(nil)
+		require.NoError(t, fx.objectSync.ApplyRequest(ctx, rq, requestSender))
 	})
 }
 

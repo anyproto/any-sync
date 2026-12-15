@@ -139,7 +139,8 @@ func (r *peerReads) unread(peerId string, round uint64, remoteHeads map[string]s
 	if round < st.round {
 		return unread
 	}
-	st.round = round
+	// the round has not told yet whether it leaves anything else to read
+	st.round, st.complete = round, false
 	clear(st.asked)
 	for id := range unread {
 		st.asked[id] = remoteHeads[id]

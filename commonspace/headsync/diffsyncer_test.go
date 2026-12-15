@@ -1008,6 +1008,22 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 		assert.Zero(t, fx.syncer.unchanged)
 	})
 
+	t.Run("what was read from a peer is forgotten when it takes writes again, whatever its round comes to", func(t *testing.T) {
+		fx := newReadOnlyFixture(t, true)
+		defer fx.stop()
+		p := newConnPeer()
+		fx.round(p, hashA, false)
+		fx.walk(onlyLocal)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		require.Contains(t, fx.reads.peers, peerId)
+
+		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{p}, nil)
+		fx.gate.EXPECT().AllowPush(peerId, fx.spaceState.SpaceId).Return(true)
+		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(nil, fmt.Errorf("failed"))
+		_ = fx.diffSyncer.SyncPeriodic(ctx)
+		assert.Empty(t, fx.reads.peers)
+	})
+
 	t.Run("a peer in sync is compared in every round", func(t *testing.T) {
 		fx := newReadOnlyFixture(t, true)
 		defer fx.stop()

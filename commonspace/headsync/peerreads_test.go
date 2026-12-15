@@ -162,6 +162,20 @@ func TestPeerReads(t *testing.T) {
 
 		// what is read at the head of the peer is not asked for again
 		assert.Empty(t, r.unread(peerId, 0, map[string]string{"x": head1, "y": head2}))
+		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		assert.True(t, r.skip(p, hashA, start))
+	})
+
+	t.Run("a round that has asked leaves no walk out until it has told what else is left to read", func(t *testing.T) {
+		r := newReads()
+		p := newConnPeer()
+		r.unread(peerId, 0, nil)
+		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		require.True(t, r.skip(p, hashA, start))
+
+		r.unread(peerId, 0, nil)
+		assert.False(t, r.skip(p, hashA, start))
+		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
 		assert.True(t, r.skip(p, hashA, start))
 	})
 
