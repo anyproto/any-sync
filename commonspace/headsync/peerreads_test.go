@@ -12,22 +12,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
-	"github.com/anyproto/any-sync/net/rpc/rpctest"
 )
-
-// connPeer is a peer on a connection of its own.
-type connPeer struct {
-	rpctest.MockPeer
-	closed chan struct{}
-}
-
-func newConnPeer() connPeer {
-	return connPeer{closed: make(chan struct{})}
-}
-
-func (p connPeer) CloseChan() <-chan struct{} {
-	return p.closed
-}
 
 // spaceConfig is the config component of a space.
 type spaceConfig struct {
@@ -87,56 +72,49 @@ func TestPeerReads(t *testing.T) {
 	}
 
 	t.Run("the first round with a peer walks", func(t *testing.T) {
-		assert.False(t, newReads().skip(newConnPeer(), hashA, start))
+		assert.False(t, newReads().skip(peerId, hashA, start))
 	})
 
 	t.Run("every round walks after a round that is not complete", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: hashA, complete: false})
-		assert.False(t, r.skip(p, hashA, start.Add(time.Second)))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: false})
+		assert.False(t, r.skip(peerId, hashA, start.Add(time.Second)))
 	})
 
 	t.Run("a peer with the same hash and nothing to read is walked once in a while", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		assert.True(t, r.skip(p, hashA, start.Add(sameHashWalkEvery-time.Second)))
-		assert.False(t, r.skip(p, hashA, start.Add(sameHashWalkEvery)))
-		// a new connection does not bring that walk closer
-		assert.True(t, r.skip(newConnPeer(), hashA, start.Add(time.Second)))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		assert.True(t, r.skip(peerId, hashA, start.Add(sameHashWalkEvery-time.Second)))
+		assert.False(t, r.skip(peerId, hashA, start.Add(sameHashWalkEvery)))
 	})
 
-	t.Run("a peer with a new hash is walked a period after the last walk, at once on a new connection", func(t *testing.T) {
+	t.Run("a peer with a new hash is walked at once, whatever this side has changed", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		assert.True(t, r.skip(p, hashB, start.Add(period-time.Second)))
-		assert.False(t, r.skip(p, hashB, start.Add(period)))
-		assert.False(t, r.skip(newConnPeer(), hashB, start.Add(time.Second)))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		assert.False(t, r.skip(peerId, hashB, start))
+		assert.False(t, r.skip(peerId, totalHashes{local: "changed", remote: hashB.remote}, start))
+		// a hash the last one is a part of is a new one
+		assert.False(t, r.skip(peerId, totalHashes{local: hashA.local, remote: append(slices.Clone(hashA.remote), 0)}, start))
 	})
 
-	t.Run("a change on this side is walked a period after the last walk, at once on a new connection", func(t *testing.T) {
+	t.Run("a change on this side alone is walked a period after the last walk", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
 		changed := totalHashes{local: "changed", remote: hashA.remote}
-		assert.True(t, r.skip(p, changed, start.Add(period-time.Second)))
-		assert.False(t, r.skip(p, changed, start.Add(period)))
-		assert.False(t, r.skip(newConnPeer(), changed, start.Add(time.Second)))
+		assert.True(t, r.skip(peerId, changed, start.Add(period-time.Second)))
+		assert.False(t, r.skip(peerId, changed, start.Add(period)))
 	})
 
 	t.Run("a peer that tells no hash is walked", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		none := totalHashes{local: "l"}
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: none, complete: true})
-		assert.False(t, r.skip(p, none, start.Add(time.Second)))
+		r.compared(peerId, comparison{at: start, hashes: none, complete: true})
+		assert.False(t, r.skip(peerId, none, start.Add(time.Second)))
 	})
 
 	t.Run("every object that differs is unread at first, with its head as the mark", func(t *testing.T) {
@@ -150,33 +128,31 @@ func TestPeerReads(t *testing.T) {
 
 	t.Run("every round walks until what the last one has asked for is read", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, map[string]string{"x": head1, "y": head2})
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		assert.False(t, r.skip(p, hashA, start))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		assert.False(t, r.skip(peerId, hashA, start))
 
 		r.ReadDone(peerId, "x", r.ReadStarted(peerId, "x"))
-		assert.False(t, r.skip(p, hashA, start), "y is not read")
+		assert.False(t, r.skip(peerId, hashA, start), "y is not read")
 		r.PeerHeads(peerId, "y", heads2)
-		assert.True(t, r.skip(p, hashA, start))
+		assert.True(t, r.skip(peerId, hashA, start))
 
 		// what is read at the head of the peer is not asked for again
 		assert.Empty(t, r.unread(peerId, 0, map[string]string{"x": head1, "y": head2}))
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		assert.True(t, r.skip(p, hashA, start))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		assert.True(t, r.skip(peerId, hashA, start))
 	})
 
 	t.Run("a round that has asked leaves no walk out until it has told what else is left to read", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		require.True(t, r.skip(p, hashA, start))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		require.True(t, r.skip(peerId, hashA, start))
 
 		r.unread(peerId, 0, nil)
-		assert.False(t, r.skip(p, hashA, start))
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		assert.True(t, r.skip(p, hashA, start))
+		assert.False(t, r.skip(peerId, hashA, start))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		assert.True(t, r.skip(peerId, hashA, start))
 	})
 
 	t.Run("the heads of a peer count in any order", func(t *testing.T) {
@@ -191,38 +167,35 @@ func TestPeerReads(t *testing.T) {
 
 	t.Run("of rounds at once the one that has started last counts", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		first, last := r.startRound(), r.startRound()
 		assert.ElementsMatch(t, []string{"x", "y"}, ids(r.unread(peerId, last, map[string]string{"x": head1, "y": head2})))
 		// the first round has walked before the peer has changed y: y stays asked for
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, first, map[string]string{"x": head1})))
 		assert.Equal(t, head2, r.ReadStarted(peerId, "y"))
-		r.compared(p, comparison{at: start, hashes: hashB, round: last, complete: true})
-		r.compared(p, comparison{at: start.Add(time.Second), hashes: hashA, round: first})
+		r.compared(peerId, comparison{at: start, hashes: hashB, round: last, complete: true})
+		r.compared(peerId, comparison{at: start.Add(time.Second), hashes: hashA, round: first})
 		r.ReadDone(peerId, "x", head1)
-		assert.False(t, r.skip(p, hashB, start.Add(time.Second)))
+		assert.False(t, r.skip(peerId, hashB, start.Add(time.Second)))
 		r.ReadDone(peerId, "y", head2)
-		assert.True(t, r.skip(p, hashB, start.Add(time.Second)))
+		assert.True(t, r.skip(peerId, hashB, start.Add(time.Second)))
 	})
 
 	t.Run("a round counts while none that has started later has walked", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		first := r.startRound()
 		r.startRound()
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, first, map[string]string{"x": head1})))
-		r.compared(p, comparison{at: start, hashes: hashA, round: first, complete: true})
+		r.compared(peerId, comparison{at: start, hashes: hashA, round: first, complete: true})
 		r.ReadDone(peerId, "x", r.ReadStarted(peerId, "x"))
-		assert.True(t, r.skip(p, hashA, start.Add(time.Second)))
+		assert.True(t, r.skip(peerId, hashA, start.Add(time.Second)))
 	})
 
 	t.Run("an object that does not differ any more is not waited for", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, map[string]string{"x": head1})
 		assert.Empty(t, r.unread(peerId, 0, nil))
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
-		assert.True(t, r.skip(p, hashA, start))
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
+		assert.True(t, r.skip(peerId, hashA, start))
 		assert.Empty(t, r.ReadStarted(peerId, "x"))
 	})
 
@@ -236,40 +209,37 @@ func TestPeerReads(t *testing.T) {
 
 	t.Run("a read that started before the walk has asked at another head does not count", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, map[string]string{"x": head1})
 		mark := r.ReadStarted(peerId, "x")
 		r.unread(peerId, 0, map[string]string{"x": head2})
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
 		r.ReadDone(peerId, "x", mark)
-		assert.False(t, r.skip(p, hashA, start))
+		assert.False(t, r.skip(peerId, hashA, start))
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, 0, map[string]string{"x": head2})))
 	})
 
 	t.Run("a read without a mark does not count", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, map[string]string{"x": ""})
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
 		assert.Empty(t, r.ReadStarted(peerId, "x"))
 		r.ReadDone(peerId, "x", "")
 		r.ReadDone("otherPeer", "x", head1)
-		assert.False(t, r.skip(p, hashA, start))
+		assert.False(t, r.skip(peerId, hashA, start))
 		// an object whose head the walk has not told stays unread
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, 0, map[string]string{"x": ""})))
 	})
 
 	t.Run("heads of the peer other than the asked ones are noted and leave the object asked for", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, map[string]string{"x": head1})
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
 		r.PeerHeads(peerId, "x", heads2)
-		assert.False(t, r.skip(p, hashA, start))
+		assert.False(t, r.skip(peerId, hashA, start))
 
 		// the read of the walk ends: the heads noted since stay
 		r.ReadDone(peerId, "x", head1)
-		assert.True(t, r.skip(p, hashA, start))
+		assert.True(t, r.skip(peerId, hashA, start))
 		assert.Empty(t, r.unread(peerId, 0, map[string]string{"x": head2}))
 	})
 
@@ -290,13 +260,12 @@ func TestPeerReads(t *testing.T) {
 
 	t.Run("a peer that is forgotten is walked from the start", func(t *testing.T) {
 		r := newReads()
-		p := newConnPeer()
 		r.unread(peerId, 0, nil)
-		r.compared(p, comparison{at: start, hashes: hashA, complete: true})
+		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
 		r.PeerHeads(peerId, "x", heads1)
 		r.forget(peerId)
 		assert.Empty(t, r.peers)
-		assert.False(t, r.skip(p, hashA, start))
+		assert.False(t, r.skip(peerId, hashA, start))
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, 0, map[string]string{"x": head1})))
 	})
 

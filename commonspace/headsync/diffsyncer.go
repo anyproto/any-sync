@@ -166,7 +166,7 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic boo
 	opts := walkOpts{heads: round.tracked}
 	if round.tracked && periodic {
 		opts.skip = func(remoteHash []byte) bool {
-			return d.reads.skip(p, totalHashes{local: round.localHash, remote: remoteHash}, round.startedAt)
+			return d.reads.skip(p.Id(), totalHashes{local: round.localHash, remote: remoteHash}, round.startedAt)
 		}
 	}
 	ids, err := d.diffManager.tryDiff(ctx, NewRemoteDiff(d.spaceId, round.client), opts)
@@ -246,6 +246,7 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 			}
 		}
 	}
+	gated.OtherUnread = isAcl || syncStorage
 	// if we removed acl head from the list
 	if isAcl {
 		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
@@ -266,7 +267,7 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	}
 	if round.tracked {
 		// complete: the handoff has left nothing to read but what the round has asked for
-		d.reads.compared(p, comparison{
+		d.reads.compared(p.Id(), comparison{
 			at:       round.startedAt,
 			hashes:   totalHashes{local: round.localHash, remote: ids.remoteHash},
 			round:    round.number,

@@ -11,7 +11,6 @@ import (
 	"github.com/anyproto/any-sync/app/ldiff"
 	"github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
-	"github.com/anyproto/any-sync/net/peer"
 )
 
 const (
@@ -34,9 +33,10 @@ func NewPeerReads() syncdeps.PeerReads {
 //
 // A walk is done when this side lacks no object of the peer and has read, of every
 // object that differs, all that the peer had. Until the last walk is done every round
-// walks. After that a round walks only when the hash of one of the sides has changed,
-// and then not sooner than a read-only period after the last walk, unless the
-// connection is a new one: what changes at the peer comes over the stream.
+// walks. After that a round walks when the hash of the peer has changed: not all that
+// changes at the peer is sure to come over the stream. A change of this side alone
+// leaves nothing to read, and is walked not sooner than a read-only period after the
+// last walk.
 //
 // Rounds with one peer may run at once. The one that has started last is the one that
 // counts.
@@ -98,19 +98,22 @@ func (r *peerReads) ReadDone(peerId, objectId, mark string) {
 
 // skip reports whether a periodic round at now, with the hashes of the two sides, leaves
 // the walk with the peer out.
-func (r *peerReads) skip(p peer.Peer, hashes totalHashes, now time.Time) bool {
+func (r *peerReads) skip(peerId string, hashes totalHashes, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st, ok := r.peers[p.Id()]
+	st, ok := r.peers[peerId]
 	// a peer that tells no hash is not known to be the same
 	if !ok || !st.complete || len(st.asked) > 0 || len(hashes.remote) == 0 {
 		return false
 	}
+	if !bytes.Equal(st.hashes.remote, hashes.remote) {
+		return false
+	}
 	since := now.Sub(st.walkedAt)
-	if st.hashes.equal(hashes) {
+	if st.hashes.local == hashes.local {
 		return since < sameHashWalkEvery
 	}
-	return st.conn == p.CloseChan() && since < r.period
+	return since < r.period
 }
 
 // startRound returns the number of a new round.
@@ -155,14 +158,14 @@ func (r *peerReads) unread(peerId string, round uint64, remoteHeads map[string]s
 
 // compared records a comparison of the objects with the peer, unless a round that has
 // started later has asked already.
-func (r *peerReads) compared(p peer.Peer, c comparison) {
+func (r *peerReads) compared(peerId string, c comparison) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := r.peer(p.Id())
+	st := r.peer(peerId)
 	if c.round < st.round {
 		return
 	}
-	st.walkedAt, st.hashes, st.conn, st.complete = c.at, c.hashes, p.CloseChan(), c.complete
+	st.walkedAt, st.hashes, st.complete = c.at, c.hashes, c.complete
 }
 
 // forget drops what was read from the peer: it takes the writes of this account.
@@ -203,8 +206,6 @@ type peerRead struct {
 	asked map[string]string
 	// hashes are those of the two sides at the last walk
 	hashes totalHashes
-	// conn is closed with the connection the last walk went over
-	conn <-chan struct{}
 	// round is the number of the round the asked objects are of
 	round uint64
 	// complete tells that the last walk has left nothing to read but the asked objects
@@ -227,8 +228,4 @@ type comparison struct {
 type totalHashes struct {
 	local  string
 	remote []byte
-}
-
-func (h totalHashes) equal(other totalHashes) bool {
-	return h.local == other.local && bytes.Equal(h.remote, other.remote)
 }

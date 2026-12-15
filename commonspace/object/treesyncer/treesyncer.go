@@ -31,7 +31,8 @@ type PullFilter interface {
 }
 
 // GatedRound is what a head sync round has found against a peer that would refuse the
-// writes of this account.
+// writes of this account. A round with no Existing, no Missing and no OtherUnread has
+// left nothing of the peer to read.
 type GatedRound struct {
 	// Existing are the objects both sides have, of which the peer may have something
 	// this side lacks
@@ -41,6 +42,9 @@ type GatedRound struct {
 	// Withheld are the objects of which the peer has nothing this side lacks, and this
 	// side something the peer would refuse
 	Withheld []string
+	// OtherUnread tells that the peer may have acl records or key-value values this side
+	// lacks. Head sync reads them itself, they are in none of the lists.
+	OtherUnread bool
 }
 
 // GatedSyncer is an optional extension of the registered TreeSyncer. For a peer that
@@ -48,19 +52,18 @@ type GatedRound struct {
 // place of SyncAll, once in every round with a peer that has the space. A peer without
 // the space gets no call: the space is not pushed to it. Existing and Missing
 // sync as in SyncAll: head sync learns from the sync of an Existing object with the
-// peer that it is read, and compares the objects in every round until all are and none
-// is missing. Withheld are not in sync with the peer, and asking it for them is of no
+// peer that it is read, and compares the objects in every round until one has left
+// nothing to read. Withheld are not in sync with the peer, and asking it for them is of no
 // use until it takes writes again. A TreeSyncer without the extension gets SyncAll in
 // every round, with the withheld objects among the existing ones, and every round
 // compares the objects.
 type GatedSyncer interface {
-	// SyncGated is called in a round that has compared the objects. The round is empty
-	// when the two sides are in sync.
+	// SyncGated is called in a round that has compared the objects.
 	SyncGated(ctx context.Context, p peer.Peer, round GatedRound) error
 	// SyncUnchanged is called in a periodic round that has not compared the objects: the
-	// last comparison has left nothing to read, and what the peer has got since comes
-	// over the stream. The Existing objects of the last SyncGated are read, so all it
-	// has told of are withheld now. The next comparison tells of the objects either
-	// side has changed since, a read-only period after the last one (see config.Config).
+	// last comparison has left nothing to read and the peer has not changed since. The
+	// Existing objects of the last SyncGated are read, so all it has told of are withheld
+	// now. The next comparison comes when the peer changes; of what only this side has
+	// changed it comes a read-only period after the last one (see config.Config).
 	SyncUnchanged(ctx context.Context, p peer.Peer) error
 }
