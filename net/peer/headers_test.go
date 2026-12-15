@@ -273,7 +273,7 @@ func idleConn(t *testing.T, fx *fixture) drpc.Conn {
 	return conn
 }
 
-// While one caller delivers the headers, the others wait for it, an idle sub conn or not.
+// While the headers are on their way, requests wait for them, an idle sub conn or not.
 func TestPeer_RequestsWaitForHeaderDelivery(t *testing.T) {
 	provider := &testHeaderProvider{}
 	fx, remote := newHeaderFixture(t, provider)
@@ -318,11 +318,39 @@ func TestPeer_RequestsWaitForHeaderDelivery(t *testing.T) {
 	close(hold)
 	delivered := <-deliverer
 	require.NoError(t, delivered.err)
-	assert.NotSame(t, idle, delivered.conn)
 	waited := <-waiter
 	require.NoError(t, waited.err)
-	assert.Same(t, idle, waited.conn, "the waiter takes the pool as usual once the headers are there")
+	assert.NotSame(t, delivered.conn, waited.conn)
+	assert.Contains(t, []drpc.Conn{delivered.conn, waited.conn}, idle, "the pool serves as usual once the headers are there")
 	assert.Equal(t, []string{"v1"}, remote.wait(t, 2))
+}
+
+// A delivery that takes long holds no request back for longer than the wait.
+func TestPeer_RequestsDoNotWaitForSlowHeaderDelivery(t *testing.T) {
+	provider := &testHeaderProvider{}
+	fx, remote := newHeaderFixture(t, provider)
+	defer fx.finish()
+	fx.headerWait = 20 * time.Millisecond
+	idle := idleConn(t, fx)
+
+	hold := make(chan struct{})
+	remote.hold.Store(&hold)
+	provider.set("v1")
+	for range 2 {
+		conn, err := fx.AcquireDrpcConn(ctx)
+		require.NoError(t, err)
+		assert.Same(t, idle, conn)
+		assert.Zero(t, fx.HeadersSent())
+		fx.mu.Lock()
+		assert.NotNil(t, fx.headerRefresh, "the delivery goes on")
+		assert.Zero(t, fx.headerFails)
+		fx.mu.Unlock()
+		fx.ReleaseDrpcConn(ctx, conn)
+	}
+
+	close(hold)
+	require.Eventually(t, func() bool { return fx.HeadersSent() == 1 }, time.Second, time.Millisecond)
+	assert.Equal(t, []string{"v1"}, remote.wait(t, 2), "one delivery for the two requests")
 }
 
 func TestPeer_HeadersSent(t *testing.T) {
@@ -517,7 +545,8 @@ func TestPeer_HeadersThatDoNotFitAreNotSent(t *testing.T) {
 	defer fx.finish()
 
 	idle := idleConn(t, fx)
-	assert.Equal(t, uint64(1), fx.sentHeaderGen.Load(), "the generation is not offered again")
+	assert.Equal(t, uint64(1), fx.skippedHeaderGen.Load(), "the generation is not offered again")
+	assert.Zero(t, fx.HeadersSent(), "the remote has not got it")
 	conn, err := fx.AcquireDrpcConn(ctx)
 	require.NoError(t, err)
 	assert.Same(t, idle, conn, "nothing to deliver, so no new sub conn")
@@ -590,11 +619,15 @@ func TestPeer_IncomingHeadersReachPeerContext(t *testing.T) {
 
 // A caller whose own context ends while it delivers gets that error, and its giving up
 // holds nobody back: the next request delivers.
-func TestPeer_HeaderDeliveryRespectsContext(t *testing.T) {
+// A caller that gives up leaves at once. The delivery goes on, and how it ends tells of
+// the remote: a failure pauses the next one.
+func TestPeer_HeaderDeliveryOutlivesItsCaller(t *testing.T) {
 	provider := &testHeaderProvider{}
 	provider.set("v1")
 	fx := newFixtureCtx(t, CtxWithHeaderProvider(CtxWithPeerId(context.Background(), "p1"), provider))
 	defer fx.finish()
+	fx.headerTimeout = 100 * time.Millisecond
+	fx.headerPause = time.Hour
 	remote := &headerRemote{}
 	gomock.InOrder(
 		fx.mc.EXPECT().Open(gomock.Any()).DoAndReturn(func(ctx context.Context) (net.Conn, error) {
@@ -607,17 +640,77 @@ func TestPeer_HeaderDeliveryRespectsContext(t *testing.T) {
 	)
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer cancel()
+	started := time.Now()
 	_, err := fx.AcquireDrpcConn(cctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), fx.headerTimeout)
 	fx.mu.Lock()
-	assert.Nil(t, fx.headerRefresh)
+	assert.NotNil(t, fx.headerRefresh)
 	assert.Zero(t, fx.headerFails)
-	assert.True(t, fx.headerRetryAt.IsZero())
 	fx.mu.Unlock()
 
+	require.Eventually(t, func() bool {
+		fx.mu.Lock()
+		defer fx.mu.Unlock()
+		return fx.headerRefresh == nil
+	}, time.Second, time.Millisecond)
+	fx.mu.Lock()
+	assert.Equal(t, 1, fx.headerFails)
+	assert.Greater(t, time.Until(fx.headerRetryAt), time.Minute)
+	fx.mu.Unlock()
+
+	// within the pause the sub conn a request opens carries the headers
 	_, err = fx.AcquireDrpcConn(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"v1"}, remote.wait(t, 1))
+}
+
+// Sub conns that carry headers open their streams in the order of their generations: the
+// remote keeps the headers of the stream it has accepted last.
+func TestPeer_HeaderStreamsOpenInGenerationOrder(t *testing.T) {
+	provider := &testHeaderProvider{}
+	provider.set("v1")
+	fx := newFixtureCtx(t, CtxWithHeaderProvider(CtxWithPeerId(context.Background(), "p1"), provider))
+	defer fx.finish()
+	remote := &headerRemote{}
+	var (
+		opens  atomic.Int32
+		opened = make(chan struct{})
+	)
+	fx.mc.EXPECT().Open(gomock.Any()).DoAndReturn(func(context.Context) (net.Conn, error) {
+		// the first stream is slow to open
+		if opens.Add(1) == 1 {
+			<-opened
+		}
+		return remote.open(t), nil
+	}).Times(2)
+
+	results := make(chan error, 2)
+	open := func() {
+		_, _, err := fx.openDrpcConn(ctx, true)
+		results <- err
+	}
+	go open()
+	require.Eventually(t, func() bool { return opens.Load() == 1 }, time.Second, time.Millisecond)
+	provider.set("v2")
+	go open()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, int32(1), opens.Load(), "the second stream waits for the first to open")
+
+	close(opened)
+	require.NoError(t, <-results)
+	require.NoError(t, <-results)
+	assert.Equal(t, uint64(2), fx.HeadersSent())
+
+	// a caller that gives up while it waits opens nothing
+	fx.headerOpen <- struct{}{}
+	provider.set("v3")
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	_, carried, err := fx.openDrpcConn(cctx, true)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.False(t, carried)
+	<-fx.headerOpen
 }
 
 // A generation that comes while another is being delivered follows it.
