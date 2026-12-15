@@ -180,6 +180,8 @@ type plan struct {
 	lost map[string]struct{}
 	// endAt is when the next grant, or the receipt, ends; zero when none does
 	endAt time.Time
+	// saveAt is when a save that failed is tried again, zero when the state is saved
+	saveAt time.Time
 	// horizon is the end the client has planned to: that of the last new receipt when it
 	// came, by the coordinator's clock
 	horizon uint64
@@ -465,10 +467,13 @@ func (c *client) step(ctx context.Context) (next time.Time) {
 	if c.endDue() {
 		c.notify()
 	}
+	if c.saveDue() {
+		c.save(ctx)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	next = c.plan.fetchAt
-	for _, at := range []time.Time{c.plan.checkAt, c.plan.endAt} {
+	for _, at := range []time.Time{c.plan.checkAt, c.plan.endAt, c.plan.saveAt} {
 		if !at.IsZero() && at.Before(next) {
 			next = at
 		}
@@ -665,13 +670,20 @@ func (c *client) lostPace(now time.Time) (pace time.Duration, waits bool) {
 // fetchDelay returns the time to the next fetch after an answer; fresh tells that the
 // answer is another receipt than the one held before it. The lock is held.
 func (c *client) fetchDelay(now time.Time, rc *receipt, retrySeconds uint32, fresh bool) time.Duration {
+	scheduled := c.scheduled(now, rc, retrySeconds, fresh)
 	if !c.plan.expectSince.IsZero() {
 		_, gained := firstMissing(rc.rights(now), c.plan.expectRights)
 		if delay, more := expectAfter(now.Sub(c.plan.expectSince)); more && !gained {
-			return delay
+			// a receipt that ends sooner is renewed in time
+			return min(delay, scheduled)
 		}
 		c.plan.expectSince, c.plan.expectRights = time.Time{}, nil
 	}
+	return scheduled
+}
+
+// scheduled returns the time to the next fetch that the receipt asks for. The lock is held.
+func (c *client) scheduled(now time.Time, rc *receipt, retrySeconds uint32, fresh bool) time.Duration {
 	switch {
 	case rc == nil:
 		return retryAfter(retrySeconds)
@@ -720,9 +732,22 @@ func (c *client) save(ctx context.Context) {
 		return
 	}
 	st := c.State()
-	if err := c.store.SaveReceipt(ctx, c.networkId, c.accountId, Saved{Receipt: st.Receipt, Enforced: st.Enforced}); err != nil {
+	err := c.store.SaveReceipt(ctx, c.networkId, c.accountId, Saved{Receipt: st.Receipt, Enforced: st.Enforced})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.plan.saveAt = time.Time{}
+	if err != nil {
 		log.Warn("can't save the sync receipt", zap.Error(err))
+		c.plan.saveAt = c.now().Add(saveRetry)
 	}
+}
+
+// saveDue reports whether a save that failed is to be tried again.
+func (c *client) saveDue() bool {
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.plan.saveAt.IsZero() && !c.plan.saveAt.After(now)
 }
 
 // stillDenied returns the refusals that stand next to a new receipt: one of a write the

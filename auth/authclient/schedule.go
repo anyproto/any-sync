@@ -34,6 +34,8 @@ const (
 	expectWindow     = 15 * time.Minute
 
 	fetchTimeout = 30 * time.Second
+	// saveRetry is the pause before a save that failed is tried again
+	saveRetry    = time.Minute
 	checkTimeout = 10 * time.Second
 	// checkRetry is the pause before a node that did not answer is asked again
 	checkRetry    = 30 * time.Second

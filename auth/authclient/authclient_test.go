@@ -256,7 +256,9 @@ type memStore struct {
 	saved map[string]Saved
 	saves int
 	err   error
-	mu    sync.Mutex
+	// saveErr is what a save fails with
+	saveErr error
+	mu      sync.Mutex
 }
 
 func (s *memStore) Init(*app.App) error { return nil }
@@ -271,6 +273,9 @@ func (s *memStore) LoadReceipt(_ context.Context, networkId, account string) (Sa
 func (s *memStore) SaveReceipt(_ context.Context, networkId, account string, saved Saved) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.saveErr != nil {
+		return s.saveErr
+	}
 	if s.saved == nil {
 		s.saved = map[string]Saved{}
 	}
@@ -1217,6 +1222,23 @@ func TestReceipt_FarEnds(t *testing.T) {
 	assert.True(t, (*receipt)(nil).nextEnd(testStart).IsZero())
 }
 
+func TestClient_SaveRetry(t *testing.T) {
+	store := &memStore{saveErr: errors.New("disk")}
+	fx := newFixture(t, fixtureParams{store: store})
+	raw := fx.grant(t, true, allSpaces(testStart.Add(72*time.Hour), authproto.Permission_SyncWrite))
+	assert.Equal(t, saveRetry, fx.stepAfter(0), "a save that failed is tried again")
+	assert.Equal(t, saveRetry, fx.stepAfter(saveRetry), "and again while it fails")
+	assert.Equal(t, 1, fx.source.called())
+
+	store.mu.Lock()
+	store.saveErr = nil
+	store.mu.Unlock()
+	assert.Equal(t, 12*time.Hour-2*saveRetry, fx.stepAfter(saveRetry), "the schedule of the receipt")
+	assert.Equal(t, Saved{Receipt: raw, Enforced: true}, store.only(t))
+	assert.Equal(t, 1, store.saves)
+	assert.Equal(t, 1, fx.source.called())
+}
+
 // A replica of the coordinator that is behind signs what it knew: an answer that drops a
 // right is followed by fetches at the pace of a purchase.
 func TestClient_DroppedRight(t *testing.T) {
@@ -1315,6 +1337,22 @@ func TestClient_ExpectGrants(t *testing.T) {
 		assert.Equal(t, 12*time.Hour, fx.stepAfter(10*time.Second), "the schedule of the new receipt")
 		assert.True(t, fx.canSync(testSpace))
 	})
+	t.Run("a receipt that ends before the next question is renewed in time", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		const life = 8 * time.Second
+		short := func() {
+			now := fx.clock.Now()
+			raw := fx.issue(t, now, now.Add(life), allSpaces(lasting, syncWrite))
+			fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Receipt: raw, Enforced: true}, nil)
+		}
+		short()
+		fx.stepAfter(0)
+		fx.ExpectGrants()
+		assert.Equal(t, life/2, fx.stepAfter(0))
+		short()
+		assert.Equal(t, life/2, fx.stepAfter(life/2))
+		assert.True(t, fx.canSync(testSpace))
+	})
 	t.Run("slower after two minutes, no more after fifteen", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{})
 		fx.grant(t, true)
@@ -1360,12 +1398,12 @@ func TestClient_ExpectGrants(t *testing.T) {
 		fx.grant(t, true, allSpaces(testStart.Add(15*time.Second), syncWrite))
 		fx.stepAfter(0)
 		fx.ExpectGrants()
-		assert.Equal(t, 10*time.Second, fx.stepAfter(0))
-		assert.Equal(t, 5*time.Second, fx.stepAfter(10*time.Second), "the end of the grant comes first")
-		assert.Equal(t, 5*time.Second, fx.stepAfter(5*time.Second))
+		assert.Equal(t, 7500*time.Millisecond, fx.stepAfter(0), "the receipt is asked for before its grant ends")
+		assert.Equal(t, 5*time.Second, fx.stepAfter(10*time.Second), "and at the end at the latest")
+		assert.Equal(t, 10*time.Second, fx.stepAfter(5*time.Second))
 		assert.False(t, fx.canSync(testSpace))
 		fx.grant(t, true, allSpaces(lasting, syncWrite))
-		assert.Equal(t, 12*time.Hour, fx.stepAfter(5*time.Second))
+		assert.Equal(t, 12*time.Hour, fx.stepAfter(10*time.Second))
 		assert.True(t, fx.canSync(testSpace))
 	})
 	t.Run("failures do not slow the wait down", func(t *testing.T) {
