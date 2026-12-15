@@ -575,8 +575,6 @@ type readOnlyFixture struct {
 
 const readOnlyPeriod = time.Minute
 
-// newReadOnlyFixture returns a fixture with a push gate, the reads of the space and,
-// when extended is set, a tree syncer with the extension for gated rounds.
 // forgotten tells that nothing read from the peer is kept.
 func (fx *readOnlyFixture) forgotten(peerId string) bool {
 	fx.reads.mu.Lock()
@@ -585,6 +583,8 @@ func (fx *readOnlyFixture) forgotten(peerId string) bool {
 	return !ok || len(st.read)+len(st.asked) == 0 && !st.complete && st.walkedAt.IsZero()
 }
 
+// newReadOnlyFixture returns a fixture with a push gate, the reads of the space and,
+// when extended is set, a tree syncer with the extension for gated rounds.
 func newReadOnlyFixture(t *testing.T, extended bool) *readOnlyFixture {
 	fx := &readOnlyFixture{headSyncFixture: newHeadSyncFixture(t), localHash: "aabbcc"}
 	fx.gate = mock_syncdeps.NewMockPushGate(fx.ctrl)
