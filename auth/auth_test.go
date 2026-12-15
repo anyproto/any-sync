@@ -91,7 +91,9 @@ func (h *testHistory) GetByEpoch(_ context.Context, _ string, epoch uint64) (nod
 
 type fixtureParams struct {
 	history *testHistory
-	conf    Config
+	// noEpochs gives the network configuration no epoch
+	noEpochs bool
+	conf     Config
 }
 
 type fixture struct {
@@ -129,6 +131,9 @@ func newFixture(t *testing.T, p fixtureParams) *fixture {
 				{PeerId: coordinator, Types: []nodeconf.NodeType{nodeconf.NodeTypeCoordinator}},
 			},
 		},
+	}
+	if p.noEpochs {
+		fx.conf.Epoch = 0
 	}
 	fx.authService.now = func() time.Time {
 		fx.mu.Lock()
@@ -346,6 +351,74 @@ func TestAuth_DrainedTreeNodes_CurrentInHistory(t *testing.T) {
 		assert.True(t, fx.exempt.contains(peerId), peerId)
 	}
 	assert.Len(t, fx.exempt.drained, historyEpochs)
+}
+
+// A node saves the configuration it starts with again, under another id, when its
+// coordinator addresses differ from the saved ones: the epoch tells what is past.
+func TestAuth_DrainedTreeNodes_SavedAgain(t *testing.T) {
+	tree := func(peerId string) []nodeconf.Node {
+		return []nodeconf.Node{{PeerId: peerId, Types: []nodeconf.NodeType{nodeconf.NodeTypeTree}}}
+	}
+	var confs []nodeconf.Configuration
+	for epoch := uint64(4); epoch <= 8; epoch++ {
+		id := strconv.FormatUint(epoch, 10)
+		confs = append(confs, nodeconf.Configuration{Id: "old" + id, Epoch: epoch, Nodes: tree("tree" + id)})
+	}
+
+	t.Run("the configuration in use under another id takes no place among the past ones", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{history: &testHistory{confs: confs}, conf: Config{Enforced: true}})
+		require.True(t, fx.exempt.contains("tree4"))
+		saved, real := fx.conf, fx.conf
+		saved.Id = "-1"
+		fx.changeConf(t, saved)
+		fx.changeConf(t, real)
+		assert.True(t, fx.exempt.contains("tree4"), "the oldest of the window stays in it")
+		assert.Len(t, fx.exempt.drained, historyEpochs)
+	})
+	t.Run("a past configuration with the id of the one in use is a past one", func(t *testing.T) {
+		// both were saved again by a start each
+		history := &testHistory{confs: append(slices.Clone(confs),
+			nodeconf.Configuration{Id: "conf1", Epoch: 9, Nodes: tree("treeRemoved")},
+			nodeconf.Configuration{Id: "conf1", Epoch: 10},
+		)}
+		fx := newFixture(t, fixtureParams{history: history, conf: Config{Enforced: true}})
+		assert.True(t, fx.exempt.contains("treeRemoved"))
+		assert.False(t, fx.exempt.contains("tree4"), "out of the window")
+		assert.True(t, fx.exempt.contains("tree5"))
+	})
+	t.Run("a configuration that comes back under another id counts once", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{history: &testHistory{confs: confs}, conf: Config{Enforced: true}})
+		first, saved, next := fx.conf, fx.conf, fx.conf
+		saved.Id = "-1"
+		next.Id, next.Epoch = "conf2", 11
+		for _, conf := range []nodeconf.Configuration{next, saved, next, first, next} {
+			fx.changeConf(t, conf)
+		}
+		// epochs 6, 7, 8, 10 and 11
+		assert.Len(t, fx.exempt.drained, historyEpochs)
+		assert.False(t, fx.exempt.contains("tree5"))
+		assert.True(t, fx.exempt.contains("tree6"))
+	})
+	t.Run("a network without epochs tells its configurations apart by id", func(t *testing.T) {
+		var confs []nodeconf.Configuration
+		for _, id := range []string{"a", "b", "conf1"} {
+			confs = append(confs, nodeconf.Configuration{Id: id, Nodes: tree("tree-" + id)})
+		}
+		history := &testHistory{confs: confs[1:]}
+		fx := newFixture(t, fixtureParams{history: history, noEpochs: true, conf: Config{Enforced: true}})
+		// the history has one configuration per epoch, and both have none
+		assert.Len(t, fx.exempt.drained, 1)
+		assert.True(t, fx.exempt.contains("tree-b"))
+		prev := fx.conf
+		next := fx.conf
+		next.Id = "conf2"
+		fx.changeConf(t, next)
+		assert.Len(t, fx.exempt.drained, 2)
+		fx.changeConf(t, prev)
+		assert.Len(t, fx.exempt.drained, 3)
+		fx.changeConf(t, next)
+		assert.Len(t, fx.exempt.drained, 3, "the same id counts once")
+	})
 }
 
 // respell returns other encodings of a marshalled public key.
