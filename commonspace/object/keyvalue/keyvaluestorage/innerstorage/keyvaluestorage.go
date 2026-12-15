@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strings"
+	"sync"
 
 	anystore "github.com/anyproto/any-store"
 	"github.com/anyproto/any-store/anyenc"
@@ -52,6 +53,8 @@ type storage struct {
 	// rejected. Mutated only inside Set, which callers serialize (the outer
 	// storage holds its mutex around every write).
 	watermarks map[string]int64
+	// watermarksMu lets WatermarkTs read beside a Set
+	watermarksMu sync.RWMutex
 }
 
 func New(ctx context.Context, storageName string, headStorage headstorage.HeadStorage, store anystore.DB) (kv KeyValueStorage, err error) {
@@ -220,11 +223,13 @@ func (s *storage) Set(ctx context.Context, values ...KeyValue) (result SetResult
 			_ = tx.Rollback()
 		}
 		if err == nil {
+			s.watermarksMu.Lock()
 			for prefix, t := range res.watermarks {
 				if t > s.watermarks[prefix] {
 					s.watermarks[prefix] = t
 				}
 			}
+			s.watermarksMu.Unlock()
 			return
 		}
 		// The diff already contains this call's mutations but the tx did not
@@ -264,6 +269,8 @@ func (s *storage) Set(ctx context.Context, values ...KeyValue) (result SetResult
 }
 
 func (s *storage) WatermarkTs(key string) int64 {
+	s.watermarksMu.RLock()
+	defer s.watermarksMu.RUnlock()
 	var maxTs int64
 	for prefix, t := range s.watermarks {
 		if t > maxTs && strings.HasPrefix(key, prefix) {

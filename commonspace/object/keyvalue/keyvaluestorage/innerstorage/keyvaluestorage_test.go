@@ -240,6 +240,29 @@ func TestWatermarkDropsOlderRows(t *testing.T) {
 
 // TestWatermarkRejectsLateArrivals: rows under the prefix older than an
 // applied watermark are discarded on arrival; equal-or-newer rows apply.
+// A sync round reads the watermarks while a deletion is applied.
+func TestWatermarkReadBesideSet(t *testing.T) {
+	st := newTestStorage(t)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				st.WatermarkTs("p0/key")
+			}
+		}
+	}()
+	for i := range 200 {
+		mustSet(t, st, wmKV(fmt.Sprintf("p%d/", i), "peerW", int64(i+1)))
+	}
+	close(stop)
+	<-done
+	require.Equal(t, int64(200), st.WatermarkTs("p199/key"))
+}
+
 func TestWatermarkRejectsLateArrivals(t *testing.T) {
 	storage := newTestStorage(t)
 	mustSet(t, storage, wmKV("read/sp1/", "peerA", 100))
