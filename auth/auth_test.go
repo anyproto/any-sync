@@ -797,14 +797,42 @@ func TestAuth_AccountCache(t *testing.T) {
 		otherCtx := peer.CtxWithIdentity(peer.CtxWithPeerId(context.Background(), clientPeer), fx.identity(t, other))
 		assert.False(t, fx.IsAllow(otherCtx, syncWrite))
 	})
+	t.Run("the first write of a connection brings its renewed receipt to the other connections", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+		old := fx.conn(t, fx.receipt(t, allSpaces(testNow+100, authproto.Permission_SyncWrite)))
+		require.True(t, fx.IsAllow(old, syncWrite))
+		// the receipt came with the handshake: no CheckAuth follows
+		renewed := fx.conn(t, fx.receipt(t, allSpaces(day, authproto.Permission_SyncWrite)))
+		assert.Equal(t, testNow+100, fx.Inspect(fx.conn(t, nil), syncWrite).ValidUntil)
+		// the cache allows the write, and takes the receipt
+		require.True(t, fx.IsAllow(renewed, syncWrite))
+		assert.Equal(t, allowed(fx, day), fx.Inspect(fx.conn(t, nil), syncWrite))
+		fx.setNow(testNow + 100)
+		assert.True(t, fx.IsAllow(fx.conn(t, nil), syncWrite), "a connection without a receipt, past the old end")
+		fx.setNow(testNow)
+		verified := fx.verified("ok")
+		for range 10 {
+			require.True(t, fx.IsAllow(renewed, syncWrite))
+		}
+		assert.Equal(t, verified, fx.verified("ok"), "one signature check per receipt")
+	})
+	t.Run("a write does not take a receipt of another account or one that has ended", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+		require.True(t, fx.IsAllow(fx.conn(t, fx.receipt(t, allSpaces(testNow+100, authproto.Permission_SyncWrite))), syncWrite))
+		other, _, err := crypto.GenerateRandomEd25519KeyPair()
+		require.NoError(t, err)
+		foreign := fx.issue(t, ReceiptParams{Account: other.GetPublic(), Grants: []*authproto.Grant{allSpaces(day, authproto.Permission_SyncWrite)}, IssuedAt: testNow - 3600, ValidUntil: testNow - 3600 + 86400})
+		ended := fx.issue(t, ReceiptParams{Account: fx.account.GetPublic(), Grants: []*authproto.Grant{allSpaces(day, authproto.Permission_SyncWrite)}, IssuedAt: testNow - 7200, ValidUntil: testNow - 1})
+		for _, raw := range [][]byte{foreign, ended, []byte("no receipt")} {
+			require.True(t, fx.IsAllow(fx.conn(t, raw), syncWrite), "the cache allows the write")
+		}
+		assert.Equal(t, testNow+100, fx.Inspect(fx.conn(t, nil), syncWrite).ValidUntil)
+	})
 	t.Run("Inspect brings a renewed receipt to the other connections", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
 		old := fx.conn(t, fx.receipt(t, allSpaces(testNow+100, authproto.Permission_SyncWrite)))
 		require.True(t, fx.IsAllow(old, syncWrite))
 		renewed := fx.conn(t, fx.receipt(t, allSpaces(day, authproto.Permission_SyncWrite)))
-		// IsAllow has what it needs in the cache and leaves the renewed receipt alone
-		require.True(t, fx.IsAllow(renewed, syncWrite))
-		assert.Equal(t, testNow+100, fx.Inspect(fx.conn(t, nil), syncWrite).ValidUntil)
 		// CheckAuth after a renewal runs Inspect
 		assert.Equal(t, allowed(fx, day), fx.Inspect(renewed, syncWrite))
 		assert.Equal(t, allowed(fx, day), fx.Inspect(old, syncWrite))
@@ -892,11 +920,11 @@ func TestAuth_VerifiesOncePerHeaders(t *testing.T) {
 	assert.Equal(t, float64(1), fx.verified("malformed"))
 	assert.Equal(t, float64(1), fx.accountCount())
 
-	// the same bytes on another connection are another set of headers; the cache covers
-	// syncWrite, and what the cache allows needs no look at the receipt
+	// the same bytes on another connection are another set of headers: its first write
+	// looks at the receipt, though the cache covers syncWrite
 	junk := fx.conn(t, []byte("junk"))
 	fx.IsAllow(junk, syncWrite)
-	assert.Equal(t, float64(1), fx.verified("malformed"))
+	assert.Equal(t, float64(2), fx.verified("malformed"))
 	fx.IsAllow(junk, Action{SpaceId: testSpace, Perm: authproto.Permission_FileWrite})
 	assert.Equal(t, float64(2), fx.verified("malformed"))
 }

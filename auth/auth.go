@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -137,6 +138,19 @@ type receipt struct {
 	account    accountKey
 	issuedAt   uint64
 	validUntil uint64
+	// merged tells that the grants are in the cache of the account
+	merged atomic.Bool
+}
+
+// status returns what the receipt is to the account at now: TokenValid when it counts.
+func (rc *receipt) status(account accountKey, now uint64) authproto.TokenStatus {
+	switch {
+	case rc == nil || rc.account != account || rc.issuedAt > now+uint64(clockLeeway/time.Second):
+		return authproto.TokenStatus_TokenInvalid
+	case rc.validUntil <= now:
+		return authproto.TokenStatus_TokenExpired
+	}
+	return authproto.TokenStatus_TokenValid
 }
 
 type authService struct {
@@ -253,18 +267,20 @@ func (s *authService) evaluate(ctx context.Context, action Action, refresh bool)
 	now := uint64(s.now().Unix())
 
 	grantUntil, receiptUntil := s.cached(account, action)
+	rc, sent := s.receiptOf(ctx)
 	if grantUntil > now && !refresh {
+		// a renewed receipt that came with a handshake reaches the cache with the
+		// first write of its connection, though the cache allows the write already
+		if sent && rc != nil && !rc.merged.Load() && rc.status(account, now) == authproto.TokenStatus_TokenValid {
+			s.remember(account, rc)
+		}
 		return State{ValidUntil: grantUntil, Status: authproto.TokenStatus_TokenValid, Enforced: st.Enforced, Allowed: true}
 	}
 
 	st.Status = authproto.TokenStatus_TokenMissing
-	if rc, sent := s.receiptOf(ctx); sent {
-		switch {
-		case rc == nil || rc.account != account || rc.issuedAt > now+uint64(clockLeeway/time.Second):
-			st.Status = authproto.TokenStatus_TokenInvalid
-		case rc.validUntil <= now:
-			st.Status = authproto.TokenStatus_TokenExpired
-		default:
+	if sent {
+		if st.Status = rc.status(account, now); st.Status == authproto.TokenStatus_TokenValid {
+			st.Status = authproto.TokenStatus_TokenMissing
 			s.remember(account, rc)
 			grantUntil = max(grantUntil, rc.grants.end(action.Perm, action.SpaceId))
 			receiptUntil = max(receiptUntil, rc.validUntil)
@@ -349,6 +365,7 @@ func (s *authService) verifyReceipt(raw []byte) (rc *receipt, err error) {
 // of the account and is not kept: the cache holds accounts with grants only.
 func (s *authService) remember(account accountKey, rc *receipt) {
 	if rc.grants.empty() {
+		rc.merged.Store(true)
 		return
 	}
 	s.mu.RLock()
@@ -356,6 +373,7 @@ func (s *authService) remember(account accountKey, rc *receipt) {
 	known := acc != nil && acc.receiptUntil >= rc.validUntil && acc.grants.includes(&rc.grants)
 	s.mu.RUnlock()
 	if known {
+		rc.merged.Store(true)
 		return
 	}
 	s.mu.Lock()
@@ -369,6 +387,7 @@ func (s *authService) remember(account accountKey, rc *receipt) {
 	}
 	acc.grants.merge(&rc.grants)
 	acc.receiptUntil = max(acc.receiptUntil, rc.validUntil)
+	rc.merged.Store(true)
 }
 
 // sweep drops the accounts whose receipts have all ended, and of the others the spaces
