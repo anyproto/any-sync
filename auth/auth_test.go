@@ -212,6 +212,10 @@ func (fx *fixture) verified(result string) float64 {
 	return counterValue(fx.metrics.verified.WithLabelValues(result))
 }
 
+func (fx *fixture) checked(op, status string) float64 {
+	return counterValue(fx.metrics.checked.WithLabelValues(op, status))
+}
+
 func (fx *fixture) denied(op, reason string, enforced bool) float64 {
 	return counterValue(fx.metrics.denied.WithLabelValues(op, reason, strconv.FormatBool(enforced)))
 }
@@ -593,13 +597,60 @@ func TestAuth_Enforcement(t *testing.T) {
 			assert.False(t, st.Allowed, "the grant does not depend on enforcement: %s", reason)
 			assert.Equal(t, float64(1), fx.denied("blockPush", reason, enforced), "counted once, by IsAllow only: %s", reason)
 			assert.Zero(t, fx.denied("blockPush", reason, !enforced), reason)
+			assert.Equal(t, float64(1), fx.checked("blockPush", reason), reason)
 		}
+		assert.Zero(t, fx.checked("blockPush", statusValid))
 
 		assert.True(t, fx.IsAllow(paid, upload))
 		assert.Equal(t, !enforced, fx.IsAllow(paid, syncWrite), "another permission")
 		assert.Equal(t, float64(1), fx.denied("test", reasonNoGrant, enforced))
 		assert.Equal(t, float64(1), fx.denied("blockPush", reasonNoGrant, enforced), "an allowed write is not counted")
+		assert.Equal(t, float64(1), fx.checked("blockPush", statusValid), "every write of a client is checked")
+		assert.Equal(t, float64(1), fx.checked("test", reasonNoGrant))
+		assert.Equal(t, float64(1), fx.checked("blockPush", reasonNoGrant))
 	}
+}
+
+func TestAuth_CheckedWrites(t *testing.T) {
+	const op = "test"
+	t.Run("a client older than the headers counts as an old version", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		old := peer.CtxWithProtoVersion(fx.conn(t, nil), headersProtoVersion-1)
+		assert.True(t, fx.IsAllow(old, syncWrite))
+		assert.Equal(t, float64(1), fx.checked(op, statusOldVersion))
+		assert.Zero(t, fx.checked(op, reasonMissing))
+		assert.Equal(t, float64(1), fx.denied(op, reasonMissing, false), "the reason of the denial stays")
+	})
+
+	t.Run("also when another connection of the account has presented a grant", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+		granted := fx.conn(t, fx.receipt(t, allSpaces(testNow+3600, authproto.Permission_SyncWrite)))
+		require.True(t, fx.IsAllow(peer.CtxWithProtoVersion(granted, headersProtoVersion), syncWrite))
+		require.Equal(t, float64(1), fx.checked(op, statusValid))
+
+		old := peer.CtxWithProtoVersion(fx.conn(t, nil), headersProtoVersion-1)
+		assert.True(t, fx.IsAllow(old, syncWrite))
+		assert.Equal(t, float64(1), fx.checked(op, statusOldVersion))
+		assert.Equal(t, float64(1), fx.checked(op, statusValid))
+	})
+
+	t.Run("a client with the headers and no receipt counts as missing", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		assert.True(t, fx.IsAllow(peer.CtxWithProtoVersion(fx.conn(t, nil), headersProtoVersion), syncWrite))
+		// a context without a version is not known to be old
+		assert.True(t, fx.IsAllow(fx.conn(t, nil), syncWrite))
+		assert.Equal(t, float64(2), fx.checked(op, reasonMissing))
+		assert.Zero(t, fx.checked(op, statusOldVersion))
+	})
+
+	t.Run("a peer of the network is no client", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		node := peer.CtxWithProtoVersion(peer.CtxWithPeerId(context.Background(), treeNode), headersProtoVersion-1)
+		assert.True(t, fx.IsAllow(node, syncWrite))
+		for _, status := range []string{statusValid, statusOldVersion, reasonMissing} {
+			assert.Zero(t, fx.checked(op, status), status)
+		}
+	})
 }
 
 // What the receipts of an account add up to holds for all its connections on the node.

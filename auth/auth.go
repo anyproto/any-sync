@@ -221,6 +221,7 @@ func (s *authService) Close(ctx context.Context) (err error) {
 
 func (s *authService) IsAllow(ctx context.Context, action Action) bool {
 	st := s.evaluate(ctx, action, false)
+	s.metrics.countChecked(ctx, action.Op, st)
 	if st.Allowed {
 		return true
 	}
