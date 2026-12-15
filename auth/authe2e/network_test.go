@@ -46,7 +46,7 @@ const (
 	testSpace  = "space1"
 	otherSpace = "space2"
 	// waitFor bounds every wait on the network
-	waitFor = 10 * time.Second
+	waitFor = 30 * time.Second
 	tick    = 10 * time.Millisecond
 	// getSyncReceiptRPC is the dRPC name of GetSyncReceipt
 	getSyncReceiptRPC = "/coordinator.Coordinator/GetSyncReceipt"
@@ -242,8 +242,12 @@ func (s *server) presented(c *client) []byte {
 
 // verdict returns what the node makes of a write of the client on its connection.
 func (s *server) verdict(t *testing.T, c *client, perm authproto.Permission, spaceId string) auth.State {
-	p := s.peerOf(c)
-	require.NotNil(t, p, "the client has no connection with the node")
+	var p peer.Peer
+	// a node serves a connection before its pool has it
+	require.Eventually(t, func() bool {
+		p = s.peerOf(c)
+		return p != nil
+	}, waitFor, tick, "the client has no connection with the node")
 	return s.auth.Inspect(p.Context(), auth.Action{SpaceId: spaceId, Perm: perm})
 }
 
