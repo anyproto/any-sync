@@ -45,7 +45,8 @@ type GatedRound struct {
 
 // GatedSyncer is an optional extension of the registered TreeSyncer. For a peer that
 // would refuse the writes of this account (see syncdeps.PushGate) head sync calls it in
-// place of SyncAll, once in every round that reaches the peer. Existing and Missing
+// place of SyncAll, once in every round with a peer that has the space. A peer without
+// the space gets no call: the space is not pushed to it. Existing and Missing
 // sync as in SyncAll: head sync learns from the sync of an Existing object with the
 // peer that it is read, and compares the objects in every round until all are and none
 // is missing. Withheld are not in sync with the peer, and asking it for them is of no
