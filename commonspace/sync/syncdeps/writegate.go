@@ -3,6 +3,7 @@ package syncdeps
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/anyproto/any-sync/app"
 )
@@ -19,6 +20,20 @@ const (
 	// WriteStoreElements is the key-value values the peer uploads in a store exchange.
 	WriteStoreElements = "storeElements"
 )
+
+// WriteGateOf returns the WriteGate of the app, nil when it has none. A component with
+// the name that is no WriteGate is an error: it would gate nothing.
+func WriteGateOf(a *app.App) (gate WriteGate, err error) {
+	c := a.Component(CNameWriteGate)
+	if c == nil {
+		return nil, nil
+	}
+	gate, ok := c.(WriteGate)
+	if !ok {
+		return nil, fmt.Errorf("%s: %T is not a WriteGate", CNameWriteGate, c)
+	}
+	return gate, nil
+}
 
 // ErrPeerWriteDenied is returned instead of pulling from a peer a WriteGate refuses.
 var ErrPeerWriteDenied = errors.New("peer is not allowed to write to the space")

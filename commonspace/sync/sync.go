@@ -72,7 +72,9 @@ func (s *syncService) Init(a *app.App) (err error) {
 	s.metric = &syncMetric{}
 	s.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
 	s.handler = a.MustComponent(syncdeps.CName).(syncdeps.SyncHandler)
-	s.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
+	if s.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
+		return err
+	}
 	s.receiveQueue = multiqueue.New[msgCtx](s.handleIncomingMessage, s.metric, syncdeps.MsgTypeIncoming, 100)
 	s.peerManager = a.MustComponent(peermanager.CName).(peermanager.PeerManager)
 	s.commonMetric, _ = a.Component(metric.CName).(metric.Metric)

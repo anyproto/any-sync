@@ -364,6 +364,8 @@ func TestSignReceiptRejects(t *testing.T) {
 	t.Run("no account", func(t *testing.T) {
 		_, err := IssueReceipt(fx.networkKey, ReceiptParams{})
 		assert.ErrorIs(t, err, ErrReceiptMalformed)
+		_, err = SignReceipt(fx.networkKey, &authproto.ReceiptPayload{Version: ReceiptVersion, NetworkId: fx.networkId})
+		assert.ErrorIs(t, err, ErrReceiptMalformed)
 	})
 	t.Run("no network key", func(t *testing.T) {
 		_, err := IssueReceipt(nil, fx.params())

@@ -283,7 +283,9 @@ func (k *keyValueService) Init(a *app.App) (err error) {
 	aclList := a.MustComponent(syncacl.CName).(list.AclList)
 	spaceStorage := a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage)
 	syncService := a.MustComponent(sync.CName).(sync.SyncService)
-	k.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
+	if k.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
+		return err
+	}
 	k.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
 	k.reads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	k.storageId, err = storageIdFromSpace(k.spaceId)

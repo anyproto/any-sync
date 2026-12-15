@@ -57,7 +57,9 @@ func (o *objectSync) Init(a *app.App) (err error) {
 	o.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
 	// optional extension of the registered tree syncer
 	o.pullFilter, _ = a.Component(treesyncer.CName).(treesyncer.PullFilter)
-	o.writeGate, _ = a.Component(syncdeps.CNameWriteGate).(syncdeps.WriteGate)
+	if o.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
+		return err
+	}
 	o.reads, _ = a.Component(syncdeps.CNamePeerReads).(syncdeps.PeerReads)
 	return
 }

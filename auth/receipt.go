@@ -80,6 +80,9 @@ func SignReceipt(networkKey crypto.PrivKey, payload *authproto.ReceiptPayload) (
 	if payload.GetNetworkId() != networkKey.GetPublic().Network() {
 		return nil, ErrReceiptNetwork
 	}
+	if len(payload.GetAccountIdentity()) == 0 {
+		return nil, ErrReceiptMalformed
+	}
 	data, err := payload.MarshalVT()
 	if err != nil {
 		return nil, err
