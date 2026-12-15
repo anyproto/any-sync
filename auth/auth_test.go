@@ -3,6 +3,7 @@ package auth
 import (
 	"bytes"
 	"context"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -751,6 +752,33 @@ func TestAuth_AccountCache(t *testing.T) {
 		assert.Zero(t, fx.accountCount())
 		assert.Equal(t, State{Status: authproto.TokenStatus_TokenMissing}, fx.Inspect(fx.conn(t, nil), syncWrite))
 		assert.Equal(t, State{Status: authproto.TokenStatus_TokenExpired}, fx.Inspect(ctx, syncWrite))
+	})
+	t.Run("the spaces whose rights have ended leave the cache of an account that stays", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})
+		soon := uint64(testNow + 100)
+		ctx := fx.conn(t, fx.receipt(t,
+			inSpaces(soon, authproto.Permission_SyncWrite, "ended", "kept"),
+			inSpaces(day, authproto.Permission_FileWrite, "kept"),
+		))
+		require.True(t, fx.Inspect(ctx, Action{Perm: authproto.Permission_SyncWrite, SpaceId: "ended"}).Allowed)
+		spacesOf := func() []string {
+			fx.authService.mu.RLock()
+			defer fx.authService.mu.RUnlock()
+			require.Len(t, fx.accounts, 1)
+			for _, acc := range fx.accounts {
+				return slices.Sorted(maps.Keys(acc.grants.spaces))
+			}
+			return nil
+		}
+		require.NoError(t, fx.sweep(context.Background()))
+		assert.Equal(t, []string{"ended", "kept"}, spacesOf())
+
+		fx.setNow(soon)
+		require.NoError(t, fx.sweep(context.Background()))
+		assert.Equal(t, []string{"kept"}, spacesOf())
+		other := fx.conn(t, nil)
+		assert.True(t, fx.IsAllow(other, Action{Perm: authproto.Permission_FileWrite, SpaceId: "kept"}))
+		assert.False(t, fx.IsAllow(other, Action{Perm: authproto.Permission_SyncWrite, SpaceId: "kept"}))
 	})
 	t.Run("a lost cache comes back from the connection without a new signature check", func(t *testing.T) {
 		fx := newFixture(t, fixtureParams{conf: Config{Enforced: true}})

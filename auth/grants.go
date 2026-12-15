@@ -202,6 +202,13 @@ func (s *grantSet) merge(other *grantSet) (changed bool) {
 	return changed
 }
 
+// prune drops the spaces whose rights have all ended at now.
+func (s *grantSet) prune(now uint64) {
+	maps.DeleteFunc(s.spaces, func(_ string, ends permEnds) bool {
+		return !slices.ContainsFunc(ends[:], func(end uint64) bool { return end > now })
+	})
+}
+
 // empty reports whether the set holds no right.
 func (s *grantSet) empty() bool {
 	return s.all == permEnds{} && len(s.spaces) == 0

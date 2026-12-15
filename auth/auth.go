@@ -371,11 +371,15 @@ func (s *authService) remember(account accountKey, rc *receipt) {
 	acc.receiptUntil = max(acc.receiptUntil, rc.validUntil)
 }
 
-// sweep drops the accounts whose receipts have all ended and starts the CheckAuth budgets over.
+// sweep drops the accounts whose receipts have all ended, and of the others the spaces
+// whose rights have, and starts the CheckAuth budgets over.
 func (s *authService) sweep(context.Context) error {
 	now := uint64(s.now().Unix())
 	s.mu.Lock()
-	maps.DeleteFunc(s.accounts, func(_ accountKey, acc *accountGrants) bool { return acc.receiptUntil <= now })
+	maps.DeleteFunc(s.accounts, func(_ accountKey, acc *accountGrants) bool {
+		acc.grants.prune(now)
+		return acc.receiptUntil <= now
+	})
 	s.mu.Unlock()
 
 	s.budgetMu.Lock()
