@@ -263,10 +263,26 @@ func TestPeerReads(t *testing.T) {
 		r.unread(peerId, 0, nil)
 		r.compared(peerId, comparison{at: start, hashes: hashA, complete: true})
 		r.PeerHeads(peerId, "x", heads1)
-		r.forget(peerId)
-		assert.Empty(t, r.peers)
+		r.forget(peerId, 1)
 		assert.False(t, r.skip(peerId, hashA, start))
-		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, 0, map[string]string{"x": head1})))
+		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, 1, map[string]string{"x": head1})))
+	})
+
+	t.Run("a round that has started before the peer was forgotten records nothing", func(t *testing.T) {
+		r := newReads()
+		r.unread(peerId, 1, map[string]string{"x": head1})
+		r.forget(peerId, 2)
+		// the earlier round ends: its comparison and what it asked for do not count
+		r.unread(peerId, 1, nil)
+		r.compared(peerId, comparison{round: 1, at: start, hashes: hashA, complete: true})
+		assert.False(t, r.skip(peerId, hashA, start))
+		assert.Empty(t, r.ReadStarted(peerId, "x"))
+
+		// a round that has started after a later one does not forget what that one read
+		r.unread(peerId, 4, nil)
+		r.compared(peerId, comparison{round: 4, at: start, hashes: hashA, complete: true})
+		r.forget(peerId, 3)
+		assert.True(t, r.skip(peerId, hashA, start))
 	})
 
 	t.Run("the peers are kept apart", func(t *testing.T) {

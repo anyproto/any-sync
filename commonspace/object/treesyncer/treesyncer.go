@@ -34,6 +34,10 @@ type PullFilter interface {
 // writes of this account. A round with no Existing, no Missing and no OtherUnread has
 // left nothing of the peer to read.
 type GatedRound struct {
+	// Number rises with the start of the rounds of a space. Rounds with one peer may run
+	// at once and their calls come in any order: the one with the highest number tells
+	// of the peer last.
+	Number uint64
 	// Existing are the objects both sides have, of which the peer may have something
 	// this side lacks
 	Existing []string
@@ -62,8 +66,9 @@ type GatedSyncer interface {
 	SyncGated(ctx context.Context, p peer.Peer, round GatedRound) error
 	// SyncUnchanged is called in a periodic round that has not compared the objects: the
 	// last comparison has left nothing to read and the peer has not changed since. The
-	// Existing objects of the last SyncGated are read, so all it has told of are withheld
-	// now. The next comparison comes when the peer changes; of what only this side has
+	// Existing objects of the last SyncGated are read: each is in sync with the peer or
+	// withheld now. The next comparison comes when the peer changes; of what only this side has
 	// changed it comes a read-only period after the last one (see config.Config).
-	SyncUnchanged(ctx context.Context, p peer.Peer) error
+	// round is the number of the round, as GatedRound.Number.
+	SyncUnchanged(ctx context.Context, p peer.Peer, round uint64) error
 }

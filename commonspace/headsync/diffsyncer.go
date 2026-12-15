@@ -161,7 +161,7 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic boo
 
 	round := d.newRound(p, d.clientFactory.Client(conn))
 	if d.reads != nil && !round.refuses {
-		d.reads.forget(p.Id())
+		d.reads.forget(p.Id(), round.number)
 	}
 	opts := walkOpts{heads: round.tracked}
 	if round.tracked && periodic {
@@ -174,7 +174,7 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic boo
 		return d.onDiffError(ctx, round, err)
 	}
 	if ids.skipped {
-		return round.gated.SyncUnchanged(ctx, p)
+		return round.gated.SyncUnchanged(ctx, p, round.number)
 	}
 	return d.applyDiff(ctx, round, ids)
 }
@@ -186,8 +186,10 @@ func (d *diffSyncer) newRound(p peer.Peer, client spacesyncproto.DRPCSpaceSyncCl
 		round.gated, _ = d.treeSyncer.(treesyncer.GatedSyncer)
 		round.tracked = round.gated != nil && d.reads != nil
 	}
-	if round.tracked {
+	if d.reads != nil {
 		round.number = d.reads.startRound()
+	}
+	if round.tracked {
 		// a change on this side after this point brings the next comparison forward
 		round.localHash = d.diffManager.diff.Hash()
 	}
@@ -247,6 +249,7 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 		}
 	}
 	gated.OtherUnread = isAcl || syncStorage
+	gated.Number = round.number
 	// if we removed acl head from the list
 	if isAcl {
 		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {

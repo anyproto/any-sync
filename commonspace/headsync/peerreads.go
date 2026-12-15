@@ -168,11 +168,16 @@ func (r *peerReads) compared(peerId string, c comparison) {
 	st.walkedAt, st.hashes, st.complete = c.at, c.hashes, c.complete
 }
 
-// forget drops what was read from the peer: it takes the writes of this account.
-func (r *peerReads) forget(peerId string) {
+// forget drops what was read from the peer: in the round it takes the writes of this
+// account. A round that has started earlier records nothing after that.
+func (r *peerReads) forget(peerId string, round uint64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if st, ok := r.peers[peerId]; ok && round < st.round {
+		return
+	}
 	delete(r.peers, peerId)
+	r.peer(peerId).round = round
 }
 
 // peer returns what was read from the peer. The caller holds the lock.
