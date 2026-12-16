@@ -206,9 +206,11 @@ func TestSyncAcl_SyncFull(t *testing.T) {
 				done <- fx2.acl.SyncFull(cancelCtx, p)
 			}()
 			synctest.Wait()
+			start := time.Now()
 			cancel()
 			synctest.Wait()
 			require.ErrorIs(t, <-done, context.Canceled)
+			assert.Zero(t, time.Since(start))
 		})
 	})
 

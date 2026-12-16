@@ -653,9 +653,11 @@ func TestSyncTree_SyncFull(t *testing.T) {
 				done <- tr2.SyncFull(cancelCtx, p)
 			}()
 			synctest.Wait()
+			start := time.Now()
 			cancel()
 			synctest.Wait()
 			require.ErrorIs(t, <-done, context.Canceled)
+			assert.Zero(t, time.Since(start))
 		})
 
 		// closed and deleted trees fail checkAlive
