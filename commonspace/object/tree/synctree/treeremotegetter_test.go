@@ -3,16 +3,26 @@ package synctree
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 
+	anystore "github.com/anyproto/any-store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/mock_synctree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/response"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/consensus/consensusproto"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peer/mock_peer"
 )
@@ -133,4 +143,140 @@ func TestTreeRemoteGetter(t *testing.T) {
 		require.Equal(t, peerId, pId)
 		require.Equal(t, coll, retColl)
 	})
+}
+
+func TestTreeRemoteGetter_RejectedTreeNotPersistedAcrossCalls(t *testing.T) {
+	ctx := context.Background()
+	origCreateCollector := createCollector
+	createCollector = newFullResponseCollector
+	t.Cleanup(func() {
+		createCollector = origCreateCollector
+	})
+
+	exec := list.NewAclExecutor("spaceId")
+	require.NoError(t, exec.Execute("a.init::a"))
+	acc := exec.ActualAccounts()["a"]
+
+	settingsRoot, err := objecttree.CreateObjectTreeRoot(objecttree.ObjectTreeCreatePayload{
+		PrivKey:     acc.Keys.SignKey,
+		ChangeType:  "settings",
+		SpaceId:     "spaceId",
+		IsEncrypted: true,
+	}, acc.Acl)
+	require.NoError(t, err)
+
+	aclRoot := acc.Acl.Root()
+	db, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "space.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	spStore, err := spacestorage.Create(ctx, db, spacestorage.SpaceStorageCreatePayload{
+		AclWithId: &consensusproto.RawRecordWithId{
+			Id:      aclRoot.Id,
+			Payload: aclRoot.Payload,
+		},
+		SpaceHeaderWithId: &spacesyncproto.RawSpaceHeaderWithId{
+			Id:        "spaceId",
+			RawHeader: []byte("header"),
+		},
+		SpaceSettingsWithId: settingsRoot,
+	})
+	require.NoError(t, err)
+
+	derivedRoot, err := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
+		ChangeType:  "doc",
+		SpaceId:     "spaceId",
+		IsEncrypted: true,
+	}, acc.Acl)
+	require.NoError(t, err)
+
+	// Produce a valid initial change for Call 2 in an isolated store.
+	srcDb, err := anystore.Open(ctx, filepath.Join(t.TempDir(), "src.db"), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srcDb.Close() })
+	srcSpStore, err := spacestorage.Create(ctx, srcDb, spacestorage.SpaceStorageCreatePayload{
+		AclWithId: &consensusproto.RawRecordWithId{
+			Id:      aclRoot.Id,
+			Payload: aclRoot.Payload,
+		},
+		SpaceHeaderWithId: &spacesyncproto.RawSpaceHeaderWithId{
+			Id:        "spaceId",
+			RawHeader: []byte("header"),
+		},
+		SpaceSettingsWithId: settingsRoot,
+	})
+	require.NoError(t, err)
+	srcTreeSt, err := srcSpStore.CreateTreeStorage(ctx, treestorage.TreeStorageCreatePayload{
+		RootRawChange: derivedRoot,
+		Heads:         []string{derivedRoot.Id},
+	})
+	require.NoError(t, err)
+	srcTree, err := objecttree.BuildObjectTree(srcTreeSt, acc.Acl)
+	require.NoError(t, err)
+	srcTree.Lock()
+	res, err := srcTree.AddContent(ctx, objecttree.SignableChangeContent{
+		Data:              []byte("hello"),
+		Key:               acc.Keys.SignKey,
+		ShouldBeEncrypted: true,
+		DataType:          "doc",
+	})
+	srcTree.Unlock()
+	require.NoError(t, err)
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	syncClientMock := mock_synctree.NewMockSyncClient(ctrl)
+	peerId := "peer-1"
+	req := &objectmessages.Request{}
+	tCtx := peer.CtxWithPeerId(ctx, peerId)
+
+	getter := treeRemoteGetter{
+		deps: BuildDeps{
+			SpaceId:      "spaceId",
+			SyncClient:   syncClientMock,
+			AclList:      acc.Acl,
+			SpaceStorage: spStore,
+		},
+		treeId: derivedRoot.Id,
+	}
+
+	// Call 1: remote delivers an empty derived tree -> rejected without persisting.
+	gomock.InOrder(
+		syncClientMock.EXPECT().CreateNewTreeRequest(peerId, derivedRoot.Id).Return(req),
+		syncClientMock.EXPECT().SendTreeRequest(tCtx, req, gomock.Any()).DoAndReturn(
+			func(reqCtx context.Context, _ syncdeps.Request, coll syncdeps.ResponseCollector) error {
+				return coll.CollectResponse(reqCtx, peerId, derivedRoot.Id, &response.Response{
+					SpaceId:  "spaceId",
+					ObjectId: derivedRoot.Id,
+					Root:     derivedRoot,
+					Changes:  []*treechangeproto.RawTreeChangeWithId{derivedRoot},
+					Heads:    []string{derivedRoot.Id},
+				})
+			}),
+		// Call 2: storage must still be absent so getTree fetches remotely again and succeeds.
+		syncClientMock.EXPECT().CreateNewTreeRequest(peerId, derivedRoot.Id).Return(req),
+		syncClientMock.EXPECT().SendTreeRequest(tCtx, req, gomock.Any()).DoAndReturn(
+			func(reqCtx context.Context, _ syncdeps.Request, coll syncdeps.ResponseCollector) error {
+				return coll.CollectResponse(reqCtx, peerId, derivedRoot.Id, &response.Response{
+					SpaceId:  "spaceId",
+					ObjectId: derivedRoot.Id,
+					Root:     derivedRoot,
+					Changes:  []*treechangeproto.RawTreeChangeWithId{derivedRoot, res.Added[0].RawTreeChangeWithId()},
+					Heads:    res.Heads,
+				})
+			}),
+	)
+
+	_, _, err = getter.getTree(tCtx)
+	require.ErrorIs(t, err, objecttree.ErrDerived)
+
+	_, err = spStore.TreeStorage(ctx, derivedRoot.Id)
+	assert.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+
+	st, gotPeerId, err := getter.getTree(tCtx)
+	require.NoError(t, err)
+	assert.Equal(t, peerId, gotPeerId)
+	heads, err := st.Heads(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, res.Heads, heads)
 }

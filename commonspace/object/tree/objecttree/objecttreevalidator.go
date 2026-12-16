@@ -240,19 +240,21 @@ func ValidateRawTreeDefault(payload treestorage.TreeStorageCreatePayload, storag
 	}
 	tree.Lock()
 	defer tree.Unlock()
-	res, err := tree.AddRawChanges(context.Background(), RawChangesPayload{
+	_, err = tree.AddRawChangesWithUpdater(ctx, RawChangesPayload{
 		NewHeads:   payload.Heads,
 		RawChanges: payload.Changes,
+	}, func(ot ObjectTree, _ Mode) error {
+		if !slice.UnsortedEquals(ot.Heads(), payload.Heads) {
+			return fmt.Errorf("heads mismatch: %v != %v, %w", ot.Heads(), payload.Heads, ErrHasInvalidChanges)
+		}
+		// if tree has only one change we still should check if the snapshot id is same as root
+		if IsEmptyDerivedTree(ot) {
+			return ErrDerived
+		}
+		return nil
 	})
 	if err != nil {
-		return
-	}
-	if !slice.UnsortedEquals(res.Heads, payload.Heads) {
-		return nil, fmt.Errorf("heads mismatch: %v != %v, %w", res.Heads, payload.Heads, ErrHasInvalidChanges)
-	}
-	// if tree has only one change we still should check if the snapshot id is same as root
-	if IsEmptyDerivedTree(tree) {
-		return nil, ErrDerived
+		return nil, err
 	}
 	return tree, nil
 }
@@ -278,15 +280,17 @@ func ValidateFilterRawTree(payload treestorage.TreeStorageCreatePayload, storage
 	}
 	tree.Lock()
 	defer tree.Unlock()
-	_, err = tree.AddRawChanges(context.Background(), RawChangesPayload{
+	_, err = tree.AddRawChangesWithUpdater(ctx, RawChangesPayload{
 		NewHeads:   payload.Heads,
 		RawChanges: payload.Changes,
+	}, func(ot ObjectTree, _ Mode) error {
+		if IsEmptyTree(ot) {
+			return ErrNoChangeInTree
+		}
+		return nil
 	})
 	if err != nil {
-		return
-	}
-	if IsEmptyTree(tree) {
-		return nil, ErrNoChangeInTree
+		return nil, err
 	}
 	return tree, nil
 }
