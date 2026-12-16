@@ -503,6 +503,7 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 			return len(spcOffline.StoredIds()) == 0 && countDeletedTrees(ctx, spcOffline, liveIds) == len(liveIds)
 		}, 15*time.Second, 20*time.Millisecond)
 
+		settingsId := spcOffline.Storage().StateStorage().SettingsId()
 		storeA := objecttree.CopyStore(ctx, t, spcOffline.Storage().AnyStore().(objecttree.TestStore), "peerA")
 		closeOffline()
 		require.NoError(t, closeErr)
@@ -556,8 +557,13 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 		}, 15*time.Second, 20*time.Millisecond)
 		rounds := recSyncer.recorded()
 		require.Len(t, rounds, 1)
-		assert.Empty(t, rounds[0].existing)
-		assert.Empty(t, rounds[0].missing)
+		if tc.preDelete > 0 {
+			assert.Equal(t, []string{settingsId}, rounds[0].existing)
+			assert.Empty(t, rounds[0].missing)
+		} else {
+			assert.Empty(t, rounds[0].existing)
+			assert.Equal(t, []string{settingsId}, rounds[0].missing)
+		}
 
 		require.Eventually(t, func() bool {
 			return len(spcB.StoredIds()) == 0 && countDeletedTrees(ctx, spcB, liveIds) == len(liveIds)
@@ -579,14 +585,14 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 
 type holdGuardAfterCancelStream struct {
 	drpc.Stream
-	holdDuration time.Duration
-	held         atomic.Bool
+	release <-chan struct{}
+	held    atomic.Bool
 }
 
 func (s *holdGuardAfterCancelStream) MsgSend(msg drpc.Message, enc drpc.Encoding) error {
 	if s.held.CompareAndSwap(false, true) {
 		<-s.Stream.Context().Done()
-		time.Sleep(s.holdDuration)
+		<-s.release
 		return s.Stream.Context().Err()
 	}
 	return s.Stream.MsgSend(msg, enc)
@@ -704,26 +710,31 @@ func TestSpaceSettingsInlineCapAndDuplicateFallback(t *testing.T) {
 	require.NoError(t, closeErr)
 	require.NoError(t, closeAppErr)
 
-	// Bring both peers online. PeerA holds incomingGuard for 250ms past stream cancel
-	// on the first settings stream so Attempt 0 of the fallback gets ErrDuplicateRequest.
+	// Bring both peers online. PeerA holds incomingGuard past stream cancel on the first
+	// settings stream until Attempt 0 of the fallback deterministically hits ErrDuplicateRequest.
 	peerPool := synctest.NewPeerGlobalPool([]string{keysA.PeerId, keysB.PeerId})
 	peerPool.MakePeers()
 
 	var (
 		firstSettingsHeld atomic.Bool
 		duplicateErrors   atomic.Int32
+		releaseOnce       sync.Once
+		releaseGuard      = make(chan struct{})
 	)
+	defer releaseOnce.Do(func() { close(releaseGuard) })
+
 	netProviderA := &spaceStorageProvider{rootPath: t.TempDir()}
 	netProviderA.SetStore(spaceId, storeA)
 	rpcA := NewRpcServer()
 	rpcA.newTreeSyncer = func(id string) treesyncer.TreeSyncer { return newRecordingTreeSyncer(id, true) }
 	rpcA.streamHook = func(msg *spacesyncproto.ObjectSyncMessage, stream drpc.Stream, next func(drpc.Stream) error) error {
 		if msg.ObjectId == settingsId && firstSettingsHeld.CompareAndSwap(false, true) {
-			return next(&holdGuardAfterCancelStream{Stream: stream, holdDuration: 250 * time.Millisecond})
+			return next(&holdGuardAfterCancelStream{Stream: stream, release: releaseGuard})
 		}
 		err := next(stream)
 		if msg.ObjectId == settingsId && errors.Is(err, spacesyncproto.ErrDuplicateRequest) {
 			duplicateErrors.Add(1)
+			releaseOnce.Do(func() { close(releaseGuard) })
 		}
 		return err
 	}
@@ -779,11 +790,12 @@ func TestSpaceSettingsInlineCapAndDuplicateFallback(t *testing.T) {
 	require.Len(t, rounds, 1)
 	require.NoError(t, rounds[0].ctxErr)
 	assert.Contains(t, rounds[0].missing, liveTreeId)
+	assert.Contains(t, rounds[0].missing, settingsId)
 	_, err = spcB.Storage().HeadStorage().GetEntry(ctx, liveTreeId)
 	require.NoError(t, err)
 
-	// Attempt 0 of the fallback overlaps peerA's 250ms incomingGuard hold and gets
-	// ErrDuplicateRequest; the delayed re-queue (+500ms) recovers settings and deletes
+	// Attempt 0 of the fallback hits peerA's held incomingGuard and gets ErrDuplicateRequest,
+	// releasing the guard so the delayed re-queue (+500ms) recovers settings and deletes
 	// all 30 trees without any second SyncHeads round.
 	require.Eventually(t, func() bool {
 		return countDeletedTrees(ctx, spcB, deletedIds) == numDeleted &&

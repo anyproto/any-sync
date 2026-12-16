@@ -34,7 +34,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate"
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate/mock_settingsstate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
-	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/syncstatus"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -489,21 +490,6 @@ func (s *failOnceAddAllStorage) AddAll(ctx context.Context, changes []objecttree
 	return s.Storage.AddAll(ctx, changes, heads, commonSnapshot)
 }
 
-type objectTreeAsSyncTree struct {
-	objecttree.ObjectTree
-	syncdeps.ObjectSyncHandler
-}
-
-func (o *objectTreeAsSyncTree) AddRawChangesFromPeer(context.Context, string, objecttree.RawChangesPayload) (objecttree.AddResult, error) {
-	return objecttree.AddResult{}, nil
-}
-
-func (o *objectTreeAsSyncTree) SetListener(updatelistener.UpdateListener) {}
-
-func (o *objectTreeAsSyncTree) SyncWithPeer(context.Context, peer.Peer) error {
-	return nil
-}
-
 func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -514,7 +500,9 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 
 	const deletedObjId = "obj1"
 	objRootExists := true
+	var authorLookups atomic.Int32
 	getAuthor := func(id string) (crypto.PubKey, error) {
+		authorLookups.Add(1)
 		if id == deletedObjId && objRootExists {
 			return writerKeys.SignKey.GetPublic(), nil
 		}
@@ -525,7 +513,7 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 		PrivKey:       ownerKeys.SignKey,
 		ChangeType:    "settings",
 		SpaceId:       "spaceId",
-		IsEncrypted:   true,
+		IsEncrypted:   false,
 		Seed:          []byte("seed"),
 		Timestamp:     1,
 		ChangePayload: nil,
@@ -545,7 +533,7 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 		return st
 	}
 
-	// Peer tree creates a valid delete change authored by writer "b".
+	// Peer tree creates a valid plaintext delete change authored by writer "b".
 	peerStorage := openStorage("peer.db")
 	peerTree, err := objecttree.BuildObjectTree(peerStorage, setup.acl)
 	require.NoError(t, err)
@@ -553,10 +541,12 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 	addRes, err := peerTree.AddContent(ctx, objecttree.SignableChangeContent{
 		Data:              makeDeleteChangeData(t, deletedObjId),
 		Key:               writerKeys.SignKey,
-		ShouldBeEncrypted: true,
+		ShouldBeEncrypted: false,
 	})
 	peerTree.Unlock()
 	require.NoError(t, err)
+	require.Len(t, addRes.Added, 1)
+	changeId := addRes.Added[0].Id
 	var rawChanges []*treechangeproto.RawTreeChangeWithId
 	for _, ch := range addRes.Added {
 		sc, rawErr := peerStorage.Get(ctx, ch.Id)
@@ -576,14 +566,16 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 	baseStorage := openStorage("local.db")
 	faultStorage := &failOnceAddAllStorage{Storage: baseStorage}
 	builder := objecttree.BuildObjectTreeWithContentValidator(newSettingsContentValidator(getAuthor))
-	localTree, err := builder(faultStorage, setup.acl)
-	require.NoError(t, err)
 
 	stMock := mock_spacestorage.NewMockSpaceStorage(ctrl)
 	stateStMock := mock_statestorage.NewMockStateStorage(ctrl)
 	delMgrMock := mock_deletionmanager.NewMockDeletionManager(ctrl)
+	syncClientMock := mock_synctree.NewMockSyncClient(ctrl)
 	stMock.EXPECT().StateStorage().AnyTimes().Return(stateStMock)
 	stateStMock.EXPECT().GetState(gomock.Any()).Return(statestorage.State{SettingsId: rootChange.Id}, nil)
+	stMock.EXPECT().TreeStorage(gomock.Any(), rootChange.Id).Return(faultStorage, nil)
+	syncClientMock.EXPECT().CreateHeadUpdate(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().Return(&objectmessages.HeadUpdate{}, nil)
+	syncClientMock.EXPECT().Broadcast(gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
 
 	var delivered []string
 	delMgrMock.EXPECT().UpdateState(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
@@ -603,42 +595,52 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 	t.Cleanup(func() { buildHistoryTree = origBuildHistory })
 
 	doc := NewSettingsObject(Deps{
-		BuildFunc: func(_ context.Context, _ string, listener updatelistener.UpdateListener) (synctree.SyncTree, error) {
-			require.NoError(t, listener.Rebuild(localTree))
-			return &objectTreeAsSyncTree{ObjectTree: localTree}, nil
+		BuildFunc: func(buildCtx context.Context, id string, listener updatelistener.UpdateListener) (synctree.SyncTree, error) {
+			return synctree.BuildSyncTreeOrGetRemote(buildCtx, id, synctree.BuildDeps{
+				SpaceId:         "spaceId",
+				SyncClient:      syncClientMock,
+				SyncStatus:      syncstatus.NewNoOpSyncStatus(),
+				SpaceStorage:    stMock,
+				AclList:         setup.acl,
+				Listener:        listener,
+				OnClose:         func(string) {},
+				BuildObjectTree: builder,
+			})
 		},
 		Store:      stMock,
 		DelManager: delMgrMock,
 	}, "spaceId").(*settingsObject)
 	require.NoError(t, doc.Init(ctx))
+	t.Cleanup(func() { _ = doc.Close() })
 	initialLastId := doc.state.LastIteratedId
 
-	updater := func(tr objecttree.ObjectTree, mode objecttree.Mode) error {
-		if mode == objecttree.Rebuild {
-			return doc.Rebuild(tr)
-		}
-		return doc.Update(tr)
-	}
-
-	// First attempt fails during storage.AddAll(ctx): deferred updater must NOT run,
-	// so LastIteratedId does not advance and deletedObjId's root remains intact for replay.
+	// First attempt fails during storage.AddAll(ctx): validator checks getAuthor,
+	// deferred updater must NOT run, and objecttree rolls back the failed attachment.
 	faultStorage.failNext.Store(true)
-	localTree.Lock()
-	_, err = localTree.AddRawChangesWithUpdater(ctx, payload, updater)
-	localTree.Unlock()
+	doc.SyncTree.Lock()
+	_, err = doc.SyncTree.AddRawChangesFromPeer(ctx, "peerB", payload)
+	doc.SyncTree.Unlock()
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, int32(1), authorLookups.Load())
 	assert.True(t, objRootExists)
 	assert.Empty(t, delivered)
 	assert.Equal(t, initialLastId, doc.state.LastIteratedId)
+	_, err = baseStorage.Get(ctx, changeId)
+	require.ErrorIs(t, err, anystore.ErrDocNotFound)
 
-	// Replay succeeds without ErrInsufficientPermissions and notifies deletionManager.
-	localTree.Lock()
-	_, err = localTree.AddRawChangesWithUpdater(ctx, payload, updater)
-	localTree.Unlock()
+	// Replay re-validates via getAuthor, persists the change in storage, and notifies deletionManager.
+	doc.SyncTree.Lock()
+	res, err := doc.SyncTree.AddRawChangesFromPeer(ctx, "peerB", payload)
+	doc.SyncTree.Unlock()
 	require.NoError(t, err)
+	assert.Equal(t, objecttree.Append, res.Mode)
+	assert.Equal(t, int32(2), authorLookups.Load())
 	assert.False(t, objRootExists)
 	assert.Equal(t, []string{deletedObjId}, delivered)
 	assert.Contains(t, doc.state.DeletedIds, deletedObjId)
+	storedChange, err := baseStorage.Get(ctx, changeId)
+	require.NoError(t, err)
+	assert.Equal(t, changeId, storedChange.Id)
 }
 
 func TestSettings_SyncFullAndSyncWithPeer(t *testing.T) {

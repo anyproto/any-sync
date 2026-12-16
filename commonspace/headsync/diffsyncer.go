@@ -242,8 +242,9 @@ func (d *diffSyncer) newRound(p peer.Peer, client spacesyncproto.DRPCSpaceSyncCl
 }
 
 // applyDiff syncs the divergent ids a walk has found with the peer: it routes the
-// acl, settings and storage roots to their dedicated syncers and hands the remaining
-// tree ids to treeSyncer.
+// acl, settings and storage roots to their dedicated syncers and hands tree ids to
+// treeSyncer. Settings is stripped in gated rounds (where OtherUnread tracks it) and
+// kept in non-gated SyncAll lists.
 func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds) (err error) {
 	p, newIds, changedIds, removedIds := round.peer, ids.newIds, ids.changedIds, ids.removedIds
 	syncAclId := d.syncAcl.Id()
@@ -283,9 +284,15 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 				isStorage = true
 				reservedCount++
 				return true
-			case syncAclId, settingsId:
+			case syncAclId:
 				reservedCount++
 				return true
+			case settingsId:
+				if round.gated != nil {
+					reservedCount++
+					return true
+				}
+				return false
 			default:
 				return false
 			}
