@@ -392,9 +392,17 @@ func (s *syncTree) SyncFull(ctx context.Context, p peer.Peer) (err error) {
 			return nil
 		}
 		if err == io.EOF {
-			return s.verifyEmptyStream(ctx, p.Id(), collector)
+			if err = s.verifyEmptyStream(ctx, p.Id(), collector); err == nil {
+				return nil
+			}
 		}
-		if !isPeerBusy(err) || attempt >= fullSyncRetries || ctx.Err() != nil {
+		if !isPeerBusy(err) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt >= fullSyncRetries {
 			return err
 		}
 		timer := time.NewTimer(backoff)
@@ -425,6 +433,9 @@ func (s *syncTree) verifyEmptyStream(ctx context.Context, peerId string, collect
 	}
 	s.Lock()
 	defer s.Unlock()
+	if err := s.checkAlive(); err != nil {
+		return err
+	}
 	if sh, ok := s.ObjectSyncHandler.(*syncHandler); ok {
 		if !sh.hasChanges(ctx, probe.heads) {
 			return io.ErrUnexpectedEOF

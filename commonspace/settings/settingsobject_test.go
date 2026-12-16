@@ -476,9 +476,13 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 	t.Run("uses FullSyncer, serializes concurrent calls, and respects ctx cancellation", func(t *testing.T) {
 		fx := newSettingsFixture(t)
 		defer fx.stop(t)
-		var inFlight, maxInFlight, calls atomic.Int32
+		var (
+			inFlight, maxInFlight, calls atomic.Int32
+			releaseOnce                  sync.Once
+		)
 		started := make(chan struct{})
 		release := make(chan struct{})
+		defer releaseOnce.Do(func() { close(release) })
 		p := rpctest.MockPeer{}
 		fx.doc.SyncTree = &fullSyncTree{
 			SyncTree: fx.syncTree,
@@ -516,6 +520,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 
 		// cancelled caller waiting on semaphore returns ctx.Err() without blocking
 		cancelCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		cancelDone := make(chan error, 1)
 		enteringCancel := make(chan struct{})
 		go func() {
@@ -523,6 +528,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 			cancelDone <- svc.SyncWithPeer(cancelCtx, p)
 		}()
 		<-enteringCancel
+		time.Sleep(10 * time.Millisecond)
 		cancel()
 		select {
 		case err := <-cancelDone:
@@ -541,7 +547,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		<-entering
 		time.Sleep(10 * time.Millisecond)
 		assert.Equal(t, int32(1), calls.Load())
-		close(release)
+		releaseOnce.Do(func() { close(release) })
 		wg.Wait()
 
 		assert.Equal(t, int32(2), calls.Load())

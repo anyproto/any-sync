@@ -398,6 +398,16 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 		providerA := &spaceStorageProvider{rootPath: t.TempDir()}
 		stA, err := providerA.CreateSpaceStorage(ctx, createSpace)
 		require.NoError(t, err)
+		var (
+			stAOnce     sync.Once
+			stACloseErr error
+		)
+		closeStA := func() {
+			stAOnce.Do(func() {
+				stACloseErr = stA.AnyStore().Close()
+			})
+		}
+		t.Cleanup(closeStA)
 		aclStA, err := stA.AclStorage()
 		require.NoError(t, err)
 		for i, rec := range allRecords {
@@ -413,7 +423,8 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 			}
 			require.NoError(t, err)
 		}
-		require.NoError(t, stA.AnyStore().Close())
+		closeStA()
+		require.NoError(t, stACloseErr)
 
 		// Open peerA offline to create trees and snapshot peerB before peerA deletes the rest.
 		offlineA := newFixture(t)

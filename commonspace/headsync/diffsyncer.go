@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/credentialprovider"
 	"github.com/anyproto/any-sync/commonspace/deletionstate"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
@@ -220,9 +221,9 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	// sync ACL before settings so settings validation sees any new ACL records
 	aclInDiff := slices.Contains(newIds, syncAclId) || slices.Contains(changedIds, syncAclId) || slices.Contains(removedIds, syncAclId)
 	if aclInDiff {
-		d.syncAclWithPeer(ctx, p, syncAclId)
+		round.aclIncomplete = d.syncAclWithPeer(ctx, p, syncAclId)
 	}
-	settingsTracked, err := d.syncSettings(ctx, round, ids, remoteHeads)
+	settingsTracked, settingsInvalid, err := d.syncSettings(ctx, round, ids, remoteHeads)
 	if err != nil {
 		return err
 	}
@@ -260,7 +261,7 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	missingIds := onlyTrees(filteredNew)
 	differIds := onlyTrees(d.deletionState.Filter(changedIds))
 	syncStorage := isStorage
-	settingsUnread := false
+	settingsUnread := settingsInvalid
 	gated := treesyncer.GatedRound{Existing: differIds, Missing: missingIds, Withheld: localIds}
 	if round.tracked {
 		var trackedStorage, trackedSettings string
@@ -317,21 +318,24 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 }
 
 // syncAclWithPeer synchronizes the space ACL with p, using synchronous full sync when supported.
-func (d *diffSyncer) syncAclWithPeer(ctx context.Context, p peer.Peer, syncAclId string) {
-	var syncErr error
+// It reports whether ACL state may still be incomplete locally (sync failed or fell back to async).
+func (d *diffSyncer) syncAclWithPeer(ctx context.Context, p peer.Peer, syncAclId string) (incomplete bool) {
 	if full, ok := d.syncAcl.(synctree.FullSyncer); ok {
-		syncErr = full.SyncFull(ctx, p)
-	} else {
-		syncErr = d.syncAcl.SyncWithPeer(ctx, p)
+		if syncErr := full.SyncFull(ctx, p); syncErr != nil {
+			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId), zap.Error(syncErr))
+			return true
+		}
+		return false
 	}
-	if syncErr != nil {
+	if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
 		log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId), zap.Error(syncErr))
 	}
+	return true
 }
 
 // syncSettings syncs the space settings tree synchronously before deletionState filters
 // the round's tree ids, so deletions learned in this round are not handed to treeSyncer.
-func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diffIds, remoteHeads map[string]string) (needTrack bool, err error) {
+func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diffIds, remoteHeads map[string]string) (needTrack, invalid bool, err error) {
 	settingsId := d.storage.StateStorage().SettingsId()
 	missing := slices.Contains(ids.newIds, settingsId)
 	changed := slices.Contains(ids.changedIds, settingsId)
@@ -347,19 +351,22 @@ func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diff
 		shouldSync = !round.tracked || !d.reads.hasRead(round.peer.Id(), settingsId, remoteHeads[settingsId])
 	}
 	if !shouldSync {
-		return needTrack, nil
+		return needTrack, false, nil
 	}
 	if round.tracked && changed && remoteHeads[settingsId] != "" {
 		d.reads.ask(round.peer.Id(), round.number, settingsId, remoteHeads[settingsId])
 	}
 	if err = d.settings.SyncWithPeer(ctx, round.peer); err != nil {
+		if round.aclIncomplete && errors.Is(err, list.ErrNoSuchRecord) {
+			return needTrack, false, err
+		}
 		if errors.Is(err, objecttree.ErrHasInvalidChanges) {
 			d.log.WarnCtx(ctx, "failed to apply settings changes", zap.Error(err))
-			return needTrack, nil
+			return needTrack, true, nil
 		}
-		return needTrack, err
+		return needTrack, false, err
 	}
-	return needTrack, nil
+	return needTrack, false, nil
 }
 
 // pushAllowed reports whether the peer would take a write of this side to the space.
@@ -491,6 +498,8 @@ type peerRound struct {
 	// tracked tells that what is read from the peer is kept, so that a round with
 	// nothing to read can be left out
 	tracked bool
+	// aclIncomplete tells that ACL sync in this round failed or ran asynchronously
+	aclIncomplete bool
 }
 
 // headsOf returns the heads the peer has for the objects that head sync follows: the

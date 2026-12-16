@@ -4,6 +4,8 @@ package syncacl
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -16,7 +18,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl/headupdater"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
-	"github.com/anyproto/any-sync/commonspace/sync"
+	syncservice "github.com/anyproto/any-sync/commonspace/sync"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
@@ -58,6 +60,8 @@ type syncAcl struct {
 	// Close cancels it before taking the lock
 	broadcastCtx    context.Context
 	broadcastCancel context.CancelFunc
+	syncSem         chan struct{}
+	semOnce         sync.Once
 	isClosed        bool
 }
 
@@ -81,12 +85,13 @@ func (s *syncAcl) Init(a *app.App) (err error) {
 		return err
 	}
 	acc := a.MustComponent(accountservice.CName).(accountservice.Service)
-	s.AclList, err = list.BuildAclListWithIdentity(acc.Account(), aclStorage, s.verifier)
+	aclList, err := list.BuildAclListWithIdentity(acc.Account(), aclStorage, s.verifier)
 	if err != nil {
-		return
+		return err
 	}
+	s.AclList = aclList
 	spaceId := storage.Id()
-	syncService := a.MustComponent(sync.CName).(sync.SyncService)
+	syncService := a.MustComponent(syncservice.CName).(syncservice.SyncService)
 	s.reqSender = syncService
 	s.syncClient = NewSyncClient(spaceId, syncService)
 	s.ObjectSyncHandler = newSyncAclHandler(storage.Id(), s, s.syncClient)
@@ -153,14 +158,18 @@ func (s *syncAcl) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
 
 // SyncFull sends a full-sync request to p and applies any returned ACL records before returning.
 func (s *syncAcl) SyncFull(ctx context.Context, p peer.Peer) (err error) {
+	if s.AclList == nil {
+		return ErrSyncAclClosed
+	}
+	if err = s.acquireSync(ctx); err != nil {
+		return err
+	}
+	defer s.releaseSync()
 	ctx = peer.CtxWithPeerId(ctx, p.Id())
 	backoff := fullSyncBackoff
 	for attempt := 0; ; attempt++ {
-		if s.AclList == nil {
-			return ErrSyncAclClosed
-		}
 		s.Lock()
-		if s.isClosed {
+		if s.isClosed || s.syncClient == nil {
 			s.Unlock()
 			return ErrSyncAclClosed
 		}
@@ -173,10 +182,16 @@ func (s *syncAcl) SyncFull(ctx context.Context, p peer.Peer) (err error) {
 		req := s.syncClient.CreateFullSyncRequest(p.Id(), s)
 		s.Unlock()
 		err = s.reqSender.SendRequest(ctx, req, collector)
-		if err == nil {
+		if err == nil || isUnknownAclHead(err) {
 			return nil
 		}
-		if !isPeerBusy(err) || attempt >= fullSyncRetries || ctx.Err() != nil {
+		if !isPeerBusy(err) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt >= fullSyncRetries {
 			return err
 		}
 		timer := time.NewTimer(backoff)
@@ -191,6 +206,26 @@ func (s *syncAcl) SyncFull(ctx context.Context, p peer.Peer) (err error) {
 			return ctx.Err()
 		}
 	}
+}
+
+func (s *syncAcl) acquireSync(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.semOnce.Do(func() {
+		s.syncSem = make(chan struct{}, 1)
+		s.syncSem <- struct{}{}
+	})
+	select {
+	case <-s.syncSem:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *syncAcl) releaseSync() {
+	s.syncSem <- struct{}{}
 }
 
 func (s *syncAcl) Close(ctx context.Context) (err error) {
@@ -214,4 +249,8 @@ func (s *syncAcl) Name() (name string) {
 func isPeerBusy(err error) bool {
 	return errors.Is(err, spacesyncproto.ErrDuplicateRequest) ||
 		errors.Is(err, spacesyncproto.ErrTooManyRequestsFromPeer)
+}
+
+func isUnknownAclHead(err error) bool {
+	return errors.Is(err, ErrUnknownHead) || (err != nil && strings.Contains(err.Error(), ErrUnknownHead.Error()))
 }

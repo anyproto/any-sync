@@ -180,7 +180,13 @@ func (ot *objectTree) rebuildFromStorage(theirHeads, theirSnapshotPath []string,
 
 	// it is a good question whether we need to validate everything
 	// because maybe we can trust the stuff that is already in the storage
-	return added, ot.validateTree(nil)
+	if err := ot.validateTree(nil); err != nil {
+		if len(newChanges) > 0 {
+			return added, fmt.Errorf("%w: %w", ErrHasInvalidChanges, err)
+		}
+		return added, err
+	}
+	return added, nil
 }
 
 func (ot *objectTree) Id() string {
@@ -485,6 +491,7 @@ func (ot *objectTree) addChangesToTree(ctx context.Context, changesPayload RawCh
 		} else {
 			change, err = ot.changeBuilder.Unmarshall(ch, true)
 			if err != nil {
+				err = fmt.Errorf("%w: %w", ErrHasInvalidChanges, err)
 				return
 			}
 		}

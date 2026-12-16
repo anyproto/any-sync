@@ -315,6 +315,28 @@ func TestDiffSyncer(t *testing.T) {
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 	})
 
+	t.Run("incomplete ACL plus ErrNoSuchRecord aborts round before treeSyncer", func(t *testing.T) {
+		fx := newHeadSyncFixture(t)
+		fx.initDiffSyncer(t)
+		defer fx.stop()
+		mPeer := rpctest.MockPeer{}
+		remDiff := NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock)
+		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true)
+		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
+		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{mPeer}, nil)
+		fx.diffMock.EXPECT().Hash().Return("aabbcc")
+		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+		fx.diffMock.EXPECT().
+			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
+			Return(nil, []string{"aclId", "settingsId"}, []string{"del1"}, nil)
+		// async SyncWithPeer fallback marks ACL incomplete, so ErrNoSuchRecord aborts before treeSyncer
+		fx.aclMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(nil)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord))
+		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
+
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+	})
+
 	t.Run("diff syncer sync conf error", func(t *testing.T) {
 		fx := newHeadSyncFixture(t)
 		fx.initDiffSyncer(t)
@@ -1142,9 +1164,15 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 		fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Any()).Return(nil, nil, []string{"settingsId", "local"}, nil)
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
 
+		fx.round(p, hashA, false)
+		fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Any()).Return(nil, []string{"settingsId"}, nil, nil)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).Return(objecttree.ErrHasInvalidChanges)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+
 		assert.Equal(t, []treesyncer.GatedRound{
 			{Existing: []string{"changed"}},
 			{Withheld: []string{"local"}},
+			{Existing: []string{}, OtherUnread: true},
 		}, fx.syncer.rounds)
 	})
 
