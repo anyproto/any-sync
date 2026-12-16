@@ -18,6 +18,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/credentialprovider"
 	"github.com/anyproto/any-sync/commonspace/deletionstate"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/settings"
@@ -25,7 +27,6 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
-	"github.com/anyproto/any-sync/util/slice"
 )
 
 type DiffSyncer interface {
@@ -216,18 +217,24 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 		// before the lists are filtered in place
 		remoteHeads = ids.headsOfChanged()
 	}
-	settingsChanged, err := d.syncSettings(ctx, round, ids, remoteHeads)
+	// sync ACL before settings so settings validation sees any new ACL records
+	aclInDiff := slices.Contains(newIds, syncAclId) || slices.Contains(changedIds, syncAclId) || slices.Contains(removedIds, syncAclId)
+	if aclInDiff {
+		d.syncAclWithPeer(ctx, p, syncAclId)
+	}
+	settingsTracked, err := d.syncSettings(ctx, round, ids, remoteHeads)
 	if err != nil {
 		return err
 	}
 
 	var (
 		isStorage     = false
-		isAcl         = false
+		isAcl         = aclInDiff
+		aclSynced     = aclInDiff
 		reservedCount = 0
 	)
 	onlyTrees := func(list []string) []string {
-		return slice.DiscardFromSlice(list, func(s string) bool {
+		return slices.DeleteFunc(list, func(s string) bool {
 			switch s {
 			case storageId:
 				isStorage = true
@@ -260,7 +267,7 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 		if isStorage && !storageOnlyLocal {
 			trackedStorage = storageId
 		}
-		if settingsChanged {
+		if settingsTracked {
 			trackedSettings = settingsId
 		}
 		unread := d.reads.unread(p.Id(), round.number, headsOf(remoteHeads, differIds, trackedStorage, trackedSettings))
@@ -278,10 +285,8 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	}
 	gated.OtherUnread = isAcl || syncStorage || settingsUnread
 	gated.Number = round.number
-	if isAcl {
-		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
-			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId))
-		}
+	if isAcl && !aclSynced {
+		d.syncAclWithPeer(ctx, p, syncAclId)
 	}
 	if syncStorage {
 		if err = d.keyValue.SyncWithPeer(p); err != nil {
@@ -311,13 +316,27 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	return
 }
 
+// syncAclWithPeer synchronizes the space ACL with p, using synchronous full sync when supported.
+func (d *diffSyncer) syncAclWithPeer(ctx context.Context, p peer.Peer, syncAclId string) {
+	var syncErr error
+	if full, ok := d.syncAcl.(synctree.FullSyncer); ok {
+		syncErr = full.SyncFull(ctx, p)
+	} else {
+		syncErr = d.syncAcl.SyncWithPeer(ctx, p)
+	}
+	if syncErr != nil {
+		log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId), zap.Error(syncErr))
+	}
+}
+
 // syncSettings syncs the space settings tree synchronously before deletionState filters
 // the round's tree ids, so deletions learned in this round are not handed to treeSyncer.
-func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diffIds, remoteHeads map[string]string) (changed bool, err error) {
+func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diffIds, remoteHeads map[string]string) (needTrack bool, err error) {
 	settingsId := d.storage.StateStorage().SettingsId()
 	missing := slices.Contains(ids.newIds, settingsId)
-	changed = slices.Contains(ids.changedIds, settingsId)
+	changed := slices.Contains(ids.changedIds, settingsId)
 	onlyLocal := slices.Contains(ids.removedIds, settingsId)
+	needTrack = missing || changed
 	var shouldSync bool
 	switch {
 	case !round.refuses:
@@ -328,20 +347,19 @@ func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diff
 		shouldSync = !round.tracked || !d.reads.hasRead(round.peer.Id(), settingsId, remoteHeads[settingsId])
 	}
 	if !shouldSync {
-		return changed, nil
+		return needTrack, nil
 	}
-	if round.tracked {
+	if round.tracked && changed && remoteHeads[settingsId] != "" {
 		d.reads.ask(round.peer.Id(), round.number, settingsId, remoteHeads[settingsId])
 	}
 	if err = d.settings.SyncWithPeer(ctx, round.peer); err != nil {
-		return changed, err
-	}
-	if round.tracked && changed {
-		if noted := d.reads.notedHead(round.peer.Id(), settingsId); noted != "" {
-			remoteHeads[settingsId] = noted
+		if errors.Is(err, objecttree.ErrHasInvalidChanges) {
+			d.log.WarnCtx(ctx, "failed to apply settings changes", zap.Error(err))
+			return needTrack, nil
 		}
+		return needTrack, err
 	}
-	return changed, nil
+	return needTrack, nil
 }
 
 // pushAllowed reports whether the peer would take a write of this side to the space.

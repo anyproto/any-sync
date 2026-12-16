@@ -4,6 +4,7 @@ package syncacl
 import (
 	"context"
 	"errors"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl/headupdater"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
@@ -27,7 +29,11 @@ var (
 	log = logger.NewNamed(CName)
 
 	ErrSyncAclClosed = errors.New("sync acl is closed")
+
+	fullSyncBackoff = 50 * time.Millisecond
 )
+
+const fullSyncRetries = 4
 
 type SyncAcl interface {
 	app.ComponentRunnable
@@ -45,13 +51,14 @@ type syncAcl struct {
 	list.AclList
 	syncdeps.ObjectSyncHandler
 	syncClient SyncClient
+	reqSender  syncdeps.RequestSender
 	verifier   recordverifier.RecordVerifier
-	isClosed   bool
 	aclUpdater headupdater.AclUpdater
 	// broadcasts happen under the acl lock, so they get their own cancellable ctx:
 	// Close cancels it before taking the lock
 	broadcastCtx    context.Context
 	broadcastCancel context.CancelFunc
+	isClosed        bool
 }
 
 func (s *syncAcl) SetAclUpdater(updater headupdater.AclUpdater) {
@@ -80,6 +87,7 @@ func (s *syncAcl) Init(a *app.App) (err error) {
 	}
 	spaceId := storage.Id()
 	syncService := a.MustComponent(sync.CName).(sync.SyncService)
+	s.reqSender = syncService
 	s.syncClient = NewSyncClient(spaceId, syncService)
 	s.ObjectSyncHandler = newSyncAclHandler(storage.Id(), s, s.syncClient)
 	return err
@@ -143,6 +151,48 @@ func (s *syncAcl) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
 	return s.syncClient.QueueRequest(ctx, req)
 }
 
+// SyncFull sends a full-sync request to p and applies any returned ACL records before returning.
+func (s *syncAcl) SyncFull(ctx context.Context, p peer.Peer) (err error) {
+	ctx = peer.CtxWithPeerId(ctx, p.Id())
+	backoff := fullSyncBackoff
+	for attempt := 0; ; attempt++ {
+		if s.AclList == nil {
+			return ErrSyncAclClosed
+		}
+		s.Lock()
+		if s.isClosed {
+			s.Unlock()
+			return ErrSyncAclClosed
+		}
+		if s.ObjectSyncHandler == nil || s.reqSender == nil {
+			req := s.syncClient.CreateFullSyncRequest(p.Id(), s)
+			s.Unlock()
+			return s.syncClient.QueueRequest(ctx, req)
+		}
+		collector := s.ResponseCollector()
+		req := s.syncClient.CreateFullSyncRequest(p.Id(), s)
+		s.Unlock()
+		err = s.reqSender.SendRequest(ctx, req, collector)
+		if err == nil {
+			return nil
+		}
+		if !isPeerBusy(err) || attempt >= fullSyncRetries || ctx.Err() != nil {
+			return err
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+			backoff *= 2
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
 func (s *syncAcl) Close(ctx context.Context) (err error) {
 	// unblocks a broadcast holding the acl lock, otherwise the Lock below never returns
 	if s.broadcastCancel != nil {
@@ -159,4 +209,9 @@ func (s *syncAcl) Close(ctx context.Context) (err error) {
 
 func (s *syncAcl) Name() (name string) {
 	return CName
+}
+
+func isPeerBusy(err error) bool {
+	return errors.Is(err, spacesyncproto.ErrDuplicateRequest) ||
+		errors.Is(err, spacesyncproto.ErrTooManyRequestsFromPeer)
 }

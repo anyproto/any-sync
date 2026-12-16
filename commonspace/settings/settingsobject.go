@@ -181,6 +181,9 @@ func (s *settingsObject) Close() error {
 }
 
 func (s *settingsObject) SyncFull(ctx context.Context, p peer.Peer) (err error) {
+	if s.SyncTree == nil {
+		return synctree.ErrSyncTreeClosed
+	}
 	if full, ok := s.SyncTree.(synctree.FullSyncer); ok {
 		return full.SyncFull(ctx, p)
 	}

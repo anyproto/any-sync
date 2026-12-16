@@ -308,4 +308,36 @@ func TestPeerReads(t *testing.T) {
 		r.PeerHeads("other", "x", heads1)
 		assert.Equal(t, []string{"x"}, ids(r.unread(peerId, 0, map[string]string{"x": head1})))
 	})
+
+	t.Run("hasRead checks exact recorded head and rejects empty head", func(t *testing.T) {
+		r := newReads()
+		assert.False(t, r.hasRead(peerId, "x", ""))
+		assert.False(t, r.hasRead(peerId, "x", head1))
+
+		r.PeerHeads(peerId, "x", heads1)
+		assert.True(t, r.hasRead(peerId, "x", head1))
+		assert.False(t, r.hasRead(peerId, "x", head2))
+		assert.False(t, r.hasRead(peerId, "x", ""))
+		assert.False(t, r.hasRead("other", "x", head1))
+	})
+
+	t.Run("ask clears complete and read and ignores stale rounds", func(t *testing.T) {
+		r := newReads()
+		r.PeerHeads(peerId, "x", heads1)
+		r.unread(peerId, 2, map[string]string{"x": head1})
+		r.compared(peerId, comparison{round: 2, at: start, hashes: hashA, complete: true})
+		require.True(t, r.skip(peerId, 2, hashA, start.Add(time.Second)))
+
+		// stale round 1 must not clobber round 2
+		r.ask(peerId, 1, "x", head2)
+		assert.True(t, r.hasRead(peerId, "x", head1))
+		assert.Empty(t, r.ReadStarted(peerId, "x"))
+		assert.True(t, r.skip(peerId, 2, hashA, start.Add(time.Second)))
+
+		// newer round 3 marks x as asked, clears read and complete
+		r.ask(peerId, 3, "x", head2)
+		assert.False(t, r.hasRead(peerId, "x", head1))
+		assert.Equal(t, head2, r.ReadStarted(peerId, "x"))
+		assert.False(t, r.skip(peerId, 3, hashA, start.Add(time.Second)))
+	})
 }

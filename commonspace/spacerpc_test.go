@@ -112,18 +112,6 @@ func NewRpcServer() *RpcServer {
 	}
 }
 
-type failingStream struct {
-	spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream
-	tryFail bool
-}
-
-func (f *failingStream) Send(msg *spacesyncproto.ObjectSyncMessage) error {
-	if f.tryFail && rand.Uint32()%2 == 0 {
-		return nil
-	}
-	return f.DRPCSpaceSync_ObjectSyncStreamStream.Send(msg)
-}
-
 func (r *RpcServer) getSpace(ctx context.Context, spaceId string) (sp Space, err error) {
 	r.Lock()
 	defer r.Unlock()
@@ -218,6 +206,18 @@ func (r *RpcServer) Init(a *app.App) (err error) {
 
 func (r *RpcServer) Name() (name string) {
 	return RpcName
+}
+
+type failingStream struct {
+	spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream
+	tryFail bool
+}
+
+func (f *failingStream) Send(msg *spacesyncproto.ObjectSyncMessage) error {
+	if f.tryFail && rand.Uint32()%2 == 0 {
+		return nil
+	}
+	return f.DRPCSpaceSync_ObjectSyncStreamStream.Send(msg)
 }
 
 const SpaceProcessName = "spaceprocess"

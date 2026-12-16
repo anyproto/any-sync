@@ -196,16 +196,6 @@ func (r *peerReads) hasRead(peerId, objectId, head string) bool {
 	return ok && st.read[objectId] == head
 }
 
-// notedHead returns the head currently recorded as read for objectId from peerId.
-func (r *peerReads) notedHead(peerId, objectId string) string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if st, ok := r.peers[peerId]; ok {
-		return st.read[objectId]
-	}
-	return ""
-}
-
 // ask marks objectId as being read in round before the full unread set is computed.
 func (r *peerReads) ask(peerId string, round uint64, objectId, head string) {
 	r.mu.Lock()

@@ -25,6 +25,7 @@ const CName = "common.commonspace.settings"
 
 type Settings interface {
 	DeleteTree(ctx context.Context, id string) (err error)
+	// SyncWithPeer synchronizes the space settings tree with p before returning.
 	SyncWithPeer(ctx context.Context, p peer.Peer) (err error)
 	SettingsObject() SettingsObject
 	app.ComponentRunnable
@@ -40,7 +41,8 @@ type settings struct {
 	configuration  nodeconf.NodeConf
 	treeBuilder    objecttreebuilder.TreeBuilderComponent
 	settingsObject SettingsObject
-	syncMu         sync.Mutex
+	syncSem        chan struct{}
+	semOnce        sync.Once
 }
 
 func (s *settings) Init(a *app.App) (err error) {
@@ -92,14 +94,38 @@ func (s *settings) DeleteTree(ctx context.Context, id string) (err error) {
 	return s.settingsObject.DeleteObject(ctx, id)
 }
 
-// SyncWithPeer synchronizes the space settings tree with p before returning.
 func (s *settings) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
-	s.syncMu.Lock()
-	defer s.syncMu.Unlock()
+	if s.settingsObject == nil {
+		return synctree.ErrSyncTreeClosed
+	}
+	if err = s.acquireSync(ctx); err != nil {
+		return err
+	}
+	defer s.releaseSync()
 	if full, ok := s.settingsObject.(synctree.FullSyncer); ok {
 		return full.SyncFull(ctx, p)
 	}
 	return s.settingsObject.SyncWithPeer(ctx, p)
+}
+
+func (s *settings) acquireSync(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.semOnce.Do(func() {
+		s.syncSem = make(chan struct{}, 1)
+		s.syncSem <- struct{}{}
+	})
+	select {
+	case <-s.syncSem:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *settings) releaseSync() {
+	s.syncSem <- struct{}{}
 }
 
 func (s *settings) SettingsObject() SettingsObject {

@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
 	"slices"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/response"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -387,9 +387,12 @@ func (s *syncTree) SyncFull(ctx context.Context, p peer.Peer) (err error) {
 			return reqErr
 		}
 		err = s.syncClient.SendTreeRequest(ctx, req, collector)
-		if err == nil || (errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed)) {
+		if err == nil {
 			s.askPeerHeads(ctx, p.Id(), collector)
 			return nil
+		}
+		if err == io.EOF {
+			return s.verifyEmptyStream(ctx, p.Id(), collector)
 		}
 		if !isPeerBusy(err) || attempt >= fullSyncRetries || ctx.Err() != nil {
 			return err
@@ -406,6 +409,32 @@ func (s *syncTree) SyncFull(ctx context.Context, p peer.Peer) (err error) {
 			return ctx.Err()
 		}
 	}
+}
+
+func (s *syncTree) verifyEmptyStream(ctx context.Context, peerId string, collector syncdeps.ResponseCollector) error {
+	asker, ok := collector.(syncdeps.PeerHeadsAsker)
+	if !ok {
+		return io.EOF
+	}
+	probe := &probeCollector{ResponseCollector: collector}
+	if err := s.syncClient.SendTreeRequest(ctx, asker.HeadsRequest(peerId), probe); err != nil {
+		return err
+	}
+	if !probe.gotResponse || len(probe.heads) == 0 {
+		return io.ErrUnexpectedEOF
+	}
+	s.Lock()
+	defer s.Unlock()
+	if sh, ok := s.ObjectSyncHandler.(*syncHandler); ok {
+		if !sh.hasChanges(ctx, probe.heads) {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}
+	if !s.HasChanges(probe.heads...) {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
 }
 
 func (s *syncTree) askPeerHeads(ctx context.Context, peerId string, collector syncdeps.ResponseCollector) {
@@ -426,6 +455,20 @@ func (s *syncTree) afterBuild() {
 	if s.listener != nil {
 		s.listener.Rebuild(s)
 	}
+}
+
+type probeCollector struct {
+	syncdeps.ResponseCollector
+	heads       []string
+	gotResponse bool
+}
+
+func (p *probeCollector) CollectResponse(ctx context.Context, peerId, objectId string, resp syncdeps.Response) error {
+	if r, ok := resp.(*response.Response); ok {
+		p.heads = slices.Clone(r.Heads)
+		p.gotResponse = true
+	}
+	return p.ResponseCollector.CollectResponse(ctx, peerId, objectId, resp)
 }
 
 func checkTreeDeleted(ctx context.Context, treeId string, spaceStorage spacestorage.SpaceStorage) error {

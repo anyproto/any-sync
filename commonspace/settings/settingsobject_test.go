@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -462,16 +463,28 @@ func (f *fullSyncTree) SyncFull(ctx context.Context, p peer.Peer) error {
 	return f.syncFull(ctx, p)
 }
 
+type stubSettingsObject struct {
+	SettingsObject
+	syncWithPeer func(ctx context.Context, p peer.Peer) error
+}
+
+func (s *stubSettingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) error {
+	return s.syncWithPeer(ctx, p)
+}
+
 func TestSettings_SyncWithPeer(t *testing.T) {
-	t.Run("uses FullSyncer and serializes concurrent calls", func(t *testing.T) {
+	t.Run("uses FullSyncer, serializes concurrent calls, and respects ctx cancellation", func(t *testing.T) {
 		fx := newSettingsFixture(t)
 		defer fx.stop(t)
 		var inFlight, maxInFlight, calls atomic.Int32
 		started := make(chan struct{})
 		release := make(chan struct{})
+		p := rpctest.MockPeer{}
 		fx.doc.SyncTree = &fullSyncTree{
 			SyncTree: fx.syncTree,
-			syncFull: func(_ context.Context, _ peer.Peer) error {
+			syncFull: func(reqCtx context.Context, gotPeer peer.Peer) error {
+				assert.Equal(t, p, gotPeer)
+				assert.NoError(t, reqCtx.Err())
 				cur := inFlight.Add(1)
 				for {
 					prev := maxInFlight.Load()
@@ -488,7 +501,6 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 			},
 		}
 		svc := &settings{settingsObject: fx.doc}
-		p := rpctest.MockPeer{}
 
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -496,11 +508,37 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 			defer wg.Done()
 			assert.NoError(t, svc.SyncWithPeer(ctx, p))
 		}()
-		<-started
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "first SyncWithPeer did not start")
+		}
+
+		// cancelled caller waiting on semaphore returns ctx.Err() without blocking
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancelDone := make(chan error, 1)
+		enteringCancel := make(chan struct{})
+		go func() {
+			close(enteringCancel)
+			cancelDone <- svc.SyncWithPeer(cancelCtx, p)
+		}()
+		<-enteringCancel
+		cancel()
+		select {
+		case err := <-cancelDone:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "cancelled SyncWithPeer did not return")
+		}
+
+		// second concurrent caller waits until first releases
+		entering := make(chan struct{})
 		go func() {
 			defer wg.Done()
+			close(entering)
 			assert.NoError(t, svc.SyncWithPeer(ctx, p))
 		}()
+		<-entering
 		time.Sleep(10 * time.Millisecond)
 		assert.Equal(t, int32(1), calls.Load())
 		close(release)
@@ -508,6 +546,32 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 
 		assert.Equal(t, int32(2), calls.Load())
 		assert.Equal(t, int32(1), maxInFlight.Load())
+	})
+
+	t.Run("propagates error and releases semaphore", func(t *testing.T) {
+		fx := newSettingsFixture(t)
+		defer fx.stop(t)
+		wantErr := errors.New("sync failed")
+		var attempt atomic.Int32
+		fx.doc.SyncTree = &fullSyncTree{
+			SyncTree: fx.syncTree,
+			syncFull: func(context.Context, peer.Peer) error {
+				if attempt.Add(1) == 1 {
+					return wantErr
+				}
+				return nil
+			},
+		}
+		svc := &settings{settingsObject: fx.doc}
+		p := rpctest.MockPeer{}
+		require.ErrorIs(t, svc.SyncWithPeer(ctx, p), wantErr)
+		require.NoError(t, svc.SyncWithPeer(ctx, p))
+	})
+
+	t.Run("returns closed error when uninitialized", func(t *testing.T) {
+		p := rpctest.MockPeer{}
+		require.ErrorIs(t, (&settings{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
 	})
 
 	t.Run("falls back to SyncWithPeer when FullSyncer is not implemented", func(t *testing.T) {
@@ -518,5 +582,18 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
 		svc := &settings{settingsObject: fx.doc}
 		require.NoError(t, svc.SyncWithPeer(ctx, p))
+
+		called := false
+		stubSvc := &settings{
+			settingsObject: &stubSettingsObject{
+				syncWithPeer: func(_ context.Context, gotPeer peer.Peer) error {
+					called = true
+					assert.Equal(t, p, gotPeer)
+					return nil
+				},
+			},
+		}
+		require.NoError(t, stubSvc.SyncWithPeer(ctx, p))
+		assert.True(t, called)
 	})
 }

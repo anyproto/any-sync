@@ -2,6 +2,7 @@ package synctree
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -406,8 +407,11 @@ func TestSyncTree_SyncFull(t *testing.T) {
 	prevBackoff := fullSyncBackoff
 	fullSyncBackoff = time.Millisecond
 	t.Cleanup(func() { fullSyncBackoff = prevBackoff })
+	prevTreeGetter := newTreeGetter
+	t.Cleanup(func() { newTreeGetter = prevTreeGetter })
 
 	newTree := func(t *testing.T, reads syncdeps.PeerReads, gate syncdeps.PushGate) (*fixture, *syncTree) {
+		t.Helper()
 		fx := newFixture(t)
 		newTreeGetter = func(deps BuildDeps, treeId string) treeGetter {
 			return testTreeGetter{treeStorage: nil, peerId: ""}
@@ -454,31 +458,123 @@ func TestSyncTree_SyncFull(t *testing.T) {
 		require.NoError(t, tr.SyncFull(ctx, p))
 	})
 
-	t.Run("treats empty stream EOF as nil and asks peer heads when tracked", func(t *testing.T) {
-		ctrl := gomock.NewController(t)
-		reads := mock_syncdeps.NewMockPeerReads(ctrl)
-		gate := mock_syncdeps.NewMockPushGate(ctrl)
-		fx, tr := newTree(t, reads, gate)
+	t.Run("verifies empty stream EOF with probe and notes peer heads when tracked", func(t *testing.T) {
+		fx := newFixture(t)
+		reads := mock_syncdeps.NewMockPeerReads(fx.ctrl)
+		gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
+		newTreeGetter = func(deps BuildDeps, treeId string) treeGetter {
+			return testTreeGetter{treeStorage: nil, peerId: ""}
+		}
+		fx.deps.SpaceId = "spaceId"
+		fx.deps.PeerReads = reads
+		fx.deps.PushGate = gate
+		fx.objTree.EXPECT().Heads().AnyTimes().Return([]string{"h1"})
+		fx.objTree.EXPECT().Id().AnyTimes().Return("treeId")
+		fx.objTree.EXPECT().IsDerived().AnyTimes().Return(false)
+		fx.listener.EXPECT().Rebuild(gomock.Any())
+		res, err := BuildSyncTreeOrGetRemote(ctx, "treeId", fx.deps)
+		require.NoError(t, err)
+		tr := res.(*syncTree)
 		defer fx.finish()
-		defer ctrl.Finish()
 
 		p := rpctest.MockPeer{}
 		req := &objectmessages.Request{}
 		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
+		gate.EXPECT().AllowPush(p.Id(), "spaceId").Return(false)
+		fx.objTree.EXPECT().HasChanges("h1").Return(true).Times(2)
 		reads.EXPECT().ReadStarted(p.Id(), "treeId").Return("mark")
+		reads.EXPECT().PeerHeads(p.Id(), "treeId", []string{"h1"})
 		gomock.InOrder(
 			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(io.EOF),
 			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, probe syncdeps.Request, _ syncdeps.ResponseCollector) error {
+				func(reqCtx context.Context, probe syncdeps.Request, collector syncdeps.ResponseCollector) error {
 					assert.Equal(t, p.Id(), probe.PeerId())
 					assert.Equal(t, "treeId", probe.ObjectId())
-					return nil
+					return collector.CollectResponse(reqCtx, p.Id(), "treeId", &response.Response{
+						SpaceId:  "spaceId",
+						ObjectId: "treeId",
+						Heads:    []string{"h1"},
+					})
 				}),
 		)
 		require.NoError(t, tr.SyncFull(ctx, p))
 	})
 
-	t.Run("retries on duplicate and busy peer errors", func(t *testing.T) {
+	t.Run("rejects wrapped EOF and unverified empty stream EOF", func(t *testing.T) {
+		fx, tr := newTree(t, nil, nil)
+		defer fx.finish()
+		p := rpctest.MockPeer{}
+		req := &objectmessages.Request{}
+
+		// wrapped io.EOF (e.g. handshake EOF) must not be treated as empty stream
+		wrappedEOF := fmt.Errorf("handshake: %w", io.EOF)
+		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
+		fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(wrappedEOF)
+		require.ErrorIs(t, tr.SyncFull(ctx, p), wrappedEOF)
+
+		// bare io.EOF where probe fails propagates the probe error
+		probeErr := net.ErrClosed
+		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
+		gomock.InOrder(
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(io.EOF),
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), gomock.Any(), gomock.Any()).Return(probeErr),
+		)
+		require.ErrorIs(t, tr.SyncFull(ctx, p), probeErr)
+
+		// bare io.EOF where probe reports heads we lack fails with io.ErrUnexpectedEOF
+		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
+		fx.objTree.EXPECT().HasChanges("h2").Return(false)
+		fx.objTree.EXPECT().Root().Return(&objecttree.Change{Id: "treeId"})
+		gomock.InOrder(
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(io.EOF),
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(reqCtx context.Context, _ syncdeps.Request, collector syncdeps.ResponseCollector) error {
+					return collector.CollectResponse(reqCtx, p.Id(), "treeId", &response.Response{
+						SpaceId:  "spaceId",
+						ObjectId: "treeId",
+						Heads:    []string{"h2"},
+					})
+				}),
+		)
+		require.ErrorIs(t, tr.SyncFull(ctx, p), io.ErrUnexpectedEOF)
+	})
+
+	t.Run("askPeerHeads skips when not tracked and ignores probe failure after normal stream", func(t *testing.T) {
+		fx := newFixture(t)
+		reads := mock_syncdeps.NewMockPeerReads(fx.ctrl)
+		newTreeGetter = func(deps BuildDeps, treeId string) treeGetter {
+			return testTreeGetter{treeStorage: nil, peerId: ""}
+		}
+		fx.deps.SpaceId = "spaceId"
+		fx.deps.PeerReads = reads
+		fx.objTree.EXPECT().Heads().AnyTimes().Return([]string{"h1"})
+		fx.objTree.EXPECT().Id().AnyTimes().Return("treeId")
+		fx.objTree.EXPECT().IsDerived().AnyTimes().Return(false)
+		fx.listener.EXPECT().Rebuild(gomock.Any())
+		res, err := BuildSyncTreeOrGetRemote(ctx, "treeId", fx.deps)
+		require.NoError(t, err)
+		tr := res.(*syncTree)
+		defer fx.finish()
+
+		p := rpctest.MockPeer{}
+		req := &objectmessages.Request{}
+		// ReadStarted == "" -> no probe sent
+		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
+		fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(nil)
+		reads.EXPECT().ReadStarted(p.Id(), "treeId").Return("")
+		require.NoError(t, tr.SyncFull(ctx, p))
+
+		// ReadStarted != "" -> probe fails, SyncFull still returns nil
+		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
+		reads.EXPECT().ReadStarted(p.Id(), "treeId").Return("mark")
+		gomock.InOrder(
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(nil),
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), gomock.Any(), gomock.Any()).Return(net.ErrClosed),
+		)
+		require.NoError(t, tr.SyncFull(ctx, p))
+	})
+
+	t.Run("retries on duplicate and busy peer errors until success or exhaustion", func(t *testing.T) {
 		fx, tr := newTree(t, nil, nil)
 		defer fx.finish()
 		p := rpctest.MockPeer{}
@@ -492,9 +588,15 @@ func TestSyncTree_SyncFull(t *testing.T) {
 			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req3, gomock.Any()).Return(nil),
 		)
 		require.NoError(t, tr.SyncFull(ctx, p))
+
+		for range fullSyncRetries + 1 {
+			fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req1, nil)
+			fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req1, gomock.Any()).Return(spacesyncproto.ErrDuplicateRequest)
+		}
+		require.ErrorIs(t, tr.SyncFull(ctx, p), spacesyncproto.ErrDuplicateRequest)
 	})
 
-	t.Run("does not retry on non-busy errors or cancelled context", func(t *testing.T) {
+	t.Run("does not retry on non-busy errors, cancelled context, or dead tree", func(t *testing.T) {
 		fx, tr := newTree(t, nil, nil)
 		defer fx.finish()
 		p := rpctest.MockPeer{}
@@ -503,10 +605,27 @@ func TestSyncTree_SyncFull(t *testing.T) {
 		fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(net.ErrClosed)
 		require.ErrorIs(t, tr.SyncFull(ctx, p), net.ErrClosed)
 
-		canceledCtx, cancel := context.WithCancel(ctx)
-		cancel()
+		// cancel during backoff wait returns ctx.Err()
+		oldBackoff := fullSyncBackoff
+		fullSyncBackoff = time.Second
+		defer func() { fullSyncBackoff = oldBackoff }()
+		cancelCtx, cancel := context.WithCancel(ctx)
 		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
-		fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(spacesyncproto.ErrDuplicateRequest)
-		require.ErrorIs(t, tr.SyncFull(canceledCtx, p), spacesyncproto.ErrDuplicateRequest)
+		fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).DoAndReturn(
+			func(context.Context, syncdeps.Request, syncdeps.ResponseCollector) error {
+				go func() {
+					time.Sleep(10 * time.Millisecond)
+					cancel()
+				}()
+				return spacesyncproto.ErrDuplicateRequest
+			})
+		require.ErrorIs(t, tr.SyncFull(cancelCtx, p), context.Canceled)
+
+		// closed and deleted trees fail checkAlive
+		tr.isClosed = true
+		require.ErrorIs(t, tr.SyncFull(ctx, p), ErrSyncTreeClosed)
+		tr.isClosed = false
+		tr.isDeleted = true
+		require.ErrorIs(t, tr.SyncFull(ctx, p), ErrSyncTreeDeleted)
 	})
 }
