@@ -28,14 +28,6 @@ import (
 
 var ctx = context.Background()
 
-type syncAclFixture struct {
-	ctrl       *gomock.Controller
-	acl        *syncAcl
-	aclList    *mock_list.MockAclList
-	syncClient *mock_syncacl.MockSyncClient
-	reqSender  *mock_syncdeps.MockRequestSender
-}
-
 func newAclFixture(t *testing.T) *syncAclFixture {
 	t.Helper()
 	ctrl := gomock.NewController(t)
@@ -57,6 +49,14 @@ func newAclFixture(t *testing.T) *syncAclFixture {
 		syncClient: syncClient,
 		reqSender:  reqSender,
 	}
+}
+
+type syncAclFixture struct {
+	ctrl       *gomock.Controller
+	acl        *syncAcl
+	aclList    *mock_list.MockAclList
+	syncClient *mock_syncacl.MockSyncClient
+	reqSender  *mock_syncdeps.MockRequestSender
 }
 
 func (f *syncAclFixture) finish() {

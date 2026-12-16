@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
@@ -87,12 +88,19 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 
 const RpcName = "rpcserver"
 
+func NewRpcServer() *RpcServer {
+	return &RpcServer{
+		spaces: make(map[string]Space),
+	}
+}
+
 type RpcServer struct {
 	spaceService  SpaceService
 	spaces        map[string]Space
 	streamPool    streampool.StreamPool
 	streamDelay   time.Duration
 	newTreeSyncer func(spaceId string) treesyncer.TreeSyncer
+	streamHook    func(msg *spacesyncproto.ObjectSyncMessage, stream drpc.Stream, next func(drpc.Stream) error) error
 	sync.Mutex
 }
 
@@ -104,12 +112,6 @@ func (r *RpcServer) StoreDiff(ctx2 context.Context, request *spacesyncproto.Stor
 func (r *RpcServer) StoreElements(stream spacesyncproto.DRPCSpaceSync_StoreElementsStream) error {
 	//TODO implement me
 	panic("implement me")
-}
-
-func NewRpcServer() *RpcServer {
-	return &RpcServer{
-		spaces: make(map[string]Space),
-	}
 }
 
 func (r *RpcServer) getSpace(ctx context.Context, spaceId string) (sp Space, err error) {
@@ -183,6 +185,11 @@ func (r *RpcServer) ObjectSyncRequestStream(message *spacesyncproto.ObjectSyncMe
 	sp, err := r.getSpace(stream.Context(), message.SpaceId)
 	if err != nil {
 		return err
+	}
+	if r.streamHook != nil {
+		return r.streamHook(message, stream, func(s drpc.Stream) error {
+			return sp.HandleStreamSyncRequest(s.Context(), message, s)
+		})
 	}
 	return sp.HandleStreamSyncRequest(stream.Context(), message, stream)
 }

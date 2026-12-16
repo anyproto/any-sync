@@ -171,6 +171,9 @@ func (fx *headSyncFixture) init(t *testing.T) {
 }
 
 func (fx *headSyncFixture) stop() {
+	if fx.diffSyncer != nil {
+		fx.diffSyncer.Close()
+	}
 	fx.ctrl.Finish()
 }
 

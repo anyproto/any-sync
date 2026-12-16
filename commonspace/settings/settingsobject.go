@@ -144,6 +144,9 @@ func (s *settingsObject) Init(ctx context.Context) (err error) {
 	if err != nil {
 		return
 	}
+	s.SyncTree.Lock()
+	s.SyncTree.SetDeferredUpdater(true)
+	s.SyncTree.Unlock()
 	// TODO: remove this check when everybody updates
 	if err = s.checkHistoryState(ctx); err != nil {
 		return

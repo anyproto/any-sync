@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -17,7 +18,9 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/credentialprovider"
 	"github.com/anyproto/any-sync/commonspace/deletionstate"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
@@ -39,7 +42,25 @@ type DiffSyncer interface {
 	Close()
 }
 
-const logPeriodSecs = 200
+const (
+	logPeriodSecs              = 200
+	defaultInlineSyncTimeout   = 20 * time.Second
+	defaultFallbackInitialWait = 50 * time.Millisecond
+	defaultFallbackRetryDelay  = 500 * time.Millisecond
+	fallbackRequeueCount       = 2
+)
+
+type fallbackKey struct {
+	peerId   string
+	objectId string
+}
+
+type fallbackRun struct {
+	queueFn   func(context.Context) error
+	onAttempt func()
+	objectId  string
+	delay     time.Duration
+}
 
 func newDiffSyncer(hs *headSync) DiffSyncer {
 	return &diffSyncer{
@@ -61,7 +82,6 @@ func newDiffSyncer(hs *headSync) DiffSyncer {
 }
 
 type diffSyncer struct {
-	spaceId            string
 	diffManager        *DiffManager
 	peerManager        peermanager.PeerManager
 	headUpdater        *headUpdater
@@ -80,13 +100,24 @@ type diffSyncer struct {
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
-	reads *peerReads
+	reads               *peerReads
+	inFlightFallbacks   map[fallbackKey]bool
+	spaceId             string
+	inlineSyncTimeout   time.Duration
+	fallbackInitialWait time.Duration
+	fallbackRetryDelay  time.Duration
 	// rounds counts the rounds that have started
-	rounds atomic.Uint64
+	rounds         atomic.Uint64
+	fallbackWg     sync.WaitGroup
+	fallbackMu     sync.Mutex
+	fallbackClosed bool
 }
 
 func (d *diffSyncer) Init() {
+	d.fallbackMu.Lock()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
+	d.fallbackClosed = false
+	d.fallbackMu.Unlock()
 	d.headUpdater = newHeadUpdater(d.updateHeads)
 	// Subscribe here rather than in Run: app.Start finishes every component's
 	// Init before the first Run, so registration cannot race a component that
@@ -151,8 +182,17 @@ func (d *diffSyncer) sync(ctx context.Context, periodic bool) error {
 }
 
 func (d *diffSyncer) Close() {
-	d.cancel()
-	d.headUpdater.Close()
+	d.fallbackMu.Lock()
+	d.fallbackClosed = true
+	cancel := d.cancel
+	d.fallbackMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	d.fallbackWg.Wait()
+	if d.headUpdater != nil {
+		_ = d.headUpdater.Close()
+	}
 }
 
 func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic bool) (err error) {
@@ -164,17 +204,9 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic boo
 	if err != nil {
 		return
 	}
-	released := false
-	releaseConn := func() {
-		if !released {
-			released = true
-			p.ReleaseDrpcConn(ctx, conn)
-		}
-	}
-	defer releaseConn()
+	defer p.ReleaseDrpcConn(ctx, conn)
 
 	round := d.newRound(p, d.clientFactory.Client(conn))
-	round.releaseConn = releaseConn
 	if d.reads != nil && !round.refuses {
 		d.reads.forget(p.Id(), round.number)
 	}
@@ -188,7 +220,6 @@ func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic boo
 	if err != nil {
 		return d.onDiffError(ctx, round, err)
 	}
-	releaseConn()
 	if ids.skipped {
 		return round.gated.SyncUnchanged(ctx, p, round.number)
 	}
@@ -225,12 +256,21 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 		// before the lists are filtered in place
 		remoteHeads = ids.headsOfChanged()
 	}
-	// sync ACL before settings so settings validation sees any new ACL records
+	// sync ACL before settings so settings validation sees any new ACL records,
+	// sharing one capped child context so slow exchanges do not consume the round budget
 	isAcl := slices.Contains(newIds, syncAclId) || slices.Contains(changedIds, syncAclId) || slices.Contains(removedIds, syncAclId)
-	if isAcl {
-		d.syncAclWithPeer(ctx, p, syncAclId)
+	hasSettings := slices.Contains(newIds, settingsId) || slices.Contains(changedIds, settingsId) || slices.Contains(removedIds, settingsId)
+	var settingsTracked, settingsFailed bool
+	if isAcl || hasSettings {
+		inlineCtx, cancelInline := d.inlineSyncContext(ctx)
+		if isAcl {
+			d.syncAclWithPeer(ctx, inlineCtx, p, syncAclId)
+		}
+		if hasSettings {
+			settingsTracked, settingsFailed = d.syncSettings(ctx, inlineCtx, round, ids)
+		}
+		cancelInline()
 	}
-	settingsTracked, settingsFailed := d.syncSettings(ctx, round, ids, remoteHeads)
 
 	var (
 		isStorage     = false
@@ -313,11 +353,31 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	return
 }
 
+// inlineSyncContext caps the shared inline ACL and settings exchange at
+// min(inlineSyncTimeout, remaining/2) so TreeSyncer and later peers retain budget.
+func (d *diffSyncer) inlineSyncContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() != nil {
+		return ctx, func() {}
+	}
+	timeout := d.inlineSyncTimeout
+	if timeout <= 0 {
+		timeout = defaultInlineSyncTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return ctx, func() {}
+		}
+		timeout = min(timeout, remaining/2)
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 // syncAclWithPeer synchronizes the space ACL with p, using synchronous full sync when supported
-// and falling back to the async request queue if synchronous sync fails.
-func (d *diffSyncer) syncAclWithPeer(ctx context.Context, p peer.Peer, syncAclId string) {
+// and scheduling off-path async re-queues if synchronous sync fails.
+func (d *diffSyncer) syncAclWithPeer(roundCtx, inlineCtx context.Context, p peer.Peer, syncAclId string) {
 	if full, ok := d.syncAcl.(synctree.FullSyncer); ok {
-		syncErr := full.SyncFull(ctx, p)
+		syncErr := full.SyncFull(inlineCtx, p)
 		if syncErr == nil {
 			return
 		}
@@ -325,23 +385,28 @@ func (d *diffSyncer) syncAclWithPeer(ctx context.Context, p peer.Peer, syncAclId
 		if errors.Is(syncErr, syncacl.ErrSyncAclClosed) {
 			return
 		}
-		if qErr := d.syncAcl.SyncWithPeer(context.Background(), p); qErr != nil && !errors.Is(qErr, syncacl.ErrSyncAclClosed) {
-			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId), zap.Error(qErr))
-		}
+		d.scheduleFallback(roundCtx, p.Id(), syncAclId, func(qCtx context.Context) error {
+			return d.syncAcl.SyncWithPeer(qCtx, p)
+		})
 		return
 	}
-	if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
+	if syncErr := d.syncAcl.SyncWithPeer(inlineCtx, p); syncErr != nil {
 		log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId), zap.Error(syncErr))
 	}
 }
 
 // syncSettings syncs the space settings tree synchronously before deletionState filters
 // the round's tree ids, so deletions learned in this round are not handed to treeSyncer.
-func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diffIds, remoteHeads map[string]string) (needTrack, failed bool) {
+func (d *diffSyncer) syncSettings(roundCtx, inlineCtx context.Context, round peerRound, ids diffIds) (needTrack, failed bool) {
 	settingsId := d.storage.StateStorage().SettingsId()
 	missing := slices.Contains(ids.newIds, settingsId)
-	changed := slices.Contains(ids.changedIds, settingsId)
+	changedIdx := slices.Index(ids.changedIds, settingsId)
+	changed := changedIdx >= 0
 	onlyLocal := slices.Contains(ids.removedIds, settingsId)
+	var remoteHead string
+	if round.tracked && changed && changedIdx < len(ids.remoteHeads) {
+		remoteHead = ids.remoteHeads[changedIdx]
+	}
 	needTrack = missing || changed
 	var shouldSync bool
 	switch {
@@ -350,19 +415,141 @@ func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diff
 	case missing:
 		shouldSync = true
 	case changed:
-		shouldSync = !round.tracked || !d.reads.hasRead(round.peer.Id(), settingsId, remoteHeads[settingsId])
+		shouldSync = !round.tracked || !d.reads.hasRead(round.peer.Id(), settingsId, remoteHead)
 	}
 	if !shouldSync {
 		return needTrack, false
 	}
-	if round.tracked && changed && remoteHeads[settingsId] != "" {
-		d.reads.ask(round.peer.Id(), round.number, settingsId, remoteHeads[settingsId])
+	if round.tracked && changed && remoteHead != "" {
+		d.reads.ask(round.peer.Id(), round.number, settingsId, remoteHead)
 	}
-	if err := d.settings.SyncWithPeer(ctx, round.peer); err != nil {
-		d.log.WarnCtx(ctx, "failed to sync settings with peer", zap.Error(err))
+	if full, ok := d.settings.(synctree.FullSyncer); ok {
+		if err := full.SyncFull(inlineCtx, round.peer); err != nil {
+			d.log.WarnCtx(inlineCtx, "failed to sync settings with peer", zap.Error(err))
+			if !shouldSkipSettingsFallback(err) {
+				p := round.peer
+				d.scheduleFallback(roundCtx, p.Id(), settingsId, func(qCtx context.Context) error {
+					return d.settings.SyncWithPeer(qCtx, p)
+				})
+			}
+			return needTrack, true
+		}
+		return needTrack, false
+	}
+	if err := d.settings.SyncWithPeer(inlineCtx, round.peer); err != nil {
+		d.log.WarnCtx(inlineCtx, "failed to sync settings with peer", zap.Error(err))
 		return needTrack, true
 	}
 	return needTrack, false
+}
+
+// scheduleFallback queues an async sync fallback off the caller's path on d.ctx
+// and re-queues it after short delays so a responder still holding its request
+// guard for the timed-out inline stream does not permanently drop the fallback.
+// When roundCtx is still live, it waits briefly for Attempt 0 so the fallback
+// claims a front slot in replaceableQueue ahead of TreeSyncer without blocking
+// indefinitely on a contended tree or ACL lock.
+func (d *diffSyncer) scheduleFallback(roundCtx context.Context, peerId, objectId string, queueFn func(context.Context) error) {
+	key := fallbackKey{peerId: peerId, objectId: objectId}
+	d.fallbackMu.Lock()
+	if d.fallbackClosed || d.ctx == nil || d.ctx.Err() != nil {
+		d.fallbackMu.Unlock()
+		return
+	}
+	if d.inFlightFallbacks == nil {
+		d.inFlightFallbacks = make(map[fallbackKey]bool)
+	}
+	if _, exists := d.inFlightFallbacks[key]; exists {
+		d.inFlightFallbacks[key] = true
+		d.fallbackMu.Unlock()
+		return
+	}
+	d.inFlightFallbacks[key] = false
+	ctx := d.ctx
+	d.fallbackWg.Add(1)
+	d.fallbackMu.Unlock()
+
+	baseDelay := d.fallbackRetryDelay
+	if baseDelay <= 0 {
+		baseDelay = defaultFallbackRetryDelay
+	}
+	attempt0Done := make(chan struct{})
+	var attempt0Once sync.Once
+	signalAttempt0 := func() {
+		attempt0Once.Do(func() { close(attempt0Done) })
+	}
+	go func() {
+		defer d.fallbackWg.Done()
+		defer signalAttempt0()
+		for {
+			d.runFallbackQueue(ctx, fallbackRun{
+				queueFn:   queueFn,
+				onAttempt: signalAttempt0,
+				objectId:  objectId,
+				delay:     baseDelay,
+			})
+			d.fallbackMu.Lock()
+			if d.inFlightFallbacks[key] && !d.fallbackClosed && ctx.Err() == nil {
+				d.inFlightFallbacks[key] = false
+				d.fallbackMu.Unlock()
+				continue
+			}
+			delete(d.inFlightFallbacks, key)
+			d.fallbackMu.Unlock()
+			return
+		}
+	}()
+
+	if roundCtx.Err() != nil {
+		return
+	}
+	waitDur := d.fallbackInitialWait
+	if waitDur <= 0 {
+		waitDur = defaultFallbackInitialWait
+	}
+	timer := time.NewTimer(waitDur)
+	select {
+	case <-attempt0Done:
+		timer.Stop()
+	case <-roundCtx.Done():
+		timer.Stop()
+	case <-ctx.Done():
+		timer.Stop()
+	case <-timer.C:
+	}
+}
+
+func (d *diffSyncer) runFallbackQueue(ctx context.Context, run fallbackRun) {
+	delay := run.delay
+	for attempt := 0; ; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		err := run.queueFn(ctx)
+		if attempt == 0 && run.onAttempt != nil {
+			run.onAttempt()
+		}
+		if err != nil {
+			if errors.Is(err, syncacl.ErrSyncAclClosed) ||
+				errors.Is(err, synctree.ErrSyncTreeClosed) ||
+				errors.Is(err, synctree.ErrSyncTreeDeleted) ||
+				ctx.Err() != nil {
+				return
+			}
+			d.log.Warn("failed to queue async sync fallback", zap.String("objectId", run.objectId), zap.Error(err))
+		}
+		if attempt >= fallbackRequeueCount {
+			return
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+			delay *= 2
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		}
+	}
 }
 
 // pushAllowed reports whether the peer would take a write of this side to the space.
@@ -405,9 +592,6 @@ func (d *diffSyncer) onDiffError(ctx context.Context, round peerRound, err error
 			d.log.WarnCtx(ctx, "follow-up diff after space push failed", zap.Error(err))
 		}
 		return nil
-	}
-	if round.releaseConn != nil {
-		round.releaseConn()
 	}
 	return d.applyDiff(ctx, round, ids)
 }
@@ -488,8 +672,6 @@ type peerRound struct {
 	client    spacesyncproto.DRPCSpaceSyncClient
 	// gated is the extension of the tree syncer, for a peer that refuses
 	gated treesyncer.GatedSyncer
-	// releaseConn releases the diff DRPC conn before applyDiff opens sync streams
-	releaseConn func()
 	// localHash is the hash of this side at the start of a tracked round
 	localHash string
 	// number is the number of a tracked round
@@ -514,4 +696,19 @@ func headsOf(remoteHeads map[string]string, differIds []string, extraIds ...stri
 		}
 	}
 	return heads
+}
+
+func shouldSkipSettingsFallback(err error) bool {
+	if errors.Is(err, synctree.ErrSyncTreeClosed) || errors.Is(err, synctree.ErrSyncTreeDeleted) {
+		return true
+	}
+	if errors.Is(err, list.ErrNoSuchRecord) {
+		return false
+	}
+	return errors.Is(err, objecttree.ErrHasInvalidChanges) ||
+		errors.Is(err, list.ErrInsufficientPermissions) ||
+		errors.Is(err, list.ErrNoReadKey) ||
+		errors.Is(err, objecttree.ErrIncorrectCid) ||
+		errors.Is(err, objecttree.ErrIncorrectSignature) ||
+		errors.Is(err, objecttree.ErrEmptyChange)
 }

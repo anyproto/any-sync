@@ -363,9 +363,6 @@ func (s *syncTree) checkAlive() (err error) {
 func (s *syncTree) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
 	s.Lock()
 	defer s.Unlock()
-	if err = s.checkAlive(); err != nil {
-		return
-	}
 	req, err := s.syncClient.CreateFullSyncRequest(p.Id(), s)
 	if err != nil {
 		return

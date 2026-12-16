@@ -318,6 +318,7 @@ func TestPeerReads(t *testing.T) {
 		assert.True(t, r.hasRead(peerId, "x", head1))
 		assert.False(t, r.hasRead(peerId, "x", head2))
 		assert.False(t, r.hasRead(peerId, "x", ""))
+		assert.False(t, r.hasRead(peerId, "unrecorded", ""))
 		assert.False(t, r.hasRead("other", "x", head1))
 	})
 
@@ -338,6 +339,9 @@ func TestPeerReads(t *testing.T) {
 		r.ask(peerId, 3, "x", head2)
 		assert.False(t, r.hasRead(peerId, "x", head1))
 		assert.Equal(t, head2, r.ReadStarted(peerId, "x"))
+		// clear the outstanding ask without calling compared so skip relies on complete == false
+		r.PeerHeads(peerId, "x", heads2)
+		assert.Empty(t, r.ReadStarted(peerId, "x"))
 		assert.False(t, r.skip(peerId, 3, hashA, start.Add(time.Second)))
 	})
 }

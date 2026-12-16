@@ -3,13 +3,14 @@ package settings
 import (
 	"context"
 	"errors"
-	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	anystore "github.com/anyproto/any-store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -33,6 +34,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate"
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate/mock_settingsstate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
@@ -145,6 +147,7 @@ func (fx *settingsFixture) init(t *testing.T) {
 		SettingsId: fx.docId,
 	}, nil)
 	fx.spaceStorage.EXPECT().HeadStorage().AnyTimes().Return(fx.headStorage)
+	fx.syncTree.EXPECT().SetDeferredUpdater(true)
 	fx.stateBuilder.EXPECT().Build(fx.historyTree, nil).Return(&settingsstate.State{}, nil)
 	fx.doc.state = &settingsstate.State{}
 
@@ -474,8 +477,172 @@ func (s *stubSettingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) erro
 	return s.syncWithPeer(ctx, p)
 }
 
-func TestSettings_SyncWithPeer(t *testing.T) {
-	t.Run("uses FullSyncer, serializes concurrent calls, and respects ctx cancellation", func(t *testing.T) {
+type failOnceAddAllStorage struct {
+	objecttree.Storage
+	failNext atomic.Bool
+}
+
+func (s *failOnceAddAllStorage) AddAll(ctx context.Context, changes []objecttree.StorageChange, heads []string, commonSnapshot string) error {
+	if s.failNext.CompareAndSwap(true, false) {
+		return context.DeadlineExceeded
+	}
+	return s.Storage.AddAll(ctx, changes, heads, commonSnapshot)
+}
+
+type objectTreeAsSyncTree struct {
+	objecttree.ObjectTree
+	syncdeps.ObjectSyncHandler
+}
+
+func (o *objectTreeAsSyncTree) AddRawChangesFromPeer(context.Context, string, objecttree.RawChangesPayload) (objecttree.AddResult, error) {
+	return objecttree.AddResult{}, nil
+}
+
+func (o *objectTreeAsSyncTree) SetListener(updatelistener.UpdateListener) {}
+
+func (o *objectTreeAsSyncTree) SyncWithPeer(context.Context, peer.Peer) error {
+	return nil
+}
+
+func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	setup := newValidatorTestSetup(t, true)
+	ownerKeys := setup.executor.ActualAccounts()["a"].Keys
+	writerKeys := setup.executor.ActualAccounts()["b"].Keys
+
+	const deletedObjId = "obj1"
+	objRootExists := true
+	getAuthor := func(id string) (crypto.PubKey, error) {
+		if id == deletedObjId && objRootExists {
+			return writerKeys.SignKey.GetPublic(), nil
+		}
+		return nil, anystore.ErrDocNotFound
+	}
+
+	rootPayload := objecttree.ObjectTreeCreatePayload{
+		PrivKey:       ownerKeys.SignKey,
+		ChangeType:    "settings",
+		SpaceId:       "spaceId",
+		IsEncrypted:   true,
+		Seed:          []byte("seed"),
+		Timestamp:     1,
+		ChangePayload: nil,
+	}
+	rootChange, err := objecttree.CreateObjectTreeRoot(rootPayload, setup.acl)
+	require.NoError(t, err)
+
+	openStorage := func(name string) objecttree.Storage {
+		db, openErr := anystore.Open(ctx, filepath.Join(t.TempDir(), name), nil)
+		require.NoError(t, openErr)
+		t.Cleanup(func() { _ = db.Close() })
+		hs, hsErr := headstorage.New(ctx, db)
+		require.NoError(t, hsErr)
+		st, stErr := objecttree.CreateStorage(ctx, rootChange, hs, db)
+		require.NoError(t, stErr)
+		st.(interface{ SetAddSeq(*atomic.Uint64) }).SetAddSeq(&atomic.Uint64{})
+		return st
+	}
+
+	// Peer tree creates a valid delete change authored by writer "b".
+	peerStorage := openStorage("peer.db")
+	peerTree, err := objecttree.BuildObjectTree(peerStorage, setup.acl)
+	require.NoError(t, err)
+	peerTree.Lock()
+	addRes, err := peerTree.AddContent(ctx, objecttree.SignableChangeContent{
+		Data:              makeDeleteChangeData(t, deletedObjId),
+		Key:               writerKeys.SignKey,
+		ShouldBeEncrypted: true,
+	})
+	peerTree.Unlock()
+	require.NoError(t, err)
+	var rawChanges []*treechangeproto.RawTreeChangeWithId
+	for _, ch := range addRes.Added {
+		sc, rawErr := peerStorage.Get(ctx, ch.Id)
+		require.NoError(t, rawErr)
+		rawChanges = append(rawChanges, &treechangeproto.RawTreeChangeWithId{
+			Id:        sc.Id,
+			RawChange: sc.RawChange,
+		})
+	}
+	payload := objecttree.RawChangesPayload{
+		NewHeads:     addRes.Heads,
+		RawChanges:   rawChanges,
+		SnapshotPath: []string{rootChange.Id},
+	}
+
+	// Local settings tree wraps real storage with a one-shot AddAll deadline failure.
+	baseStorage := openStorage("local.db")
+	faultStorage := &failOnceAddAllStorage{Storage: baseStorage}
+	builder := objecttree.BuildObjectTreeWithContentValidator(newSettingsContentValidator(getAuthor))
+	localTree, err := builder(faultStorage, setup.acl)
+	require.NoError(t, err)
+
+	stMock := mock_spacestorage.NewMockSpaceStorage(ctrl)
+	stateStMock := mock_statestorage.NewMockStateStorage(ctrl)
+	delMgrMock := mock_deletionmanager.NewMockDeletionManager(ctrl)
+	stMock.EXPECT().StateStorage().AnyTimes().Return(stateStMock)
+	stateStMock.EXPECT().GetState(gomock.Any()).Return(statestorage.State{SettingsId: rootChange.Id}, nil)
+
+	var delivered []string
+	delMgrMock.EXPECT().UpdateState(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
+		func(_ context.Context, st *settingsstate.State) error {
+			if _, ok := st.DeletedIds[deletedObjId]; ok {
+				objRootExists = false
+				delivered = append(delivered, deletedObjId)
+			}
+			return nil
+		},
+	)
+
+	origBuildHistory := buildHistoryTree
+	buildHistoryTree = func(objTree objecttree.ObjectTree) (objecttree.ReadableObjectTree, error) {
+		return objTree, nil
+	}
+	t.Cleanup(func() { buildHistoryTree = origBuildHistory })
+
+	doc := NewSettingsObject(Deps{
+		BuildFunc: func(_ context.Context, _ string, listener updatelistener.UpdateListener) (synctree.SyncTree, error) {
+			require.NoError(t, listener.Rebuild(localTree))
+			return &objectTreeAsSyncTree{ObjectTree: localTree}, nil
+		},
+		Store:      stMock,
+		DelManager: delMgrMock,
+	}, "spaceId").(*settingsObject)
+	require.NoError(t, doc.Init(ctx))
+	initialLastId := doc.state.LastIteratedId
+
+	updater := func(tr objecttree.ObjectTree, mode objecttree.Mode) error {
+		if mode == objecttree.Rebuild {
+			return doc.Rebuild(tr)
+		}
+		return doc.Update(tr)
+	}
+
+	// First attempt fails during storage.AddAll(ctx): deferred updater must NOT run,
+	// so LastIteratedId does not advance and deletedObjId's root remains intact for replay.
+	faultStorage.failNext.Store(true)
+	localTree.Lock()
+	_, err = localTree.AddRawChangesWithUpdater(ctx, payload, updater)
+	localTree.Unlock()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.True(t, objRootExists)
+	assert.Empty(t, delivered)
+	assert.Equal(t, initialLastId, doc.state.LastIteratedId)
+
+	// Replay succeeds without ErrInsufficientPermissions and notifies deletionManager.
+	localTree.Lock()
+	_, err = localTree.AddRawChangesWithUpdater(ctx, payload, updater)
+	localTree.Unlock()
+	require.NoError(t, err)
+	assert.False(t, objRootExists)
+	assert.Equal(t, []string{deletedObjId}, delivered)
+	assert.Contains(t, doc.state.DeletedIds, deletedObjId)
+}
+
+func TestSettings_SyncFullAndSyncWithPeer(t *testing.T) {
+	t.Run("SyncFull serializes concurrent calls, respects ctx cancellation, and SyncWithPeer queues without semaphore", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fx := newSettingsFixture(t)
 			defer fx.stop(t)
@@ -513,34 +680,34 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				assert.NoError(t, svc.SyncWithPeer(ctx, p))
+				assert.NoError(t, svc.SyncFull(ctx, p))
 			}()
 			synctest.Wait()
 			require.Equal(t, int32(1), calls.Load())
 
-			// cancelled caller waiting on semaphore queues async fallback with live ctx and returns ctx.Err() without blocking
-			fx.syncTree.EXPECT().SyncWithPeer(gomock.Any(), p).DoAndReturn(func(reqCtx context.Context, _ peer.Peer) error {
-				assert.NoError(t, reqCtx.Err())
-				return nil
-			})
+			// async SyncWithPeer does not block on SyncFull's semaphore
+			fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
+			require.NoError(t, svc.SyncWithPeer(ctx, p))
+
+			// cancelled caller waiting on semaphore returns ctx.Err() without blocking
 			cancelCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			cancelDone := make(chan error, 1)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				cancelDone <- svc.SyncWithPeer(cancelCtx, p)
+				cancelDone <- svc.SyncFull(cancelCtx, p)
 			}()
 			synctest.Wait()
 			cancel()
 			synctest.Wait()
 			require.ErrorIs(t, <-cancelDone, context.Canceled)
 
-			// second concurrent caller waits until first releases
+			// second concurrent SyncFull waits until first releases
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				assert.NoError(t, svc.SyncWithPeer(ctx, p))
+				assert.NoError(t, svc.SyncFull(ctx, p))
 			}()
 			synctest.Wait()
 			assert.Equal(t, int32(1), calls.Load())
@@ -552,7 +719,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		})
 	})
 
-	t.Run("propagates error, queues async fallback on retryable errors, and releases semaphore", func(t *testing.T) {
+	t.Run("SyncFull propagates error and releases semaphore", func(t *testing.T) {
 		fx := newSettingsFixture(t)
 		defer fx.stop(t)
 		wantErr := errors.New("sync failed")
@@ -568,56 +735,18 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		}
 		svc := &settings{settingsObject: fx.doc}
 		p := rpctest.MockPeer{}
-		fx.syncTree.EXPECT().SyncWithPeer(gomock.Any(), p).Return(nil)
-		require.ErrorIs(t, svc.SyncWithPeer(ctx, p), wantErr)
-		require.NoError(t, svc.SyncWithPeer(ctx, p))
-	})
-
-	t.Run("async fallback runs on deadline and missing ACL record, not on invalid or closed errors", func(t *testing.T) {
-		fx := newSettingsFixture(t)
-		defer fx.stop(t)
-		p := rpctest.MockPeer{}
-		var syncErr error
-		fx.doc.SyncTree = &fullSyncTree{
-			SyncTree: fx.syncTree,
-			syncFull: func(context.Context, peer.Peer) error { return syncErr },
-		}
-		svc := &settings{settingsObject: fx.doc}
-
-		// retryable/deadline/missing-ACL errors queue async fallback
-		for _, err := range []error{
-			context.DeadlineExceeded,
-			fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord),
-		} {
-			syncErr = err
-			fx.syncTree.EXPECT().SyncWithPeer(gomock.Any(), p).Return(nil)
-			require.ErrorIs(t, svc.SyncWithPeer(ctx, p), err)
-		}
-
-		// invalid-change and closed/deleted errors do not queue async fallback
-		for _, err := range []error{
-			objecttree.ErrHasInvalidChanges,
-			list.ErrInsufficientPermissions,
-			list.ErrNoReadKey,
-			objecttree.ErrIncorrectCid,
-			objecttree.ErrIncorrectSignature,
-			objecttree.ErrEmptyChange,
-			synctree.ErrSyncTreeClosed,
-			synctree.ErrSyncTreeDeleted,
-		} {
-			syncErr = err
-			require.ErrorIs(t, svc.SyncWithPeer(ctx, p), err)
-		}
+		require.ErrorIs(t, svc.SyncFull(ctx, p), wantErr)
+		require.NoError(t, svc.SyncFull(ctx, p))
 	})
 
 	t.Run("returns closed error when uninitialized", func(t *testing.T) {
 		p := rpctest.MockPeer{}
 		require.ErrorIs(t, (&settingsObject{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settingsObject{}).SyncFull(ctx, p), synctree.ErrSyncTreeClosed)
 		require.ErrorIs(t, (&settings{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settings{}).SyncFull(ctx, p), synctree.ErrSyncTreeClosed)
 		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
-		cancelCtx, cancel := context.WithCancel(ctx)
-		cancel()
-		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(cancelCtx, p), context.Canceled)
+		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncFull(ctx, p), synctree.ErrSyncTreeClosed)
 	})
 
 	t.Run("falls back to SyncWithPeer when FullSyncer is not implemented", func(t *testing.T) {
@@ -627,7 +756,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		p := rpctest.MockPeer{}
 		fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
 		svc := &settings{settingsObject: fx.doc}
-		require.NoError(t, svc.SyncWithPeer(ctx, p))
+		require.NoError(t, svc.SyncFull(ctx, p))
 
 		called := false
 		stubSvc := &settings{
@@ -639,7 +768,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 				},
 			},
 		}
-		require.NoError(t, stubSvc.SyncWithPeer(ctx, p))
+		require.NoError(t, stubSvc.SyncFull(ctx, p))
 		assert.True(t, called)
 	})
 }
