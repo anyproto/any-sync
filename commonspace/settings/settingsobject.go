@@ -190,16 +190,6 @@ func (s *settingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) (err err
 	return s.SyncTree.SyncWithPeer(ctx, p)
 }
 
-func (s *settingsObject) SyncFull(ctx context.Context, p peer.Peer) (err error) {
-	if s.SyncTree == nil {
-		return synctree.ErrSyncTreeClosed
-	}
-	if full, ok := s.SyncTree.(synctree.FullSyncer); ok {
-		return full.SyncFull(ctx, p)
-	}
-	return s.SyncTree.SyncWithPeer(ctx, p)
-}
-
 func (s *settingsObject) DeleteObject(ctx context.Context, id string) (err error) {
 	s.Lock()
 	defer s.Unlock()

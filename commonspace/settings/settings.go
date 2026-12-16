@@ -3,7 +3,6 @@ package settings
 
 import (
 	"context"
-	"sync"
 
 	"go.uber.org/zap"
 
@@ -41,8 +40,6 @@ type settings struct {
 	configuration  nodeconf.NodeConf
 	treeBuilder    objecttreebuilder.TreeBuilderComponent
 	settingsObject SettingsObject
-	syncSem        chan struct{}
-	semOnce        sync.Once
 }
 
 func (s *settings) Init(a *app.App) (err error) {
@@ -99,41 +96,6 @@ func (s *settings) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
 		return synctree.ErrSyncTreeClosed
 	}
 	return s.settingsObject.SyncWithPeer(ctx, p)
-}
-
-// SyncFull synchronizes the space settings tree with p before returning.
-func (s *settings) SyncFull(ctx context.Context, p peer.Peer) (err error) {
-	if s.settingsObject == nil {
-		return synctree.ErrSyncTreeClosed
-	}
-	if err = s.acquireSync(ctx); err != nil {
-		return err
-	}
-	defer s.releaseSync()
-	if full, ok := s.settingsObject.(synctree.FullSyncer); ok {
-		return full.SyncFull(ctx, p)
-	}
-	return s.settingsObject.SyncWithPeer(ctx, p)
-}
-
-func (s *settings) acquireSync(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.semOnce.Do(func() {
-		s.syncSem = make(chan struct{}, 1)
-		s.syncSem <- struct{}{}
-	})
-	select {
-	case <-s.syncSem:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (s *settings) releaseSync() {
-	s.syncSem <- struct{}{}
 }
 
 func (s *settings) SettingsObject() SettingsObject {

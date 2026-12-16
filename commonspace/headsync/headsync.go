@@ -45,9 +45,6 @@ type HeadSync interface {
 }
 
 type headSync struct {
-	spaceId    string
-	syncPeriod int
-
 	periodicSync       periodicsync.PeriodicSync
 	storage            spacestorage.SpaceStorage
 	diffManager        *DiffManager
@@ -64,7 +61,9 @@ type headSync struct {
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
-	reads *peerReads
+	reads      *peerReads
+	spaceId    string
+	syncPeriod int
 }
 
 func New() HeadSync {

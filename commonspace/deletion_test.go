@@ -13,7 +13,6 @@ import (
 	anystore "github.com/anyproto/any-store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/config"
@@ -28,7 +27,6 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
-	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/synctest"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
@@ -274,31 +272,27 @@ func (m *manualSyncConfig) GetSpace() config.Config {
 type recordedSyncRound struct {
 	existing []string
 	missing  []string
-	ctxErr   error
 }
 
 func newRecordingTreeSyncer(spaceId string, disabled bool) *recordingTreeSyncer {
 	r := &recordingTreeSyncer{
-		spaceId:      spaceId,
-		allowSync:    make(chan struct{}),
-		closed:       make(chan struct{}),
-		disabledSeen: make(chan struct{}),
+		spaceId:   spaceId,
+		allowSync: make(chan struct{}),
+		closed:    make(chan struct{}),
 	}
 	r.disabled.Store(disabled)
 	return r
 }
 
 type recordingTreeSyncer struct {
-	treeManager      treemanager.TreeManager
-	allowSync        chan struct{}
-	closed           chan struct{}
-	disabledSeen     chan struct{}
-	rounds           []recordedSyncRound
-	spaceId          string
-	mu               sync.Mutex
-	closeOnce        sync.Once
-	disabledSeenOnce sync.Once
-	disabled         atomic.Bool
+	treeManager treemanager.TreeManager
+	allowSync   chan struct{}
+	closed      chan struct{}
+	spaceId     string
+	rounds      []recordedSyncRound
+	mu          sync.Mutex
+	closeOnce   sync.Once
+	disabled    atomic.Bool
 }
 
 func (t *recordingTreeSyncer) Init(a *app.App) error {
@@ -316,7 +310,6 @@ func (t *recordingTreeSyncer) StartSync() {}
 func (t *recordingTreeSyncer) StopSync()  {}
 func (t *recordingTreeSyncer) ShouldSync(string) bool {
 	if t.disabled.Load() {
-		t.disabledSeenOnce.Do(func() { close(t.disabledSeen) })
 		return false
 	}
 	select {
@@ -337,7 +330,6 @@ func (t *recordingTreeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing
 	t.rounds = append(t.rounds, recordedSyncRound{
 		existing: slices.Clone(existing),
 		missing:  slices.Clone(missing),
-		ctxErr:   ctx.Err(),
 	})
 	t.mu.Unlock()
 
@@ -549,20 +541,33 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 
 		require.Len(t, spcB.StoredIds(), len(liveIds))
 
-		// Release peerB's startup headsync round: it must pull settings synchronously and filter all deleted trees.
+		// Release peerB's startup headsync round: settings must be queued ahead of TreeSyncer
+		// so queue overflow from deleted trees cannot starve it.
 		close(recSyncer.allowSync)
 
 		require.Eventually(t, func() bool {
-			return len(recSyncer.recorded()) == 1
+			return len(recSyncer.recorded()) >= 1
 		}, 15*time.Second, 20*time.Millisecond)
 		rounds := recSyncer.recorded()
-		require.Len(t, rounds, 1)
 		if tc.preDelete > 0 {
-			assert.Equal(t, []string{settingsId}, rounds[0].existing)
-			assert.Empty(t, rounds[0].missing)
+			assert.Contains(t, rounds[0].existing, settingsId)
 		} else {
-			assert.Empty(t, rounds[0].existing)
-			assert.Equal(t, []string{settingsId}, rounds[0].missing)
+			assert.Contains(t, rounds[0].missing, settingsId)
+		}
+
+		if tc.advanceAclOffline {
+			// When ACL and settings both advance offline, their async workers run concurrently;
+			// once ACL catches up, a follow-up round retries settings if it raced ahead of ACL.
+			spcA.Acl().RLock()
+			wantAclHead := spcA.Acl().Head().Id
+			spcA.Acl().RUnlock()
+			require.Eventually(t, func() bool {
+				spcB.Acl().RLock()
+				got := spcB.Acl().Head().Id
+				spcB.Acl().RUnlock()
+				return got == wantAclHead
+			}, 15*time.Second, 20*time.Millisecond)
+			require.NoError(t, spcB.SyncHeads(ctx))
 		}
 
 		require.Eventually(t, func() bool {
@@ -581,227 +586,6 @@ func TestSpaceDeleteIdsWithLatency(t *testing.T) {
 	t.Run("acl advance plus 150 deleted trees at 80ms RTT", func(t *testing.T) {
 		runCase(t, latencyCase{totalTrees: 151, preDelete: 1, advanceAclOffline: true})
 	})
-}
-
-type holdGuardAfterCancelStream struct {
-	drpc.Stream
-	release <-chan struct{}
-	held    atomic.Bool
-}
-
-func (s *holdGuardAfterCancelStream) MsgSend(msg drpc.Message, enc drpc.Encoding) error {
-	if s.held.CompareAndSwap(false, true) {
-		<-s.Stream.Context().Done()
-		<-s.release
-		return s.Stream.Context().Err()
-	}
-	return s.Stream.MsgSend(msg, enc)
-}
-
-func TestSpaceSettingsInlineCapAndDuplicateFallback(t *testing.T) {
-	ctx := context.Background()
-	keys, err := accountdata.NewRandom()
-	require.NoError(t, err)
-	masterKey, _, err := crypto.GenerateRandomEd25519KeyPair()
-	require.NoError(t, err)
-	metaKey, _, err := crypto.GenerateRandomEd25519KeyPair()
-	require.NoError(t, err)
-	createSpace, err := spacepayloads.StoragePayloadForSpaceCreate(spacepayloads.SpaceCreatePayload{
-		SigningKey:     keys.SignKey,
-		SpaceType:      "space",
-		ReplicationKey: 10,
-		MasterKey:      masterKey,
-		ReadKey:        crypto.NewAES(),
-		MetadataKey:    metaKey,
-		Metadata:       []byte("account"),
-	})
-	require.NoError(t, err)
-	spaceId := createSpace.SpaceHeaderWithId.Id
-
-	executor := list.NewExternalKeysAclExecutor(spaceId, keys, []byte("account"), createSpace.AclWithId)
-	for _, cmd := range []string{"0.init::0", "0.invite::invId", "1.join::invId", "0.approve::1,rw"} {
-		require.NoError(t, executor.Execute(cmd), cmd)
-	}
-	allRecords, err := executor.ActualAccounts()["0"].Acl.RecordsAfter(ctx, "")
-	require.NoError(t, err)
-	keysA := executor.ActualAccounts()["0"].Keys
-	keysB := executor.ActualAccounts()["1"].Keys
-
-	providerA := &spaceStorageProvider{rootPath: t.TempDir()}
-	stA, err := providerA.CreateSpaceStorage(ctx, createSpace)
-	require.NoError(t, err)
-	var (
-		stAOnce     sync.Once
-		stACloseErr error
-	)
-	closeStA := func() {
-		stAOnce.Do(func() {
-			stACloseErr = stA.AnyStore().Close()
-		})
-	}
-	t.Cleanup(closeStA)
-	aclStA, err := stA.AclStorage()
-	require.NoError(t, err)
-	for i, rec := range allRecords {
-		prevRec := ""
-		if i > 0 {
-			prevRec = allRecords[i-1].Id
-		}
-		err = aclStA.AddAll(ctx, []list.StorageRecord{
-			{RawRecord: rec.Payload, Id: rec.Id, PrevId: prevRec, Order: i + 1, ChangeSize: len(rec.Payload)},
-		})
-		if errors.Is(err, anystore.ErrDocExists) {
-			continue
-		}
-		require.NoError(t, err)
-	}
-	closeStA()
-	require.NoError(t, stACloseErr)
-
-	offlineA := newFixture(t)
-	var (
-		spcOffline  Space
-		offlineOnce sync.Once
-		closeErr    error
-		closeAppErr error
-	)
-	closeOffline := func() {
-		offlineOnce.Do(func() {
-			if spcOffline != nil {
-				closeErr = spcOffline.Close()
-				_ = spcOffline.Storage().AnyStore().Close()
-			}
-			closeAppErr = offlineA.app.Close(ctx)
-			offlineA.cancelFunc()
-		})
-	}
-	t.Cleanup(closeOffline)
-
-	offlineA.storageProvider = providerA
-	offlineA.spaceService.(*spaceService).storageProvider = providerA
-	offlineDeps := mockDeps()
-	offlineDeps.AccountService = accounttest.NewWithAcc(keysA)
-	spcOffline, err = offlineA.spaceService.NewSpace(ctx, spaceId, offlineDeps)
-	require.NoError(t, err)
-	offlineA.treeManager.space = spcOffline
-	require.NoError(t, spcOffline.Init(ctx))
-	close(offlineA.treeManager.waitLoad)
-
-	const numDeleted = 30
-	deletedIds := make([]string, 0, numDeleted)
-	for range numDeleted {
-		deletedIds = append(deletedIds, createPopulatedTree(t, ctx, spcOffline, keysA))
-	}
-	settingsId := spcOffline.Storage().StateStorage().SettingsId()
-
-	// Snapshot peerB before peerA deletes the trees and creates a new live tree.
-	storeB := objecttree.CopyStore(ctx, t, spcOffline.Storage().AnyStore().(objecttree.TestStore), "peerB")
-
-	liveTreeId := createPopulatedTree(t, ctx, spcOffline, keysA)
-	for _, id := range deletedIds {
-		require.NoError(t, spcOffline.DeleteTree(ctx, id))
-	}
-	require.Eventually(t, func() bool {
-		return len(spcOffline.StoredIds()) == 1 && countDeletedTrees(ctx, spcOffline, deletedIds) == numDeleted
-	}, 15*time.Second, 20*time.Millisecond)
-
-	storeA := objecttree.CopyStore(ctx, t, spcOffline.Storage().AnyStore().(objecttree.TestStore), "peerA")
-	closeOffline()
-	require.NoError(t, closeErr)
-	require.NoError(t, closeAppErr)
-
-	// Bring both peers online. PeerA holds incomingGuard past stream cancel on the first
-	// settings stream until Attempt 0 of the fallback deterministically hits ErrDuplicateRequest.
-	peerPool := synctest.NewPeerGlobalPool([]string{keysA.PeerId, keysB.PeerId})
-	peerPool.MakePeers()
-
-	var (
-		firstSettingsHeld atomic.Bool
-		duplicateErrors   atomic.Int32
-		releaseOnce       sync.Once
-		releaseGuard      = make(chan struct{})
-	)
-	defer releaseOnce.Do(func() { close(releaseGuard) })
-
-	netProviderA := &spaceStorageProvider{rootPath: t.TempDir()}
-	netProviderA.SetStore(spaceId, storeA)
-	rpcA := NewRpcServer()
-	rpcA.newTreeSyncer = func(id string) treesyncer.TreeSyncer { return newRecordingTreeSyncer(id, true) }
-	rpcA.streamHook = func(msg *spacesyncproto.ObjectSyncMessage, stream drpc.Stream, next func(drpc.Stream) error) error {
-		if msg.ObjectId == settingsId && firstSettingsHeld.CompareAndSwap(false, true) {
-			return next(&holdGuardAfterCancelStream{Stream: stream, release: releaseGuard})
-		}
-		err := next(stream)
-		if msg.ObjectId == settingsId && errors.Is(err, spacesyncproto.ErrDuplicateRequest) {
-			duplicateErrors.Add(1)
-			releaseOnce.Do(func() { close(releaseGuard) })
-		}
-		return err
-	}
-	newLatencyPeerApp(t, latencyPeerOpts{
-		spaceId:  spaceId,
-		keys:     keysA,
-		peerPool: peerPool,
-		provider: netProviderA,
-		rpc:      rpcA,
-	})
-	spcA, err := rpcA.GetSpace(ctx, spaceId)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = spcA.Close() })
-
-	netProviderB := &spaceStorageProvider{rootPath: t.TempDir()}
-	netProviderB.SetStore(spaceId, storeB)
-	recSyncer := newRecordingTreeSyncer(spaceId, true)
-	close(recSyncer.allowSync)
-	rpcB := NewRpcServer()
-	rpcB.newTreeSyncer = func(string) treesyncer.TreeSyncer { return recSyncer }
-	newLatencyPeerApp(t, latencyPeerOpts{
-		spaceId:  spaceId,
-		keys:     keysB,
-		peerPool: peerPool,
-		provider: netProviderB,
-		rpc:      rpcB,
-	})
-	spcB, err := rpcB.GetSpace(ctx, spaceId)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = spcB.Close() })
-	t.Cleanup(func() { _ = recSyncer.Close(context.Background()) })
-
-	// Wait for spcB's startup periodicSync tick to observe disabled=true so it cannot
-	// race ahead of our 800ms SyncHeads round with its 1m periodic budget.
-	select {
-	case <-recSyncer.disabledSeen:
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "timed out waiting for startup periodicSync tick")
-	}
-
-	// Run exactly one SyncHeads round with a real 800ms deadline:
-	// inlineCtx caps at ~400ms (remaining/2), leaving ~400ms live for TreeSyncer.
-	recSyncer.disabled.Store(false)
-	roundCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	defer cancel()
-	require.NoError(t, spcB.SyncHeads(roundCtx))
-	recSyncer.disabled.Store(true)
-
-	// Inline cap must have fired, and TreeSyncer must still have received a live roundCtx
-	// and pulled liveTreeId in that same round.
-	assert.True(t, firstSettingsHeld.Load())
-	rounds := recSyncer.recorded()
-	require.Len(t, rounds, 1)
-	require.NoError(t, rounds[0].ctxErr)
-	assert.Contains(t, rounds[0].missing, liveTreeId)
-	assert.Contains(t, rounds[0].missing, settingsId)
-	_, err = spcB.Storage().HeadStorage().GetEntry(ctx, liveTreeId)
-	require.NoError(t, err)
-
-	// Attempt 0 of the fallback hits peerA's held incomingGuard and gets ErrDuplicateRequest,
-	// releasing the guard so the delayed re-queue (+500ms) recovers settings and deletes
-	// all 30 trees without any second SyncHeads round.
-	require.Eventually(t, func() bool {
-		return countDeletedTrees(ctx, spcB, deletedIds) == numDeleted &&
-			slices.Equal(spcB.StoredIds(), []string{liveTreeId})
-	}, 10*time.Second, 20*time.Millisecond)
-	assert.GreaterOrEqual(t, duplicateErrors.Load(), int32(1))
 }
 
 func createPopulatedTree(t *testing.T, ctx context.Context, spc Space, acc *accountdata.AccountKeys) string {
@@ -833,14 +617,14 @@ func createPopulatedTree(t *testing.T, ctx context.Context, spc Space, acc *acco
 }
 
 type latencyPeerOpts struct {
-	spaceId  string
 	keys     *accountdata.AccountKeys
 	peerPool *synctest.PeerGlobalPool
 	provider *spaceStorageProvider
 	rpc      *RpcServer
+	spaceId  string
 }
 
-func newLatencyPeerApp(t *testing.T, opts latencyPeerOpts) *app.App {
+func newLatencyPeerApp(t *testing.T, opts latencyPeerOpts) {
 	t.Helper()
 	a := &app.App{}
 	a.Register(accounttest.NewWithAcc(opts.keys)).
@@ -867,7 +651,6 @@ func newLatencyPeerApp(t *testing.T, opts latencyPeerOpts) *app.App {
 	t.Cleanup(func() {
 		_ = a.Close(context.Background())
 	})
-	return a
 }
 
 func countDeletedTrees(ctx context.Context, spc Space, ids []string) int {

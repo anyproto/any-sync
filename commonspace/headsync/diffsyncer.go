@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,10 +17,7 @@ import (
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/credentialprovider"
 	"github.com/anyproto/any-sync/commonspace/deletionstate"
-	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
-	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
-	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/settings"
@@ -29,6 +25,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/util/slice"
 )
 
 type DiffSyncer interface {
@@ -42,25 +39,7 @@ type DiffSyncer interface {
 	Close()
 }
 
-const (
-	logPeriodSecs              = 200
-	defaultInlineSyncTimeout   = 20 * time.Second
-	defaultFallbackInitialWait = 50 * time.Millisecond
-	defaultFallbackRetryDelay  = 500 * time.Millisecond
-	fallbackRequeueCount       = 2
-)
-
-type fallbackKey struct {
-	peerId   string
-	objectId string
-}
-
-type fallbackRun struct {
-	queueFn   func(context.Context) error
-	onAttempt func()
-	objectId  string
-	delay     time.Duration
-}
+const logPeriodSecs = 200
 
 func newDiffSyncer(hs *headSync) DiffSyncer {
 	return &diffSyncer{
@@ -100,24 +79,14 @@ type diffSyncer struct {
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
-	reads               *peerReads
-	inFlightFallbacks   map[fallbackKey]bool
-	spaceId             string
-	inlineSyncTimeout   time.Duration
-	fallbackInitialWait time.Duration
-	fallbackRetryDelay  time.Duration
+	reads   *peerReads
+	spaceId string
 	// rounds counts the rounds that have started
-	rounds         atomic.Uint64
-	fallbackWg     sync.WaitGroup
-	fallbackMu     sync.Mutex
-	fallbackClosed bool
+	rounds atomic.Uint64
 }
 
 func (d *diffSyncer) Init() {
-	d.fallbackMu.Lock()
 	d.ctx, d.cancel = context.WithCancel(context.Background())
-	d.fallbackClosed = false
-	d.fallbackMu.Unlock()
 	d.headUpdater = newHeadUpdater(d.updateHeads)
 	// Subscribe here rather than in Run: app.Start finishes every component's
 	// Init before the first Run, so registration cannot race a component that
@@ -182,17 +151,8 @@ func (d *diffSyncer) sync(ctx context.Context, periodic bool) error {
 }
 
 func (d *diffSyncer) Close() {
-	d.fallbackMu.Lock()
-	d.fallbackClosed = true
-	cancel := d.cancel
-	d.fallbackMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	d.fallbackWg.Wait()
-	if d.headUpdater != nil {
-		_ = d.headUpdater.Close()
-	}
+	d.cancel()
+	d.headUpdater.Close()
 }
 
 func (d *diffSyncer) syncWithPeer(ctx context.Context, p peer.Peer, periodic bool) (err error) {
@@ -242,84 +202,48 @@ func (d *diffSyncer) newRound(p peer.Peer, client spacesyncproto.DRPCSpaceSyncCl
 }
 
 // applyDiff syncs the divergent ids a walk has found with the peer: it routes the
-// acl, settings and storage roots to their dedicated syncers and hands tree ids to
-// treeSyncer. Settings is stripped in gated rounds (where OtherUnread tracks it) and
-// kept in non-gated SyncAll lists.
+// acl/storage roots to their dedicated syncers and hands the remaining tree ids to
+// treeSyncer.
 func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds) (err error) {
 	p, newIds, changedIds, removedIds := round.peer, ids.newIds, ids.changedIds, ids.removedIds
 	syncAclId := d.syncAcl.Id()
 	storageId := d.keyValue.DefaultStore().Id()
 	settingsId := d.storage.StateStorage().SettingsId()
 	totalLen := len(newIds) + len(changedIds) + len(removedIds)
-
+	var (
+		isStorage = false
+		isAcl     = false
+	)
+	// treeSyncer should not get acl id, that's why we filter existing ids
+	onlyTrees := func(ids []string) []string {
+		return slice.DiscardFromSlice(ids, func(s string) bool {
+			if s == storageId {
+				isStorage = true
+				return true
+			}
+			if s == syncAclId {
+				isAcl = true
+				return true
+			}
+			return false
+		})
+	}
 	var remoteHeads map[string]string
 	if round.tracked {
 		// before the lists are filtered in place
 		remoteHeads = ids.headsOfChanged()
 	}
-	// sync ACL before settings so settings validation sees any new ACL records,
-	// sharing one capped child context so slow exchanges do not consume the round budget
-	isAcl := slices.Contains(newIds, syncAclId) || slices.Contains(changedIds, syncAclId) || slices.Contains(removedIds, syncAclId)
-	hasSettings := slices.Contains(newIds, settingsId) || slices.Contains(changedIds, settingsId) || slices.Contains(removedIds, settingsId)
-	var settingsTracked, settingsFailed bool
-	if isAcl || hasSettings {
-		inlineCtx, cancelInline := d.inlineSyncContext(ctx)
-		if isAcl {
-			d.syncAclWithPeer(ctx, inlineCtx, p, syncAclId)
-		}
-		if hasSettings {
-			settingsTracked, settingsFailed = d.syncSettings(ctx, inlineCtx, round, ids)
-		}
-		cancelInline()
-	}
-
-	var (
-		isStorage     = false
-		reservedCount = 0
-	)
-	onlyTrees := func(list []string) []string {
-		return slices.DeleteFunc(list, func(s string) bool {
-			switch s {
-			case storageId:
-				isStorage = true
-				reservedCount++
-				return true
-			case syncAclId:
-				reservedCount++
-				return true
-			case settingsId:
-				if round.gated != nil {
-					reservedCount++
-					return true
-				}
-				return false
-			default:
-				return false
-			}
-		})
-	}
 	// not syncing ids which were removed through settings document
-	filteredNew := d.deletionState.Filter(newIds)
+	missingIds := d.deletionState.Filter(newIds)
 	localIds := onlyTrees(d.deletionState.Filter(removedIds))
 	// the peer has no key-value store: nothing of it to read
 	storageOnlyLocal := isStorage
-	missingIds := onlyTrees(filteredNew)
 	differIds := onlyTrees(d.deletionState.Filter(changedIds))
 	syncStorage := isStorage
-	settingsUnread := settingsFailed
 	gated := treesyncer.GatedRound{Existing: differIds, Missing: missingIds, Withheld: localIds}
 	if round.tracked {
-		var trackedStorage, trackedSettings string
-		if isStorage && !storageOnlyLocal {
-			trackedStorage = storageId
-		}
-		if settingsTracked {
-			trackedSettings = settingsId
-		}
-		unread := d.reads.unread(p.Id(), round.number, headsOf(remoteHeads, differIds, trackedStorage, trackedSettings))
+		unread := d.reads.unread(p.Id(), round.number, headsOf(remoteHeads, differIds, isStorage && !storageOnlyLocal, storageId))
 		_, syncStorage = unread[storageId]
-		_, unreadSettings := unread[settingsId]
-		settingsUnread = settingsFailed || unreadSettings
 		// the objects that differ with nothing of the peer to read are withheld ones
 		gated.Existing = nil
 		for _, id := range differIds {
@@ -330,8 +254,23 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 			}
 		}
 	}
-	gated.OtherUnread = isAcl || syncStorage || settingsUnread
+	settingsMissing := slices.Contains(missingIds, settingsId)
+	syncSettings := settingsMissing ||
+		slices.Contains(gated.Existing, settingsId) ||
+		(!round.refuses && slices.Contains(localIds, settingsId))
+	gated.OtherUnread = isAcl || syncStorage || settingsMissing
 	gated.Number = round.number
+	// if we removed acl head from the list
+	if isAcl {
+		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
+			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId))
+		}
+	}
+	if syncSettings {
+		if syncErr := d.settings.SyncWithPeer(ctx, p); syncErr != nil {
+			log.Warn("failed to send settings sync message to peer", zap.String("settingsId", settingsId), zap.Error(syncErr))
+		}
+	}
 	if syncStorage {
 		if err = d.keyValue.SyncWithPeer(p); err != nil {
 			log.Warn("failed to send storage sync message to peer", zap.String("storageId", storageId))
@@ -350,213 +289,14 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 			at:       round.startedAt,
 			hashes:   totalHashes{local: round.localHash, remote: ids.remoteHash},
 			round:    round.number,
-			complete: err == nil && !isAcl && !settingsFailed && len(missingIds) == 0,
+			complete: err == nil && !isAcl && len(missingIds) == 0,
 		})
 	}
 	if err != nil {
 		return err
 	}
-	d.log.logSyncDone(p.Id(), len(newIds), len(changedIds), len(removedIds), totalLen-reservedCount-len(localIds)-len(differIds)-len(missingIds))
+	d.log.logSyncDone(p.Id(), len(newIds), len(changedIds), len(removedIds), totalLen-len(localIds)-len(differIds)-len(missingIds))
 	return
-}
-
-// inlineSyncContext caps the shared inline ACL and settings exchange at
-// min(inlineSyncTimeout, remaining/2) so TreeSyncer and later peers retain budget.
-func (d *diffSyncer) inlineSyncContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx.Err() != nil {
-		return ctx, func() {}
-	}
-	timeout := d.inlineSyncTimeout
-	if timeout <= 0 {
-		timeout = defaultInlineSyncTimeout
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return ctx, func() {}
-		}
-		timeout = min(timeout, remaining/2)
-	}
-	return context.WithTimeout(ctx, timeout)
-}
-
-// syncAclWithPeer synchronizes the space ACL with p, using synchronous full sync when supported
-// and scheduling off-path async re-queues if synchronous sync fails.
-func (d *diffSyncer) syncAclWithPeer(roundCtx, inlineCtx context.Context, p peer.Peer, syncAclId string) {
-	if full, ok := d.syncAcl.(synctree.FullSyncer); ok {
-		syncErr := full.SyncFull(inlineCtx, p)
-		if syncErr == nil {
-			return
-		}
-		log.Warn("failed to sync acl synchronously with peer", zap.String("aclId", syncAclId), zap.Error(syncErr))
-		if errors.Is(syncErr, syncacl.ErrSyncAclClosed) {
-			return
-		}
-		d.scheduleFallback(roundCtx, p.Id(), syncAclId, func(qCtx context.Context) error {
-			return d.syncAcl.SyncWithPeer(qCtx, p)
-		})
-		return
-	}
-	if syncErr := d.syncAcl.SyncWithPeer(inlineCtx, p); syncErr != nil {
-		log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId), zap.Error(syncErr))
-	}
-}
-
-// syncSettings syncs the space settings tree synchronously before deletionState filters
-// the round's tree ids, so deletions learned in this round are not handed to treeSyncer.
-func (d *diffSyncer) syncSettings(roundCtx, inlineCtx context.Context, round peerRound, ids diffIds) (needTrack, failed bool) {
-	settingsId := d.storage.StateStorage().SettingsId()
-	missing := slices.Contains(ids.newIds, settingsId)
-	changedIdx := slices.Index(ids.changedIds, settingsId)
-	changed := changedIdx >= 0
-	onlyLocal := slices.Contains(ids.removedIds, settingsId)
-	var remoteHead string
-	if round.tracked && changed && changedIdx < len(ids.remoteHeads) {
-		remoteHead = ids.remoteHeads[changedIdx]
-	}
-	needTrack = missing || changed
-	var shouldSync bool
-	switch {
-	case !round.refuses:
-		shouldSync = missing || changed || onlyLocal
-	case missing:
-		shouldSync = true
-	case changed:
-		shouldSync = !round.tracked || !d.reads.hasRead(round.peer.Id(), settingsId, remoteHead)
-	}
-	if !shouldSync {
-		return needTrack, false
-	}
-	if round.tracked && changed && remoteHead != "" {
-		d.reads.ask(round.peer.Id(), round.number, settingsId, remoteHead)
-	}
-	if full, ok := d.settings.(synctree.FullSyncer); ok {
-		if err := full.SyncFull(inlineCtx, round.peer); err != nil {
-			d.log.WarnCtx(inlineCtx, "failed to sync settings with peer", zap.Error(err))
-			if !shouldSkipSettingsFallback(err) {
-				p := round.peer
-				d.scheduleFallback(roundCtx, p.Id(), settingsId, func(qCtx context.Context) error {
-					return d.settings.SyncWithPeer(qCtx, p)
-				})
-			}
-			return needTrack, true
-		}
-		return needTrack, false
-	}
-	if err := d.settings.SyncWithPeer(inlineCtx, round.peer); err != nil {
-		d.log.WarnCtx(inlineCtx, "failed to sync settings with peer", zap.Error(err))
-		return needTrack, true
-	}
-	return needTrack, false
-}
-
-// scheduleFallback queues an async sync fallback off the caller's path on d.ctx
-// and re-queues it after short delays so a responder still holding its request
-// guard for the timed-out inline stream does not permanently drop the fallback.
-// When roundCtx is still live, it waits briefly for Attempt 0 so the fallback
-// claims a front slot in replaceableQueue ahead of TreeSyncer without blocking
-// indefinitely on a contended tree or ACL lock.
-func (d *diffSyncer) scheduleFallback(roundCtx context.Context, peerId, objectId string, queueFn func(context.Context) error) {
-	key := fallbackKey{peerId: peerId, objectId: objectId}
-	d.fallbackMu.Lock()
-	if d.fallbackClosed || d.ctx == nil || d.ctx.Err() != nil {
-		d.fallbackMu.Unlock()
-		return
-	}
-	if d.inFlightFallbacks == nil {
-		d.inFlightFallbacks = make(map[fallbackKey]bool)
-	}
-	if _, exists := d.inFlightFallbacks[key]; exists {
-		d.inFlightFallbacks[key] = true
-		d.fallbackMu.Unlock()
-		return
-	}
-	d.inFlightFallbacks[key] = false
-	ctx := d.ctx
-	d.fallbackWg.Add(1)
-	d.fallbackMu.Unlock()
-
-	baseDelay := d.fallbackRetryDelay
-	if baseDelay <= 0 {
-		baseDelay = defaultFallbackRetryDelay
-	}
-	attempt0Done := make(chan struct{})
-	var attempt0Once sync.Once
-	signalAttempt0 := func() {
-		attempt0Once.Do(func() { close(attempt0Done) })
-	}
-	go func() {
-		defer d.fallbackWg.Done()
-		defer signalAttempt0()
-		for {
-			d.runFallbackQueue(ctx, fallbackRun{
-				queueFn:   queueFn,
-				onAttempt: signalAttempt0,
-				objectId:  objectId,
-				delay:     baseDelay,
-			})
-			d.fallbackMu.Lock()
-			if d.inFlightFallbacks[key] && !d.fallbackClosed && ctx.Err() == nil {
-				d.inFlightFallbacks[key] = false
-				d.fallbackMu.Unlock()
-				continue
-			}
-			delete(d.inFlightFallbacks, key)
-			d.fallbackMu.Unlock()
-			return
-		}
-	}()
-
-	if roundCtx.Err() != nil {
-		return
-	}
-	waitDur := d.fallbackInitialWait
-	if waitDur <= 0 {
-		waitDur = defaultFallbackInitialWait
-	}
-	timer := time.NewTimer(waitDur)
-	select {
-	case <-attempt0Done:
-		timer.Stop()
-	case <-roundCtx.Done():
-		timer.Stop()
-	case <-ctx.Done():
-		timer.Stop()
-	case <-timer.C:
-	}
-}
-
-func (d *diffSyncer) runFallbackQueue(ctx context.Context, run fallbackRun) {
-	delay := run.delay
-	for attempt := 0; ; attempt++ {
-		if ctx.Err() != nil {
-			return
-		}
-		err := run.queueFn(ctx)
-		if attempt == 0 && run.onAttempt != nil {
-			run.onAttempt()
-		}
-		if err != nil {
-			if errors.Is(err, syncacl.ErrSyncAclClosed) ||
-				errors.Is(err, synctree.ErrSyncTreeClosed) ||
-				errors.Is(err, synctree.ErrSyncTreeDeleted) ||
-				ctx.Err() != nil {
-				return
-			}
-			d.log.Warn("failed to queue async sync fallback", zap.String("objectId", run.objectId), zap.Error(err))
-		}
-		if attempt >= fallbackRequeueCount {
-			return
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-timer.C:
-			delay *= 2
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		}
-	}
 }
 
 // pushAllowed reports whether the peer would take a write of this side to the space.
@@ -691,31 +431,14 @@ type peerRound struct {
 }
 
 // headsOf returns the heads the peer has for the objects that head sync follows: the
-// trees that differ and any extra internal objects (settings, key-value store).
-func headsOf(remoteHeads map[string]string, differIds []string, extraIds ...string) map[string]string {
-	heads := make(map[string]string, len(differIds)+len(extraIds))
+// trees that differ and, when it differs, the key-value store.
+func headsOf(remoteHeads map[string]string, differIds []string, isStorage bool, storageId string) map[string]string {
+	heads := make(map[string]string, len(differIds)+1)
 	for _, id := range differIds {
 		heads[id] = remoteHeads[id]
 	}
-	for _, id := range extraIds {
-		if id != "" {
-			heads[id] = remoteHeads[id]
-		}
+	if isStorage {
+		heads[storageId] = remoteHeads[storageId]
 	}
 	return heads
-}
-
-func shouldSkipSettingsFallback(err error) bool {
-	if errors.Is(err, synctree.ErrSyncTreeClosed) || errors.Is(err, synctree.ErrSyncTreeDeleted) {
-		return true
-	}
-	if errors.Is(err, list.ErrNoSuchRecord) {
-		return false
-	}
-	return errors.Is(err, objecttree.ErrHasInvalidChanges) ||
-		errors.Is(err, list.ErrInsufficientPermissions) ||
-		errors.Is(err, list.ErrNoReadKey) ||
-		errors.Is(err, objecttree.ErrIncorrectCid) ||
-		errors.Is(err, objecttree.ErrIncorrectSignature) ||
-		errors.Is(err, objecttree.ErrEmptyChange)
 }

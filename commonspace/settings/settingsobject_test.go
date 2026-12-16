@@ -2,12 +2,10 @@ package settings
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	anystore "github.com/anyproto/any-store"
@@ -36,7 +34,6 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
-	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
 )
@@ -460,24 +457,6 @@ func TestSettingsObject_DeleteObject_Restricted_NonAuthorCannotDelete(t *testing
 	require.ErrorIs(t, err, list.ErrInsufficientPermissions)
 }
 
-type fullSyncTree struct {
-	synctree.SyncTree
-	syncFull func(ctx context.Context, p peer.Peer) error
-}
-
-func (f *fullSyncTree) SyncFull(ctx context.Context, p peer.Peer) error {
-	return f.syncFull(ctx, p)
-}
-
-type stubSettingsObject struct {
-	SettingsObject
-	syncWithPeer func(ctx context.Context, p peer.Peer) error
-}
-
-func (s *stubSettingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) error {
-	return s.syncWithPeer(ctx, p)
-}
-
 type failOnceAddAllStorage struct {
 	objecttree.Storage
 	failNext atomic.Bool
@@ -643,134 +622,21 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 	assert.Equal(t, changeId, storedChange.Id)
 }
 
-func TestSettings_SyncFullAndSyncWithPeer(t *testing.T) {
-	t.Run("SyncFull serializes concurrent calls, respects ctx cancellation, and SyncWithPeer queues without semaphore", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			fx := newSettingsFixture(t)
-			defer fx.stop(t)
-			var (
-				inFlight, maxInFlight, calls atomic.Int32
-				wg                           sync.WaitGroup
-				releaseOnce                  sync.Once
-			)
-			release := make(chan struct{})
-			defer wg.Wait()
-			defer releaseOnce.Do(func() { close(release) })
-
-			p := rpctest.MockPeer{}
-			fx.doc.SyncTree = &fullSyncTree{
-				SyncTree: fx.syncTree,
-				syncFull: func(reqCtx context.Context, gotPeer peer.Peer) error {
-					assert.Equal(t, p, gotPeer)
-					assert.NoError(t, reqCtx.Err())
-					cur := inFlight.Add(1)
-					for {
-						prev := maxInFlight.Load()
-						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-							break
-						}
-					}
-					if calls.Add(1) == 1 {
-						<-release
-					}
-					inFlight.Add(-1)
-					return nil
-				},
-			}
-			svc := &settings{settingsObject: fx.doc}
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				assert.NoError(t, svc.SyncFull(ctx, p))
-			}()
-			synctest.Wait()
-			require.Equal(t, int32(1), calls.Load())
-
-			// async SyncWithPeer does not block on SyncFull's semaphore
-			fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
-			require.NoError(t, svc.SyncWithPeer(ctx, p))
-
-			// cancelled caller waiting on semaphore returns ctx.Err() without blocking
-			cancelCtx, cancel := context.WithCancel(ctx)
-			defer cancel()
-			cancelDone := make(chan error, 1)
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				cancelDone <- svc.SyncFull(cancelCtx, p)
-			}()
-			synctest.Wait()
-			cancel()
-			synctest.Wait()
-			require.ErrorIs(t, <-cancelDone, context.Canceled)
-
-			// second concurrent SyncFull waits until first releases
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				assert.NoError(t, svc.SyncFull(ctx, p))
-			}()
-			synctest.Wait()
-			assert.Equal(t, int32(1), calls.Load())
-			releaseOnce.Do(func() { close(release) })
-			wg.Wait()
-
-			assert.Equal(t, int32(2), calls.Load())
-			assert.Equal(t, int32(1), maxInFlight.Load())
-		})
-	})
-
-	t.Run("SyncFull propagates error and releases semaphore", func(t *testing.T) {
-		fx := newSettingsFixture(t)
-		defer fx.stop(t)
-		wantErr := errors.New("sync failed")
-		var attempt atomic.Int32
-		fx.doc.SyncTree = &fullSyncTree{
-			SyncTree: fx.syncTree,
-			syncFull: func(context.Context, peer.Peer) error {
-				if attempt.Add(1) == 1 {
-					return wantErr
-				}
-				return nil
-			},
-		}
-		svc := &settings{settingsObject: fx.doc}
-		p := rpctest.MockPeer{}
-		require.ErrorIs(t, svc.SyncFull(ctx, p), wantErr)
-		require.NoError(t, svc.SyncFull(ctx, p))
-	})
-
-	t.Run("returns closed error when uninitialized", func(t *testing.T) {
-		p := rpctest.MockPeer{}
-		require.ErrorIs(t, (&settingsObject{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
-		require.ErrorIs(t, (&settingsObject{}).SyncFull(ctx, p), synctree.ErrSyncTreeClosed)
-		require.ErrorIs(t, (&settings{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
-		require.ErrorIs(t, (&settings{}).SyncFull(ctx, p), synctree.ErrSyncTreeClosed)
-		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
-		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncFull(ctx, p), synctree.ErrSyncTreeClosed)
-	})
-
-	t.Run("falls back to SyncWithPeer when FullSyncer is not implemented", func(t *testing.T) {
+func TestSettings_SyncWithPeer(t *testing.T) {
+	t.Run("delegates to settings tree", func(t *testing.T) {
 		fx := newSettingsFixture(t)
 		defer fx.stop(t)
 		fx.init(t)
 		p := rpctest.MockPeer{}
 		fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
 		svc := &settings{settingsObject: fx.doc}
-		require.NoError(t, svc.SyncFull(ctx, p))
+		require.NoError(t, svc.SyncWithPeer(ctx, p))
+	})
 
-		called := false
-		stubSvc := &settings{
-			settingsObject: &stubSettingsObject{
-				syncWithPeer: func(_ context.Context, gotPeer peer.Peer) error {
-					called = true
-					assert.Equal(t, p, gotPeer)
-					return nil
-				},
-			},
-		}
-		require.NoError(t, stubSvc.SyncFull(ctx, p))
-		assert.True(t, called)
+	t.Run("returns closed error when uninitialized", func(t *testing.T) {
+		p := rpctest.MockPeer{}
+		require.ErrorIs(t, (&settingsObject{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settings{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
 	})
 }
