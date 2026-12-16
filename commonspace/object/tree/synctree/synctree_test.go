@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -640,24 +641,22 @@ func TestSyncTree_SyncFull(t *testing.T) {
 		require.ErrorIs(t, tr.SyncFull(ctx, p), net.ErrClosed)
 
 		// cancel during backoff wait returns ctx.Err()
-		oldBackoff := fullSyncBackoff
-		fullSyncBackoff = time.Second
-		defer func() { fullSyncBackoff = oldBackoff }()
-		cancelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		var cancelTimer *time.Timer
-		defer func() {
-			if cancelTimer != nil {
-				cancelTimer.Stop()
-			}
-		}()
-		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr).Return(req, nil)
-		fx.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).DoAndReturn(
-			func(context.Context, syncdeps.Request, syncdeps.ResponseCollector) error {
-				cancelTimer = time.AfterFunc(10*time.Millisecond, cancel)
-				return spacesyncproto.ErrDuplicateRequest
-			})
-		require.ErrorIs(t, tr.SyncFull(cancelCtx, p), context.Canceled)
+		synctest.Test(t, func(t *testing.T) {
+			fx2, tr2 := newTree(t, nil)
+			defer fx2.finish()
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			fx2.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), tr2).Return(req, nil)
+			fx2.syncClient.EXPECT().SendTreeRequest(gomock.Any(), req, gomock.Any()).Return(spacesyncproto.ErrDuplicateRequest)
+			done := make(chan error, 1)
+			go func() {
+				done <- tr2.SyncFull(cancelCtx, p)
+			}()
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			require.ErrorIs(t, <-done, context.Canceled)
+		})
 
 		// closed and deleted trees fail checkAlive
 		tr.isClosed = true

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -94,80 +95,71 @@ func TestSyncAcl_SyncFull(t *testing.T) {
 	})
 
 	t.Run("serializes concurrent calls and respects ctx cancellation while waiting", func(t *testing.T) {
-		fx := newAclFixture(t)
-		defer fx.finish()
-		p := rpctest.MockPeer{}
-		req := &objectmessages.Request{}
-		var (
-			inFlight, maxInFlight, calls atomic.Int32
-			releaseOnce                  sync.Once
-		)
-		started := make(chan struct{})
-		release := make(chan struct{})
-		defer releaseOnce.Do(func() { close(release) })
+		synctest.Test(t, func(t *testing.T) {
+			fx := newAclFixture(t)
+			defer fx.finish()
+			p := rpctest.MockPeer{}
+			req := &objectmessages.Request{}
+			var (
+				inFlight, maxInFlight, calls atomic.Int32
+				wg                           sync.WaitGroup
+				releaseOnce                  sync.Once
+			)
+			release := make(chan struct{})
+			defer wg.Wait()
+			defer releaseOnce.Do(func() { close(release) })
 
-		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), fx.acl).Return(req).Times(2)
-		fx.reqSender.EXPECT().SendRequest(gomock.Any(), req, gomock.Any()).Times(2).DoAndReturn(
-			func(context.Context, syncdeps.Request, syncdeps.ResponseCollector) error {
-				cur := inFlight.Add(1)
-				for {
-					prev := maxInFlight.Load()
-					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-						break
+			fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), fx.acl).Return(req).Times(2)
+			fx.reqSender.EXPECT().SendRequest(gomock.Any(), req, gomock.Any()).Times(2).DoAndReturn(
+				func(context.Context, syncdeps.Request, syncdeps.ResponseCollector) error {
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
 					}
-				}
-				if calls.Add(1) == 1 {
-					close(started)
-					<-release
-				}
-				inFlight.Add(-1)
-				return nil
-			})
+					if calls.Add(1) == 1 {
+						<-release
+					}
+					inFlight.Add(-1)
+					return nil
+				})
 
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			assert.NoError(t, fx.acl.SyncFull(ctx, p))
-		}()
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			require.Fail(t, "first SyncFull did not start")
-		}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, fx.acl.SyncFull(ctx, p))
+			}()
+			synctest.Wait()
+			require.Equal(t, int32(1), calls.Load())
 
-		cancelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		cancelDone := make(chan error, 1)
-		enteringCancel := make(chan struct{})
-		go func() {
-			close(enteringCancel)
-			cancelDone <- fx.acl.SyncFull(cancelCtx, p)
-		}()
-		<-enteringCancel
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-		select {
-		case err := <-cancelDone:
-			require.ErrorIs(t, err, context.Canceled)
-		case <-time.After(5 * time.Second):
-			require.Fail(t, "cancelled SyncFull did not return")
-		}
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cancelDone := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cancelDone <- fx.acl.SyncFull(cancelCtx, p)
+			}()
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			require.ErrorIs(t, <-cancelDone, context.Canceled)
 
-		entering := make(chan struct{})
-		go func() {
-			defer wg.Done()
-			close(entering)
-			assert.NoError(t, fx.acl.SyncFull(ctx, p))
-		}()
-		<-entering
-		time.Sleep(10 * time.Millisecond)
-		assert.Equal(t, int32(1), calls.Load())
-		releaseOnce.Do(func() { close(release) })
-		wg.Wait()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, fx.acl.SyncFull(ctx, p))
+			}()
+			synctest.Wait()
+			assert.Equal(t, int32(1), calls.Load())
+			releaseOnce.Do(func() { close(release) })
+			wg.Wait()
 
-		assert.Equal(t, int32(2), calls.Load())
-		assert.Equal(t, int32(1), maxInFlight.Load())
+			assert.Equal(t, int32(2), calls.Load())
+			assert.Equal(t, int32(1), maxInFlight.Load())
+		})
 	})
 
 	t.Run("retries on busy peer errors and returns error on exhaustion", func(t *testing.T) {
@@ -202,24 +194,22 @@ func TestSyncAcl_SyncFull(t *testing.T) {
 		fx.reqSender.EXPECT().SendRequest(gomock.Any(), req, gomock.Any()).Return(net.ErrClosed)
 		require.ErrorIs(t, fx.acl.SyncFull(ctx, p), net.ErrClosed)
 
-		oldBackoff := fullSyncBackoff
-		fullSyncBackoff = time.Second
-		defer func() { fullSyncBackoff = oldBackoff }()
-		cancelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		var cancelTimer *time.Timer
-		defer func() {
-			if cancelTimer != nil {
-				cancelTimer.Stop()
-			}
-		}()
-		fx.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), fx.acl).Return(req)
-		fx.reqSender.EXPECT().SendRequest(gomock.Any(), req, gomock.Any()).DoAndReturn(
-			func(context.Context, syncdeps.Request, syncdeps.ResponseCollector) error {
-				cancelTimer = time.AfterFunc(10*time.Millisecond, cancel)
-				return spacesyncproto.ErrDuplicateRequest
-			})
-		require.ErrorIs(t, fx.acl.SyncFull(cancelCtx, p), context.Canceled)
+		synctest.Test(t, func(t *testing.T) {
+			fx2 := newAclFixture(t)
+			defer fx2.finish()
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			fx2.syncClient.EXPECT().CreateFullSyncRequest(p.Id(), fx2.acl).Return(req)
+			fx2.reqSender.EXPECT().SendRequest(gomock.Any(), req, gomock.Any()).Return(spacesyncproto.ErrDuplicateRequest)
+			done := make(chan error, 1)
+			go func() {
+				done <- fx2.acl.SyncFull(cancelCtx, p)
+			}()
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			require.ErrorIs(t, <-done, context.Canceled)
+		})
 	})
 
 	t.Run("returns closed error when uninitialized or closed and falls back to QueueRequest", func(t *testing.T) {

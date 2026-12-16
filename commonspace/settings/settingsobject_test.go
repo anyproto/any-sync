@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -474,84 +475,76 @@ func (s *stubSettingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) erro
 
 func TestSettings_SyncWithPeer(t *testing.T) {
 	t.Run("uses FullSyncer, serializes concurrent calls, and respects ctx cancellation", func(t *testing.T) {
-		fx := newSettingsFixture(t)
-		defer fx.stop(t)
-		var (
-			inFlight, maxInFlight, calls atomic.Int32
-			releaseOnce                  sync.Once
-		)
-		started := make(chan struct{})
-		release := make(chan struct{})
-		defer releaseOnce.Do(func() { close(release) })
-		p := rpctest.MockPeer{}
-		fx.doc.SyncTree = &fullSyncTree{
-			SyncTree: fx.syncTree,
-			syncFull: func(reqCtx context.Context, gotPeer peer.Peer) error {
-				assert.Equal(t, p, gotPeer)
-				assert.NoError(t, reqCtx.Err())
-				cur := inFlight.Add(1)
-				for {
-					prev := maxInFlight.Load()
-					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-						break
+		synctest.Test(t, func(t *testing.T) {
+			fx := newSettingsFixture(t)
+			defer fx.stop(t)
+			var (
+				inFlight, maxInFlight, calls atomic.Int32
+				wg                           sync.WaitGroup
+				releaseOnce                  sync.Once
+			)
+			release := make(chan struct{})
+			defer wg.Wait()
+			defer releaseOnce.Do(func() { close(release) })
+
+			p := rpctest.MockPeer{}
+			fx.doc.SyncTree = &fullSyncTree{
+				SyncTree: fx.syncTree,
+				syncFull: func(reqCtx context.Context, gotPeer peer.Peer) error {
+					assert.Equal(t, p, gotPeer)
+					assert.NoError(t, reqCtx.Err())
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
 					}
-				}
-				if calls.Add(1) == 1 {
-					close(started)
-					<-release
-				}
-				inFlight.Add(-1)
-				return nil
-			},
-		}
-		svc := &settings{settingsObject: fx.doc}
+					if calls.Add(1) == 1 {
+						<-release
+					}
+					inFlight.Add(-1)
+					return nil
+				},
+			}
+			svc := &settings{settingsObject: fx.doc}
 
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			assert.NoError(t, svc.SyncWithPeer(ctx, p))
-		}()
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			require.Fail(t, "first SyncWithPeer did not start")
-		}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, svc.SyncWithPeer(ctx, p))
+			}()
+			synctest.Wait()
+			require.Equal(t, int32(1), calls.Load())
 
-		// cancelled caller waiting on semaphore returns ctx.Err() without blocking
-		cancelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		cancelDone := make(chan error, 1)
-		enteringCancel := make(chan struct{})
-		go func() {
-			close(enteringCancel)
-			cancelDone <- svc.SyncWithPeer(cancelCtx, p)
-		}()
-		<-enteringCancel
-		time.Sleep(10 * time.Millisecond)
-		cancel()
-		select {
-		case err := <-cancelDone:
-			require.ErrorIs(t, err, context.Canceled)
-		case <-time.After(5 * time.Second):
-			require.Fail(t, "cancelled SyncWithPeer did not return")
-		}
+			// cancelled caller waiting on semaphore returns ctx.Err() without blocking
+			cancelCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			cancelDone := make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				cancelDone <- svc.SyncWithPeer(cancelCtx, p)
+			}()
+			synctest.Wait()
+			cancel()
+			synctest.Wait()
+			require.ErrorIs(t, <-cancelDone, context.Canceled)
 
-		// second concurrent caller waits until first releases
-		entering := make(chan struct{})
-		go func() {
-			defer wg.Done()
-			close(entering)
-			assert.NoError(t, svc.SyncWithPeer(ctx, p))
-		}()
-		<-entering
-		time.Sleep(10 * time.Millisecond)
-		assert.Equal(t, int32(1), calls.Load())
-		releaseOnce.Do(func() { close(release) })
-		wg.Wait()
+			// second concurrent caller waits until first releases
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, svc.SyncWithPeer(ctx, p))
+			}()
+			synctest.Wait()
+			assert.Equal(t, int32(1), calls.Load())
+			releaseOnce.Do(func() { close(release) })
+			wg.Wait()
 
-		assert.Equal(t, int32(2), calls.Load())
-		assert.Equal(t, int32(1), maxInFlight.Load())
+			assert.Equal(t, int32(2), calls.Load())
+			assert.Equal(t, int32(1), maxInFlight.Load())
+		})
 	})
 
 	t.Run("propagates error and releases semaphore", func(t *testing.T) {
