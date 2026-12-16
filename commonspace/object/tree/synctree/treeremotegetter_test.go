@@ -59,6 +59,10 @@ func (fx *treeRemoteGetterFixture) stop() {
 }
 
 func TestTreeRemoteGetter(t *testing.T) {
+	origCreateCollector := createCollector
+	t.Cleanup(func() {
+		createCollector = origCreateCollector
+	})
 	ctx := context.Background()
 	peerId := "peerId"
 	treeRequest := &objectmessages.Request{}
@@ -272,6 +276,12 @@ func TestTreeRemoteGetter_RejectedTreeNotPersistedAcrossCalls(t *testing.T) {
 
 	_, err = spStore.TreeStorage(ctx, derivedRoot.Id)
 	assert.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+	_, err = spStore.HeadStorage().GetEntry(ctx, derivedRoot.Id)
+	assert.ErrorIs(t, err, anystore.ErrDocNotFound)
+	changesColl, err := spStore.AnyStore().OpenCollection(ctx, objecttree.CollName)
+	require.NoError(t, err)
+	_, err = changesColl.FindId(ctx, derivedRoot.Id)
+	assert.ErrorIs(t, err, anystore.ErrDocNotFound)
 
 	st, gotPeerId, err := getter.getTree(tCtx)
 	require.NoError(t, err)

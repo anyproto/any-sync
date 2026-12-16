@@ -58,6 +58,8 @@ func assertTreeNotPersisted(t *testing.T, c *trackedStorageCreator, treeId strin
 	assert.ErrorIs(t, err, anystore.ErrDocNotFound)
 	_, err = NewStorage(ctx, treeId, c.headStorage, c.store)
 	assert.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+	_, err = c.store.OpenCollection(ctx, CollName)
+	assert.ErrorIs(t, err, anystore.ErrCollectionNotFound)
 	assert.Equal(t, uint64(0), c.addSeq.Load())
 }
 
@@ -178,7 +180,7 @@ func TestValidateRawTreeDefault_DoesNotPersistOnFailure(t *testing.T) {
 		assert.Greater(t, target.addSeq.Load(), uint64(0))
 	})
 
-	t.Run("compacted snapshot payload still validates and persists", func(t *testing.T) {
+	t.Run("compacted snapshot payload validates on match and leaves no storage on heads mismatch", func(t *testing.T) {
 		exec := list.NewAclExecutor("spaceId")
 		require.NoError(t, exec.Execute("a.init::a"))
 		acc := exec.ActualAccounts()["a"]
@@ -206,7 +208,10 @@ func TestValidateRawTreeDefault_DoesNotPersistOnFailure(t *testing.T) {
 			ShouldBeEncrypted: true,
 			DataType:          mockDataType,
 		})
+		srcTree.Unlock()
 		require.NoError(t, err)
+
+		srcTree.Lock()
 		res2, err := srcTree.AddContent(ctx, SignableChangeContent{
 			Data:              []byte("snapshot"),
 			Key:               acc.Keys.SignKey,
@@ -217,16 +222,35 @@ func TestValidateRawTreeDefault_DoesNotPersistOnFailure(t *testing.T) {
 		srcTree.Unlock()
 		require.NoError(t, err)
 
+		changes := []*treechangeproto.RawTreeChangeWithId{
+			root,
+			res1.Added[0].RawTreeChangeWithId(),
+			res2.Added[0].RawTreeChangeWithId(),
+		}
+
+		// Heads mismatch after snapshot reduction (Mode == Rebuild) leaves nothing persisted.
 		target := newTrackedStorageCreator(t)
+		_, err = ValidateRawTreeDefault(treestorage.TreeStorageCreatePayload{
+			RootRawChange: root,
+			Changes:       changes,
+			Heads:         []string{res2.Heads[0], "missing-head"},
+		}, target, acc.Acl)
+		require.ErrorIs(t, err, ErrHasInvalidChanges)
+		assertTreeNotPersisted(t, target, root.Id)
+
+		// Matching heads persist the compacted snapshot root on the same target storage.
 		validTree, err := ValidateRawTreeDefault(treestorage.TreeStorageCreatePayload{
 			RootRawChange: root,
-			Changes:       []*treechangeproto.RawTreeChangeWithId{root, res1.Added[0].RawTreeChangeWithId(), res2.Added[0].RawTreeChangeWithId()},
+			Changes:       changes,
 			Heads:         res2.Heads,
 		}, target, acc.Acl)
 		require.NoError(t, err)
 		assert.Equal(t, res2.Heads, validTree.Heads())
 		assert.Equal(t, res2.Heads[0], validTree.Root().Id)
 		assert.False(t, IsEmptyDerivedTree(validTree))
+		entry, err := target.headStorage.GetEntry(ctx, root.Id)
+		require.NoError(t, err)
+		assert.Equal(t, res2.Heads[0], entry.CommonSnapshot)
 		assert.Greater(t, target.addSeq.Load(), uint64(0))
 	})
 }
