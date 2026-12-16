@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/commonspace/settings"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
@@ -51,6 +53,7 @@ func newDiffSyncer(hs *headSync) DiffSyncer {
 		log:                newSyncLogger(hs.log, logPeriodSecs),
 		deletionState:      hs.deletionState,
 		syncAcl:            hs.syncAcl,
+		settings:           hs.settings,
 		treeSyncer:         hs.treeSyncer,
 		pushGate:           hs.pushGate,
 		reads:              hs.reads,
@@ -73,6 +76,7 @@ type diffSyncer struct {
 	credentialProvider credentialprovider.CredentialProvider
 	keyValue           kvinterfaces.KeyValueService
 	syncAcl            syncacl.SyncAcl
+	settings           settings.Settings
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
@@ -198,47 +202,70 @@ func (d *diffSyncer) newRound(p peer.Peer, client spacesyncproto.DRPCSpaceSyncCl
 }
 
 // applyDiff syncs the divergent ids a walk has found with the peer: it routes the
-// acl/storage roots to their dedicated syncers and hands the remaining tree ids to
-// treeSyncer.
+// acl, settings and storage roots to their dedicated syncers and hands the remaining
+// tree ids to treeSyncer.
 func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds) (err error) {
 	p, newIds, changedIds, removedIds := round.peer, ids.newIds, ids.changedIds, ids.removedIds
 	syncAclId := d.syncAcl.Id()
 	storageId := d.keyValue.DefaultStore().Id()
+	settingsId := d.storage.StateStorage().SettingsId()
 	totalLen := len(newIds) + len(changedIds) + len(removedIds)
-	var (
-		isStorage = false
-		isAcl     = false
-	)
-	// treeSyncer should not get acl id, that's why we filter existing ids
-	onlyTrees := func(ids []string) []string {
-		return slice.DiscardFromSlice(ids, func(s string) bool {
-			if s == storageId {
-				isStorage = true
-				return true
-			}
-			if s == syncAclId {
-				isAcl = true
-				return true
-			}
-			return false
-		})
-	}
+
 	var remoteHeads map[string]string
 	if round.tracked {
 		// before the lists are filtered in place
 		remoteHeads = ids.headsOfChanged()
 	}
+	settingsChanged, err := d.syncSettings(ctx, round, ids, remoteHeads)
+	if err != nil {
+		return err
+	}
+
+	var (
+		isStorage     = false
+		isAcl         = false
+		reservedCount = 0
+	)
+	onlyTrees := func(list []string) []string {
+		return slice.DiscardFromSlice(list, func(s string) bool {
+			switch s {
+			case storageId:
+				isStorage = true
+				reservedCount++
+				return true
+			case syncAclId:
+				isAcl = true
+				reservedCount++
+				return true
+			case settingsId:
+				reservedCount++
+				return true
+			default:
+				return false
+			}
+		})
+	}
 	// not syncing ids which were removed through settings document
-	missingIds := d.deletionState.Filter(newIds)
+	filteredNew := d.deletionState.Filter(newIds)
 	localIds := onlyTrees(d.deletionState.Filter(removedIds))
 	// the peer has no key-value store: nothing of it to read
 	storageOnlyLocal := isStorage
+	missingIds := onlyTrees(filteredNew)
 	differIds := onlyTrees(d.deletionState.Filter(changedIds))
 	syncStorage := isStorage
+	settingsUnread := false
 	gated := treesyncer.GatedRound{Existing: differIds, Missing: missingIds, Withheld: localIds}
 	if round.tracked {
-		unread := d.reads.unread(p.Id(), round.number, headsOf(remoteHeads, differIds, isStorage && !storageOnlyLocal, storageId))
+		var trackedStorage, trackedSettings string
+		if isStorage && !storageOnlyLocal {
+			trackedStorage = storageId
+		}
+		if settingsChanged {
+			trackedSettings = settingsId
+		}
+		unread := d.reads.unread(p.Id(), round.number, headsOf(remoteHeads, differIds, trackedStorage, trackedSettings))
 		_, syncStorage = unread[storageId]
+		_, settingsUnread = unread[settingsId]
 		// the objects that differ with nothing of the peer to read are withheld ones
 		gated.Existing = nil
 		for _, id := range differIds {
@@ -249,9 +276,8 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 			}
 		}
 	}
-	gated.OtherUnread = isAcl || syncStorage
+	gated.OtherUnread = isAcl || syncStorage || settingsUnread
 	gated.Number = round.number
-	// if we removed acl head from the list
 	if isAcl {
 		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
 			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId))
@@ -281,8 +307,41 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	if err != nil {
 		return err
 	}
-	d.log.logSyncDone(p.Id(), len(newIds), len(changedIds), len(removedIds), totalLen-len(localIds)-len(differIds)-len(missingIds))
+	d.log.logSyncDone(p.Id(), len(newIds), len(changedIds), len(removedIds), totalLen-reservedCount-len(localIds)-len(differIds)-len(missingIds))
 	return
+}
+
+// syncSettings syncs the space settings tree synchronously before deletionState filters
+// the round's tree ids, so deletions learned in this round are not handed to treeSyncer.
+func (d *diffSyncer) syncSettings(ctx context.Context, round peerRound, ids diffIds, remoteHeads map[string]string) (changed bool, err error) {
+	settingsId := d.storage.StateStorage().SettingsId()
+	missing := slices.Contains(ids.newIds, settingsId)
+	changed = slices.Contains(ids.changedIds, settingsId)
+	onlyLocal := slices.Contains(ids.removedIds, settingsId)
+	var shouldSync bool
+	switch {
+	case !round.refuses:
+		shouldSync = missing || changed || onlyLocal
+	case missing:
+		shouldSync = true
+	case changed:
+		shouldSync = !round.tracked || !d.reads.hasRead(round.peer.Id(), settingsId, remoteHeads[settingsId])
+	}
+	if !shouldSync {
+		return changed, nil
+	}
+	if round.tracked {
+		d.reads.ask(round.peer.Id(), round.number, settingsId, remoteHeads[settingsId])
+	}
+	if err = d.settings.SyncWithPeer(ctx, round.peer); err != nil {
+		return changed, err
+	}
+	if round.tracked && changed {
+		if noted := d.reads.notedHead(round.peer.Id(), settingsId); noted != "" {
+			remoteHeads[settingsId] = noted
+		}
+	}
+	return changed, nil
 }
 
 // pushAllowed reports whether the peer would take a write of this side to the space.
@@ -417,14 +476,16 @@ type peerRound struct {
 }
 
 // headsOf returns the heads the peer has for the objects that head sync follows: the
-// trees that differ and, when it differs, the key-value store.
-func headsOf(remoteHeads map[string]string, differIds []string, isStorage bool, storageId string) map[string]string {
-	heads := make(map[string]string, len(differIds)+1)
+// trees that differ and any extra internal objects (settings, key-value store).
+func headsOf(remoteHeads map[string]string, differIds []string, extraIds ...string) map[string]string {
+	heads := make(map[string]string, len(differIds)+len(extraIds))
 	for _, id := range differIds {
 		heads[id] = remoteHeads[id]
 	}
-	if isStorage {
-		heads[storageId] = remoteHeads[storageId]
+	for _, id := range extraIds {
+		if id != "" {
+			heads[id] = remoteHeads[id]
+		}
 	}
 	return heads
 }

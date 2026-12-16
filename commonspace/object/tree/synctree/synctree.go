@@ -4,6 +4,8 @@ package synctree
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"slices"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
 	"github.com/anyproto/any-sync/net/peer"
@@ -49,6 +52,15 @@ type SyncTree interface {
 	ListenerSetter
 	SyncWithPeer(ctx context.Context, p peer.Peer) (err error)
 }
+
+// FullSyncer synchronously exchanges tree changes with a peer.
+type FullSyncer interface {
+	SyncFull(ctx context.Context, p peer.Peer) error
+}
+
+const fullSyncRetries = 4
+
+var fullSyncBackoff = 50 * time.Millisecond
 
 // SyncTree sends head updates to sync service and also sends new changes to update listener
 type syncTree struct {
@@ -358,6 +370,58 @@ func (s *syncTree) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
 	return s.syncClient.QueueRequest(ctx, req)
 }
 
+// SyncFull sends a full-sync request to p and applies its response stream before returning.
+func (s *syncTree) SyncFull(ctx context.Context, p peer.Peer) (err error) {
+	ctx = peer.CtxWithPeerId(ctx, p.Id())
+	collector := s.ResponseCollector()
+	backoff := fullSyncBackoff
+	for attempt := 0; ; attempt++ {
+		s.Lock()
+		if err = s.checkAlive(); err != nil {
+			s.Unlock()
+			return err
+		}
+		req, reqErr := s.syncClient.CreateFullSyncRequest(p.Id(), s)
+		s.Unlock()
+		if reqErr != nil {
+			return reqErr
+		}
+		err = s.syncClient.SendTreeRequest(ctx, req, collector)
+		if err == nil || (errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed)) {
+			s.askPeerHeads(ctx, p.Id(), collector)
+			return nil
+		}
+		if !isPeerBusy(err) || attempt >= fullSyncRetries || ctx.Err() != nil {
+			return err
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+			backoff *= 2
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *syncTree) askPeerHeads(ctx context.Context, peerId string, collector syncdeps.ResponseCollector) {
+	sh, ok := s.ObjectSyncHandler.(*syncHandler)
+	if !ok || sh.refusals.reads == nil || sh.refusals.reads.ReadStarted(peerId, s.Id()) == "" {
+		return
+	}
+	asker, ok := collector.(syncdeps.PeerHeadsAsker)
+	if !ok {
+		return
+	}
+	if err := s.syncClient.SendTreeRequest(ctx, asker.HeadsRequest(peerId), collector); err != nil {
+		log.Debug("failed to ask the peer for its heads", zap.String("objectId", s.Id()), zap.Error(err))
+	}
+}
+
 func (s *syncTree) afterBuild() {
 	if s.listener != nil {
 		s.listener.Rebuild(s)
@@ -376,4 +440,9 @@ func checkTreeDeleted(ctx context.Context, treeId string, spaceStorage spacestor
 		return spacestorage.ErrTreeStorageAlreadyDeleted
 	}
 	return nil
+}
+
+func isPeerBusy(err error) bool {
+	return errors.Is(err, spacesyncproto.ErrDuplicateRequest) ||
+		errors.Is(err, spacesyncproto.ErrTooManyRequestsFromPeer)
 }

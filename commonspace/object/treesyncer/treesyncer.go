@@ -46,8 +46,8 @@ type GatedRound struct {
 	// Withheld are the objects of which the peer has nothing this side lacks, and this
 	// side something the peer would refuse
 	Withheld []string
-	// OtherUnread tells that the peer may have acl records or key-value values this side
-	// lacks. Head sync reads them itself, they are in none of the lists.
+	// OtherUnread tells that the peer may have acl records, settings changes or key-value
+	// values this side lacks. Head sync reads them itself, they are in none of the lists.
 	OtherUnread bool
 }
 

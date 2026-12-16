@@ -88,9 +88,11 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 const RpcName = "rpcserver"
 
 type RpcServer struct {
-	spaceService SpaceService
-	spaces       map[string]Space
-	streamPool   streampool.StreamPool
+	spaceService  SpaceService
+	spaces        map[string]Space
+	streamPool    streampool.StreamPool
+	streamDelay   time.Duration
+	newTreeSyncer func(spaceId string) treesyncer.TreeSyncer
 	sync.Mutex
 }
 
@@ -127,8 +129,12 @@ func (r *RpcServer) getSpace(ctx context.Context, spaceId string) (sp Space, err
 	defer r.Unlock()
 	sp, ok := r.spaces[spaceId]
 	if !ok {
+		ts := NewTreeSyncer(spaceId)
+		if r.newTreeSyncer != nil {
+			ts = r.newTreeSyncer(spaceId)
+		}
 		sp, err = r.spaceService.NewSpace(ctx, spaceId, Deps{
-			TreeSyncer:     NewTreeSyncer(spaceId),
+			TreeSyncer:     ts,
 			SyncStatus:     syncstatus.NewNoOpSyncStatus(),
 			recordVerifier: recordverifier.NewValidateFull(),
 		})
@@ -177,6 +183,15 @@ func (r *RpcServer) ObjectSync(ctx context.Context, message *spacesyncproto.Obje
 }
 
 func (r *RpcServer) ObjectSyncRequestStream(message *spacesyncproto.ObjectSyncMessage, stream spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
+	if r.streamDelay > 0 {
+		timer := time.NewTimer(r.streamDelay)
+		select {
+		case <-timer.C:
+		case <-stream.Context().Done():
+			timer.Stop()
+			return stream.Context().Err()
+		}
+	}
 	sp, err := r.getSpace(stream.Context(), message.SpaceId)
 	if err != nil {
 		return err

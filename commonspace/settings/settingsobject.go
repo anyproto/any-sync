@@ -22,6 +22,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
 )
 
@@ -177,6 +178,13 @@ func (s *settingsObject) Close() error {
 		return s.SyncTree.Close()
 	}
 	return nil
+}
+
+func (s *settingsObject) SyncFull(ctx context.Context, p peer.Peer) (err error) {
+	if full, ok := s.SyncTree.(synctree.FullSyncer); ok {
+		return full.SyncFull(ctx, p)
+	}
+	return s.SyncTree.SyncWithPeer(ctx, p)
 }
 
 func (s *settingsObject) DeleteObject(ctx context.Context, id string) (err error) {

@@ -185,6 +185,40 @@ func (r *peerReads) peer(peerId string) *peerRead {
 	return st
 }
 
+// hasRead reports whether objectId was already read from peerId at head.
+func (r *peerReads) hasRead(peerId, objectId, head string) bool {
+	if head == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.peers[peerId]
+	return ok && st.read[objectId] == head
+}
+
+// notedHead returns the head currently recorded as read for objectId from peerId.
+func (r *peerReads) notedHead(peerId, objectId string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if st, ok := r.peers[peerId]; ok {
+		return st.read[objectId]
+	}
+	return ""
+}
+
+// ask marks objectId as being read in round before the full unread set is computed.
+func (r *peerReads) ask(peerId string, round uint64, objectId, head string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.peer(peerId)
+	if round < st.round {
+		return
+	}
+	st.round, st.complete = round, false
+	st.asked[objectId] = head
+	delete(st.read, objectId)
+}
+
 // headsHash is the head an object with the heads has in the diff. The diff has the
 // heads in their order, a message of a peer may have them in another.
 func headsHash(heads []string) string {

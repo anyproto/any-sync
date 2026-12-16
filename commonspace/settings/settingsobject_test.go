@@ -3,9 +3,11 @@ package settings
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -28,6 +30,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate"
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate/mock_settingsstate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
+	"github.com/anyproto/any-sync/net/peer"
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -447,4 +451,72 @@ func TestSettingsObject_DeleteObject_Restricted_NonAuthorCannotDelete(t *testing
 	fx.doc.state = &settingsstate.State{LastIteratedId: "someId"}
 	err := fx.doc.DeleteObject(ctx, delId)
 	require.ErrorIs(t, err, list.ErrInsufficientPermissions)
+}
+
+type fullSyncTree struct {
+	synctree.SyncTree
+	syncFull func(ctx context.Context, p peer.Peer) error
+}
+
+func (f *fullSyncTree) SyncFull(ctx context.Context, p peer.Peer) error {
+	return f.syncFull(ctx, p)
+}
+
+func TestSettings_SyncWithPeer(t *testing.T) {
+	t.Run("uses FullSyncer and serializes concurrent calls", func(t *testing.T) {
+		fx := newSettingsFixture(t)
+		defer fx.stop(t)
+		var inFlight, maxInFlight, calls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		fx.doc.SyncTree = &fullSyncTree{
+			SyncTree: fx.syncTree,
+			syncFull: func(_ context.Context, _ peer.Peer) error {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if calls.Add(1) == 1 {
+					close(started)
+					<-release
+				}
+				inFlight.Add(-1)
+				return nil
+			},
+		}
+		svc := &settings{settingsObject: fx.doc}
+		p := rpctest.MockPeer{}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, svc.SyncWithPeer(ctx, p))
+		}()
+		<-started
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, svc.SyncWithPeer(ctx, p))
+		}()
+		time.Sleep(10 * time.Millisecond)
+		assert.Equal(t, int32(1), calls.Load())
+		close(release)
+		wg.Wait()
+
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Equal(t, int32(1), maxInFlight.Load())
+	})
+
+	t.Run("falls back to SyncWithPeer when FullSyncer is not implemented", func(t *testing.T) {
+		fx := newSettingsFixture(t)
+		defer fx.stop(t)
+		fx.init(t)
+		p := rpctest.MockPeer{}
+		fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
+		svc := &settings{settingsObject: fx.doc}
+		require.NoError(t, svc.SyncWithPeer(ctx, p))
+	})
 }
