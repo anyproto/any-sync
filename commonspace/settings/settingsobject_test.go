@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -517,7 +518,11 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 			synctest.Wait()
 			require.Equal(t, int32(1), calls.Load())
 
-			// cancelled caller waiting on semaphore returns ctx.Err() without blocking
+			// cancelled caller waiting on semaphore queues async fallback with live ctx and returns ctx.Err() without blocking
+			fx.syncTree.EXPECT().SyncWithPeer(gomock.Any(), p).DoAndReturn(func(reqCtx context.Context, _ peer.Peer) error {
+				assert.NoError(t, reqCtx.Err())
+				return nil
+			})
 			cancelCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 			cancelDone := make(chan error, 1)
@@ -547,7 +552,7 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		})
 	})
 
-	t.Run("propagates error and releases semaphore", func(t *testing.T) {
+	t.Run("propagates error, queues async fallback on retryable errors, and releases semaphore", func(t *testing.T) {
 		fx := newSettingsFixture(t)
 		defer fx.stop(t)
 		wantErr := errors.New("sync failed")
@@ -563,14 +568,56 @@ func TestSettings_SyncWithPeer(t *testing.T) {
 		}
 		svc := &settings{settingsObject: fx.doc}
 		p := rpctest.MockPeer{}
+		fx.syncTree.EXPECT().SyncWithPeer(gomock.Any(), p).Return(nil)
 		require.ErrorIs(t, svc.SyncWithPeer(ctx, p), wantErr)
 		require.NoError(t, svc.SyncWithPeer(ctx, p))
 	})
 
+	t.Run("async fallback runs on deadline and missing ACL record, not on invalid or closed errors", func(t *testing.T) {
+		fx := newSettingsFixture(t)
+		defer fx.stop(t)
+		p := rpctest.MockPeer{}
+		var syncErr error
+		fx.doc.SyncTree = &fullSyncTree{
+			SyncTree: fx.syncTree,
+			syncFull: func(context.Context, peer.Peer) error { return syncErr },
+		}
+		svc := &settings{settingsObject: fx.doc}
+
+		// retryable/deadline/missing-ACL errors queue async fallback
+		for _, err := range []error{
+			context.DeadlineExceeded,
+			fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord),
+		} {
+			syncErr = err
+			fx.syncTree.EXPECT().SyncWithPeer(gomock.Any(), p).Return(nil)
+			require.ErrorIs(t, svc.SyncWithPeer(ctx, p), err)
+		}
+
+		// invalid-change and closed/deleted errors do not queue async fallback
+		for _, err := range []error{
+			objecttree.ErrHasInvalidChanges,
+			list.ErrInsufficientPermissions,
+			list.ErrNoReadKey,
+			objecttree.ErrIncorrectCid,
+			objecttree.ErrIncorrectSignature,
+			objecttree.ErrEmptyChange,
+			synctree.ErrSyncTreeClosed,
+			synctree.ErrSyncTreeDeleted,
+		} {
+			syncErr = err
+			require.ErrorIs(t, svc.SyncWithPeer(ctx, p), err)
+		}
+	})
+
 	t.Run("returns closed error when uninitialized", func(t *testing.T) {
 		p := rpctest.MockPeer{}
+		require.ErrorIs(t, (&settingsObject{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
 		require.ErrorIs(t, (&settings{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
 		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(cancelCtx, p), context.Canceled)
 	})
 
 	t.Run("falls back to SyncWithPeer when FullSyncer is not implemented", func(t *testing.T) {

@@ -217,16 +217,19 @@ func TestSyncAcl_SyncFull(t *testing.T) {
 	t.Run("returns closed error when uninitialized or closed and falls back to QueueRequest", func(t *testing.T) {
 		p := rpctest.MockPeer{}
 		require.ErrorIs(t, (&syncAcl{}).SyncFull(ctx, p), ErrSyncAclClosed)
+		require.ErrorIs(t, (&syncAcl{}).SyncWithPeer(ctx, p), ErrSyncAclClosed)
 
 		fx := newAclFixture(t)
 		defer fx.finish()
 		fx.acl.syncClient = nil
 		require.ErrorIs(t, fx.acl.SyncFull(ctx, p), ErrSyncAclClosed)
+		require.ErrorIs(t, fx.acl.SyncWithPeer(ctx, p), ErrSyncAclClosed)
 
 		fx2 := newAclFixture(t)
 		defer fx2.finish()
 		fx2.acl.isClosed = true
 		require.ErrorIs(t, fx2.acl.SyncFull(ctx, p), ErrSyncAclClosed)
+		require.ErrorIs(t, fx2.acl.SyncWithPeer(ctx, p), ErrSyncAclClosed)
 
 		fx3 := newAclFixture(t)
 		defer fx3.finish()

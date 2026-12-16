@@ -120,9 +120,9 @@ func TestDiffSyncer(t *testing.T) {
 		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
 		fx.diffMock.EXPECT().
 			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
-			Return([]string{"new"}, []string{"changed"}, nil, nil)
+			Return([]string{"new"}, []string{"changed", "aclId"}, nil, nil)
 		fx.deletionStateMock.EXPECT().Filter([]string{"new"}).Return([]string{"new"}).Times(1)
-		fx.deletionStateMock.EXPECT().Filter([]string{"changed"}).Return([]string{"changed", "aclId"}).Times(1)
+		fx.deletionStateMock.EXPECT().Filter([]string{"changed", "aclId"}).Return([]string{"changed", "aclId"}).Times(1)
 		fx.deletionStateMock.EXPECT().Filter(nil).Return(nil).Times(1)
 		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), mPeer, []string{"changed"}, []string{"new"}).Return(nil)
 		fx.aclMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(nil)
@@ -235,7 +235,7 @@ func TestDiffSyncer(t *testing.T) {
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 	})
 
-	t.Run("settings sync failure aborts round before treeSyncer", func(t *testing.T) {
+	t.Run("settings sync failure logs and continues to storage and treeSyncer", func(t *testing.T) {
 		fx := newHeadSyncFixture(t)
 		fx.initDiffSyncer(t)
 		defer fx.stop()
@@ -248,33 +248,49 @@ func TestDiffSyncer(t *testing.T) {
 		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
 		fx.diffMock.EXPECT().
 			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
-			Return(nil, []string{"settingsId"}, []string{"del1"}, nil)
-		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(fmt.Errorf("settings sync failed"))
+			Return([]string{"newTree"}, []string{"settingsId", "store"}, []string{"localTree"}, nil)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(context.DeadlineExceeded)
+		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
+		fx.kvMock.EXPECT().SyncWithPeer(mPeer).Return(nil)
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), mPeer, []string{"localTree"}, []string{"newTree"}).Return(nil)
 		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
 
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 	})
 
-	t.Run("acl syncs before settings and uses FullSyncer when supported", func(t *testing.T) {
+	t.Run("acl syncs before settings, uses FullSyncer, and falls back to async queue on error", func(t *testing.T) {
 		fx := newHeadSyncFixture(t)
 		fx.initDiffSyncer(t)
 		defer fx.stop()
 		mPeer := rpctest.MockPeer{}
 		remDiff := NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock)
-		var order []string
+		var (
+			order        []string
+			aclErr       error
+			cancelOnFull bool
+		)
+		round2Ctx, cancelRound2 := context.WithCancel(ctx)
+		defer cancelRound2()
 		fullAcl := &fullSyncAcl{
 			SyncAcl: fx.aclMock,
-			syncFull: func(context.Context, peer.Peer) error {
-				order = append(order, "acl")
-				return nil
+			syncFull: func(syncCtx context.Context, _ peer.Peer) error {
+				order = append(order, "aclFull")
+				if cancelOnFull {
+					cancelRound2()
+					return syncCtx.Err()
+				}
+				return aclErr
 			},
 		}
 		fx.diffSyncer.syncAcl = fullAcl
-		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true)
+		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true).Times(3)
 		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
-		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{mPeer}, nil)
-		fx.diffMock.EXPECT().Hash().Return("aabbcc")
-		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{mPeer}, nil).Times(3)
+		fx.diffMock.EXPECT().Hash().Return("aabbcc").Times(3)
+		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil).Times(3)
+		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any()).Times(3)
+
+		// round 1: SyncFull succeeds -> no async fallback
 		fx.diffMock.EXPECT().
 			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
 			Return(nil, []string{"aclId", "settingsId"}, []string{"del1"}, nil)
@@ -286,88 +302,102 @@ func TestDiffSyncer(t *testing.T) {
 		fx.deletionStateMock.EXPECT().Filter([]string{"del1"}).Return(nil)
 		fx.deletionStateMock.EXPECT().Filter([]string{"aclId", "settingsId"}).Return([]string{"aclId", "settingsId"})
 		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), mPeer, nil, nil).Return(nil)
-		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
-
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
-		assert.Equal(t, []string{"acl", "settings"}, order)
-	})
+		assert.Equal(t, []string{"aclFull", "settings"}, order)
 
-	t.Run("invalid settings changes log and proceed to storage and treeSyncer", func(t *testing.T) {
-		fx := newHeadSyncFixture(t)
-		fx.initDiffSyncer(t)
-		defer fx.stop()
-		mPeer := rpctest.MockPeer{}
-		remDiff := NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock)
-		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true)
-		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
-		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{mPeer}, nil)
-		fx.diffMock.EXPECT().Hash().Return("aabbcc")
-		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+		// round 2: SyncFull fails with cancelled ctx -> falls back with live ctx before settings and continues round
+		order = nil
+		cancelOnFull = true
 		fx.diffMock.EXPECT().
 			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
-			Return([]string{"newTree"}, []string{"settingsId", "store"}, nil, nil)
-		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(fmt.Errorf("bad change: %w", objecttree.ErrHasInvalidChanges))
+			Return([]string{"newTree"}, []string{"aclId", "settingsId"}, nil, nil)
+		fx.aclMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).DoAndReturn(func(reqCtx context.Context, _ peer.Peer) error {
+			assert.NoError(t, reqCtx.Err())
+			order = append(order, "aclAsync")
+			return nil
+		})
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).DoAndReturn(func(context.Context, peer.Peer) error {
+			order = append(order, "settings")
+			return fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord)
+		})
 		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
-		fx.kvMock.EXPECT().SyncWithPeer(mPeer).Return(nil)
 		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), mPeer, nil, []string{"newTree"}).Return(nil)
-		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
+		require.NoError(t, fx.diffSyncer.Sync(round2Ctx))
+		assert.Equal(t, []string{"aclFull", "aclAsync", "settings"}, order)
 
-		require.NoError(t, fx.diffSyncer.Sync(ctx))
-	})
-
-	t.Run("incomplete ACL plus ErrNoSuchRecord aborts round before treeSyncer", func(t *testing.T) {
-		fx := newHeadSyncFixture(t)
-		fx.initDiffSyncer(t)
-		defer fx.stop()
-		mPeer := rpctest.MockPeer{}
-		remDiff := NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock)
-		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true)
-		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
-		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{mPeer}, nil)
-		fx.diffMock.EXPECT().Hash().Return("aabbcc")
-		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+		// round 3: SyncFull returns ErrSyncAclClosed -> skips async fallback
+		order = nil
+		cancelOnFull = false
+		aclErr = syncacl.ErrSyncAclClosed
 		fx.diffMock.EXPECT().
 			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
-			Return(nil, []string{"aclId", "settingsId"}, []string{"del1"}, nil)
-		// async SyncWithPeer fallback marks ACL incomplete, so ErrNoSuchRecord aborts before treeSyncer
-		fx.aclMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(nil)
-		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord))
-		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any())
-
+			Return(nil, []string{"aclId", "settingsId"}, nil, nil)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).DoAndReturn(func(context.Context, peer.Peer) error {
+			order = append(order, "settings")
+			return nil
+		})
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), mPeer, nil, nil).Return(nil)
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Equal(t, []string{"aclFull", "settings"}, order)
 	})
 
-	t.Run("SyncFull ACL error aborts on ErrNoSuchRecord while complete SyncFull ACL proceeds", func(t *testing.T) {
+	t.Run("releases diff DRPC conn before applyDiff in normal and SpacePush follow-up rounds", func(t *testing.T) {
 		fx := newHeadSyncFixture(t)
 		fx.initDiffSyncer(t)
 		defer fx.stop()
-		mPeer := rpctest.MockPeer{}
+		p := &connTrackingPeer{}
 		remDiff := NewRemoteDiff(fx.spaceState.SpaceId, fx.clientMock)
-		var aclErr error
-		fx.diffSyncer.syncAcl = &fullSyncAcl{
-			SyncAcl:  fx.aclMock,
-			syncFull: func(context.Context, peer.Peer) error { return aclErr },
-		}
 		fx.treeSyncerMock.EXPECT().ShouldSync(gomock.Any()).Return(true).Times(2)
 		fx.aclMock.EXPECT().Id().AnyTimes().Return("aclId")
-		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{mPeer}, nil).Times(2)
+		fx.peerManagerMock.EXPECT().GetResponsiblePeers(gomock.Any()).Return([]peer.Peer{p}, nil).Times(2)
+		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any()).Times(2)
+		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
+
+		// normal round: conn released before settings sync and released once
+		fx.diffMock.EXPECT().Hash().Return("aabbcc")
+		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil)
+		fx.diffMock.EXPECT().
+			DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).
+			Return(nil, []string{"settingsId"}, nil, nil)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).DoAndReturn(func(context.Context, peer.Peer) error {
+			assert.Zero(t, p.inUse)
+			return nil
+		})
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), p, nil, nil).Return(nil)
+		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Zero(t, p.inUse)
+		assert.Equal(t, 1, p.releases)
+
+		// SpacePush follow-up round: conn stays held through SpacePush + second tryDiff, released before applyDiff
+		p.releases = 0
+		aclStorageMock := mock_list.NewMockStorage(fx.ctrl)
+		settingsStorage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.diffMock.EXPECT().Hash().Return("aabbcc").Times(2)
 		fx.clientMock.EXPECT().HeadSync(gomock.Any(), gomock.Any()).Return(&spacesyncproto.HeadSyncResponse{DiffType: spacesyncproto.DiffType_V3}, nil).Times(2)
-		fx.peerManagerMock.EXPECT().KeepAlive(gomock.Any()).Times(2)
-
-		// failed SyncFull leaves ACL incomplete -> abort before treeSyncer
-		aclErr = fmt.Errorf("acl busy")
-		fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).Return(nil, []string{"aclId", "settingsId"}, []string{"del1"}, nil)
-		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord))
+		gomock.InOrder(
+			fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).Return(nil, nil, nil, spacesyncproto.ErrSpaceMissing),
+			fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).DoAndReturn(
+				func(context.Context, ldiff.Remote) ([]string, []string, []string, error) {
+					assert.Equal(t, 1, p.inUse)
+					return nil, nil, []string{"settingsId"}, nil
+				}),
+		)
+		fx.storageMock.EXPECT().AclStorage().Return(aclStorageMock, nil)
+		aclStorageMock.EXPECT().Root(gomock.Any()).Return(list.StorageRecord{Id: "aclRootId"}, nil)
+		fx.stateStorage.EXPECT().GetState(gomock.Any()).Return(statestorage.State{SettingsId: "settingsId", SpaceHeader: []byte{1}}, nil)
+		fx.storageMock.EXPECT().TreeStorage(gomock.Any(), "settingsId").Return(settingsStorage, nil)
+		settingsStorage.EXPECT().Root(gomock.Any()).Return(objecttree.StorageChange{Id: "settingsId"}, nil)
+		fx.credentialProviderMock.EXPECT().GetCredential(gomock.Any(), gomock.Any()).Return([]byte("cred"), nil)
+		fx.clientMock.EXPECT().SpacePush(gomock.Any(), gomock.Any()).Return(nil, nil)
+		fx.peerManagerMock.EXPECT().SendMessage(gomock.Any(), "peerId", gomock.Any()).Return(nil)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).DoAndReturn(func(context.Context, peer.Peer) error {
+			assert.Zero(t, p.inUse)
+			return nil
+		})
+		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), p, []string{}, nil).Return(nil)
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
-
-		// succeeded SyncFull completes ACL -> ErrHasInvalidChanges wrapping ErrNoSuchRecord proceeds to treeSyncer
-		aclErr = nil
-		fx.diffMock.EXPECT().DiffBelowRoot(gomock.Any(), gomock.Eq(remDiff)).Return([]string{"newTree"}, []string{"aclId", "settingsId"}, nil, nil)
-		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), mPeer).Return(fmt.Errorf("%w: %w", objecttree.ErrHasInvalidChanges, list.ErrNoSuchRecord))
-		fx.deletionStateMock.EXPECT().Filter(gomock.Any()).AnyTimes().DoAndReturn(func(ids []string) []string { return ids })
-		fx.treeSyncerMock.EXPECT().SyncAll(gomock.Any(), mPeer, nil, []string{"newTree"}).Return(nil)
-		require.NoError(t, fx.diffSyncer.Sync(ctx))
+		assert.Zero(t, p.inUse)
+		assert.Equal(t, 1, p.releases)
 	})
 
 	t.Run("diff syncer sync conf error", func(t *testing.T) {
@@ -629,6 +659,23 @@ func TestDiffSyncer(t *testing.T) {
 
 		require.NoError(t, fx.diffSyncer.Sync(ctx))
 	})
+}
+
+type connTrackingPeer struct {
+	rpctest.MockPeer
+	inUse    int
+	releases int
+}
+
+func (p *connTrackingPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
+	p.inUse++
+	return p.MockPeer.AcquireDrpcConn(ctx)
+}
+
+func (p *connTrackingPeer) ReleaseDrpcConn(ctx context.Context, conn drpc.Conn) {
+	p.inUse--
+	p.releases++
+	p.MockPeer.ReleaseDrpcConn(ctx, conn)
 }
 
 type fullSyncAcl struct {
@@ -1130,16 +1177,17 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 		assert.Equal(t, []treesyncer.GatedRound{{}, {}, {}}, fx.syncer.rounds)
 	})
 
-	t.Run("missing settings on a refusing peer is synced and retries on failure", func(t *testing.T) {
+	t.Run("missing settings on a refusing peer is synced, calls SyncGated on failure, and retries", func(t *testing.T) {
 		fx := newReadOnlyFixture(t, true)
 		defer fx.stop()
 		p := rpctest.MockPeer{}
 
+		// failure still calls SyncGated with OtherUnread: true and does not skip the next round
 		fx.round(p, hashA, false)
 		fx.walk(ldiff.Differing{NewIds: []string{"settingsId"}})
 		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).Return(fmt.Errorf("transient error"))
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
-		require.Empty(t, fx.syncer.rounds)
+		require.Equal(t, []treesyncer.GatedRound{{Missing: []string{}, OtherUnread: true}}, fx.syncer.rounds)
 
 		// missing settings has no remote head in the diff, so the round keeps OtherUnread true
 		// until the next walk confirms settings is no longer missing
@@ -1147,19 +1195,26 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 		fx.walk(ldiff.Differing{NewIds: []string{"settingsId"}})
 		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).Return(nil)
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
-		require.Equal(t, []treesyncer.GatedRound{{Missing: []string{}, OtherUnread: true}}, fx.syncer.rounds)
+		require.Equal(t, []treesyncer.GatedRound{
+			{Missing: []string{}, OtherUnread: true},
+			{Missing: []string{}, OtherUnread: true},
+		}, fx.syncer.rounds)
 
 		fx.round(p, hashA, false)
 		fx.walk(ldiff.Differing{})
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
-		require.Equal(t, []treesyncer.GatedRound{{Missing: []string{}, OtherUnread: true}, {}}, fx.syncer.rounds)
+		require.Equal(t, []treesyncer.GatedRound{
+			{Missing: []string{}, OtherUnread: true},
+			{Missing: []string{}, OtherUnread: true},
+			{},
+		}, fx.syncer.rounds)
 
 		fx.round(p, hashA, false)
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
 		assert.Equal(t, 1, fx.syncer.unchanged)
 	})
 
-	t.Run("changed settings with unconfirmed or invalid head stays OtherUnread and does not skip", func(t *testing.T) {
+	t.Run("changed settings with unconfirmed or failed sync stays OtherUnread and does not skip", func(t *testing.T) {
 		fx := newReadOnlyFixture(t, true)
 		defer fx.stop()
 		p := rpctest.MockPeer{}
@@ -1175,13 +1230,29 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
 		require.Equal(t, []treesyncer.GatedRound{{OtherUnread: true}}, fx.syncer.rounds)
 
-		// next periodic round must walk again rather than skipping; invalid changes also stay OtherUnread
+		// SyncWithPeer error even if a concurrent HeadUpdate noted the head still keeps OtherUnread true
+		// and does not mark the round complete, so the next round walks instead of skipping
 		fx.round(p, hashA, false)
 		fx.walk(differs)
-		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).Return(objecttree.ErrHasInvalidChanges)
+		fx.settingsMock.EXPECT().SyncWithPeer(gomock.Any(), p).DoAndReturn(func(context.Context, peer.Peer) error {
+			fx.reads.PeerHeads(peerId, "settingsId", heads)
+			return context.DeadlineExceeded
+		})
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
 		assert.Equal(t, []treesyncer.GatedRound{{OtherUnread: true}, {OtherUnread: true}}, fx.syncer.rounds)
 		assert.Zero(t, fx.syncer.unchanged)
+
+		// next round still walks (previous round was incomplete); head is already read so it completes cleanly
+		fx.round(p, hashA, false)
+		fx.walk(differs)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Equal(t, []treesyncer.GatedRound{{OtherUnread: true}, {OtherUnread: true}, {}}, fx.syncer.rounds)
+		assert.Zero(t, fx.syncer.unchanged)
+
+		// subsequent round with unchanged hashes now skips
+		fx.round(p, hashA, false)
+		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
+		assert.Equal(t, 1, fx.syncer.unchanged)
 	})
 
 	t.Run("refusing peer without reads syncs changed settings and skips only-local settings", func(t *testing.T) {

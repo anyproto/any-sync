@@ -3,6 +3,7 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"go.uber.org/zap"
@@ -10,6 +11,7 @@ import (
 	"github.com/anyproto/any-sync/accountservice"
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/deletionmanager"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
@@ -99,13 +101,30 @@ func (s *settings) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
 		return synctree.ErrSyncTreeClosed
 	}
 	if err = s.acquireSync(ctx); err != nil {
+		s.queueAsyncFallback(p, err)
 		return err
 	}
 	defer s.releaseSync()
 	if full, ok := s.settingsObject.(synctree.FullSyncer); ok {
-		return full.SyncFull(ctx, p)
+		if err = full.SyncFull(ctx, p); err != nil {
+			s.queueAsyncFallback(p, err)
+		}
+		return err
 	}
 	return s.settingsObject.SyncWithPeer(ctx, p)
+}
+
+func (s *settings) queueAsyncFallback(p peer.Peer, syncErr error) {
+	if errors.Is(syncErr, synctree.ErrSyncTreeClosed) ||
+		errors.Is(syncErr, synctree.ErrSyncTreeDeleted) ||
+		isInvalidSettingsError(syncErr) {
+		return
+	}
+	if qErr := s.settingsObject.SyncWithPeer(context.Background(), p); qErr != nil &&
+		!errors.Is(qErr, synctree.ErrSyncTreeClosed) &&
+		!errors.Is(qErr, synctree.ErrSyncTreeDeleted) {
+		log.Warn("failed to queue async settings sync fallback", zap.Error(qErr))
+	}
 }
 
 func (s *settings) acquireSync(ctx context.Context) error {
@@ -130,4 +149,16 @@ func (s *settings) releaseSync() {
 
 func (s *settings) SettingsObject() SettingsObject {
 	return s.settingsObject
+}
+
+func isInvalidSettingsError(err error) bool {
+	if errors.Is(err, list.ErrNoSuchRecord) {
+		return false
+	}
+	return errors.Is(err, objecttree.ErrHasInvalidChanges) ||
+		errors.Is(err, list.ErrInsufficientPermissions) ||
+		errors.Is(err, list.ErrNoReadKey) ||
+		errors.Is(err, objecttree.ErrIncorrectCid) ||
+		errors.Is(err, objecttree.ErrIncorrectSignature) ||
+		errors.Is(err, objecttree.ErrEmptyChange)
 }

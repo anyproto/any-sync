@@ -150,9 +150,16 @@ func (s *syncAcl) AddRawRecords(rawRecords []*consensusproto.RawRecordWithId) (e
 }
 
 func (s *syncAcl) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
+	if s.AclList == nil {
+		return ErrSyncAclClosed
+	}
 	s.Lock()
-	defer s.Unlock()
+	if s.isClosed || s.syncClient == nil {
+		s.Unlock()
+		return ErrSyncAclClosed
+	}
 	req := s.syncClient.CreateFullSyncRequest(p.Id(), s)
+	s.Unlock()
 	return s.syncClient.QueueRequest(ctx, req)
 }
 

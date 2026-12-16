@@ -180,6 +180,13 @@ func (s *settingsObject) Close() error {
 	return nil
 }
 
+func (s *settingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
+	if s.SyncTree == nil {
+		return synctree.ErrSyncTreeClosed
+	}
+	return s.SyncTree.SyncWithPeer(ctx, p)
+}
+
 func (s *settingsObject) SyncFull(ctx context.Context, p peer.Peer) (err error) {
 	if s.SyncTree == nil {
 		return synctree.ErrSyncTreeClosed

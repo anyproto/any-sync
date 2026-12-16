@@ -663,8 +663,10 @@ func TestSyncTree_SyncFull(t *testing.T) {
 		// closed and deleted trees fail checkAlive
 		tr.isClosed = true
 		require.ErrorIs(t, tr.SyncFull(ctx, p), ErrSyncTreeClosed)
+		require.ErrorIs(t, tr.SyncWithPeer(ctx, p), ErrSyncTreeClosed)
 		tr.isClosed = false
 		tr.isDeleted = true
 		require.ErrorIs(t, tr.SyncFull(ctx, p), ErrSyncTreeDeleted)
+		require.ErrorIs(t, tr.SyncWithPeer(ctx, p), ErrSyncTreeDeleted)
 	})
 }
