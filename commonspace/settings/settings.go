@@ -1,3 +1,4 @@
+//go:generate mockgen -destination mock_settings/mock_settings.go github.com/anyproto/any-sync/commonspace/settings Settings
 package settings
 
 import (
@@ -14,6 +15,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/objecttreebuilder"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/nodeconf"
 	"github.com/anyproto/any-sync/util/crypto"
 )
@@ -22,6 +24,8 @@ const CName = "common.commonspace.settings"
 
 type Settings interface {
 	DeleteTree(ctx context.Context, id string) (err error)
+	// SyncWithPeer queues settings tree synchronization with p.
+	SyncWithPeer(ctx context.Context, p peer.Peer) (err error)
 	SettingsObject() SettingsObject
 	app.ComponentRunnable
 }
@@ -31,11 +35,10 @@ func New() Settings {
 }
 
 type settings struct {
-	account       accountservice.Service
-	storage       spacestorage.SpaceStorage
-	configuration nodeconf.NodeConf
-	treeBuilder   objecttreebuilder.TreeBuilderComponent
-
+	account        accountservice.Service
+	storage        spacestorage.SpaceStorage
+	configuration  nodeconf.NodeConf
+	treeBuilder    objecttreebuilder.TreeBuilderComponent
 	settingsObject SettingsObject
 }
 
@@ -86,6 +89,13 @@ func (s *settings) Close(ctx context.Context) (err error) {
 
 func (s *settings) DeleteTree(ctx context.Context, id string) (err error) {
 	return s.settingsObject.DeleteObject(ctx, id)
+}
+
+func (s *settings) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
+	if s.settingsObject == nil {
+		return synctree.ErrSyncTreeClosed
+	}
+	return s.settingsObject.SyncWithPeer(ctx, p)
 }
 
 func (s *settings) SettingsObject() SettingsObject {

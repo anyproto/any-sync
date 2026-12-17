@@ -17,6 +17,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue/kvinterfaces"
 	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/commonspace/settings"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -44,10 +45,6 @@ type HeadSync interface {
 }
 
 type headSync struct {
-	spaceId    string
-	syncPeriod int
-	settingsId string
-
 	periodicSync       periodicsync.PeriodicSync
 	storage            spacestorage.SpaceStorage
 	diffManager        *DiffManager
@@ -60,10 +57,13 @@ type headSync struct {
 	deletionState      deletionstate.ObjectDeletionState
 	syncAcl            syncacl.SyncAcl
 	keyValue           kvinterfaces.KeyValueService
+	settings           settings.Settings
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
-	reads *peerReads
+	reads      *peerReads
+	spaceId    string
+	syncPeriod int
 }
 
 func New() HeadSync {
@@ -87,6 +87,7 @@ func (h *headSync) Init(a *app.App) (err error) {
 	h.treeSyncer = a.MustComponent(treesyncer.CName).(treesyncer.TreeSyncer)
 	h.deletionState = a.MustComponent(deletionstate.CName).(deletionstate.ObjectDeletionState)
 	h.keyValue = a.MustComponent(kvinterfaces.CName).(kvinterfaces.KeyValueService)
+	h.settings = a.MustComponent(settings.CName).(settings.Settings)
 	h.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
 	h.reads, _ = a.Component(syncdeps.CNamePeerReads).(*peerReads)
 	h.diffManager = NewDiffManager(diff, h.storage, h.syncAcl, h.log, context.Background(), h.deletionState)

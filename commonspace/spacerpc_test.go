@@ -87,10 +87,18 @@ func (t *treeSyncer) SyncAll(ctx context.Context, p peer.Peer, existing, missing
 
 const RpcName = "rpcserver"
 
+func NewRpcServer() *RpcServer {
+	return &RpcServer{
+		spaces: make(map[string]Space),
+	}
+}
+
 type RpcServer struct {
-	spaceService SpaceService
-	spaces       map[string]Space
-	streamPool   streampool.StreamPool
+	spaceService  SpaceService
+	spaces        map[string]Space
+	streamPool    streampool.StreamPool
+	newTreeSyncer func(spaceId string) treesyncer.TreeSyncer
+	streamDelay   time.Duration
 	sync.Mutex
 }
 
@@ -104,31 +112,17 @@ func (r *RpcServer) StoreElements(stream spacesyncproto.DRPCSpaceSync_StoreEleme
 	panic("implement me")
 }
 
-func NewRpcServer() *RpcServer {
-	return &RpcServer{
-		spaces: make(map[string]Space),
-	}
-}
-
-type failingStream struct {
-	spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream
-	tryFail bool
-}
-
-func (f *failingStream) Send(msg *spacesyncproto.ObjectSyncMessage) error {
-	if f.tryFail && rand.Uint32()%2 == 0 {
-		return nil
-	}
-	return f.DRPCSpaceSync_ObjectSyncStreamStream.Send(msg)
-}
-
 func (r *RpcServer) getSpace(ctx context.Context, spaceId string) (sp Space, err error) {
 	r.Lock()
 	defer r.Unlock()
 	sp, ok := r.spaces[spaceId]
 	if !ok {
+		ts := NewTreeSyncer(spaceId)
+		if r.newTreeSyncer != nil {
+			ts = r.newTreeSyncer(spaceId)
+		}
 		sp, err = r.spaceService.NewSpace(ctx, spaceId, Deps{
-			TreeSyncer:     NewTreeSyncer(spaceId),
+			TreeSyncer:     ts,
 			SyncStatus:     syncstatus.NewNoOpSyncStatus(),
 			recordVerifier: recordverifier.NewValidateFull(),
 		})
@@ -177,6 +171,15 @@ func (r *RpcServer) ObjectSync(ctx context.Context, message *spacesyncproto.Obje
 }
 
 func (r *RpcServer) ObjectSyncRequestStream(message *spacesyncproto.ObjectSyncMessage, stream spacesyncproto.DRPCSpaceSync_ObjectSyncRequestStreamStream) error {
+	if r.streamDelay > 0 {
+		timer := time.NewTimer(r.streamDelay)
+		select {
+		case <-timer.C:
+		case <-stream.Context().Done():
+			timer.Stop()
+			return stream.Context().Err()
+		}
+	}
 	sp, err := r.getSpace(stream.Context(), message.SpaceId)
 	if err != nil {
 		return err
@@ -203,6 +206,18 @@ func (r *RpcServer) Init(a *app.App) (err error) {
 
 func (r *RpcServer) Name() (name string) {
 	return RpcName
+}
+
+type failingStream struct {
+	spacesyncproto.DRPCSpaceSync_ObjectSyncStreamStream
+	tryFail bool
+}
+
+func (f *failingStream) Send(msg *spacesyncproto.ObjectSyncMessage) error {
+	if f.tryFail && rand.Uint32()%2 == 0 {
+		return nil
+	}
+	return f.DRPCSpaceSync_ObjectSyncStreamStream.Send(msg)
 }
 
 const SpaceProcessName = "spaceprocess"
