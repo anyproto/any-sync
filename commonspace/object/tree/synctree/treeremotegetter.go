@@ -6,6 +6,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/anyproto/any-sync/commonspace/internal/gateorder"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
@@ -55,6 +56,10 @@ func (t treeRemoteGetter) getPeers(ctx context.Context) (peerIds []string, err e
 	return
 }
 
+func peerIdOf(peerId string) string {
+	return peerId
+}
+
 func (t treeRemoteGetter) newRequest(peerId string, tree objecttree.ObjectTree) (*objectmessages.Request, error) {
 	switch {
 	case tree != nil:
@@ -87,11 +92,15 @@ func (t treeRemoteGetter) treeRequestLoop(ctx context.Context) (collector *fullR
 	if err != nil {
 		return
 	}
-	// when no candidate has the tree the error is the one of the first candidate
+	// when no candidate has the tree the error is the one of the first candidate in the
+	// order the app gave, whatever order they are asked in
 	var (
 		firstPeerId = peerIds[0]
 		firstErr    error
 	)
+	if len(peerIds) > 1 {
+		peerIds = gateorder.AllowedFirst(t.deps.PushGate, t.deps.SpaceId, peerIds, peerIdOf)
+	}
 	collector = createCollector(t.deps)
 	for _, peerId := range peerIds {
 		gave := collector.gave

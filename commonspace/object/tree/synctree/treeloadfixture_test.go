@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -221,6 +222,18 @@ func (c *loadSyncClient) askedPeers() (peerIds []string) {
 	return
 }
 
+// loadGate refuses the pushes to some peers.
+type loadGate struct {
+	syncdeps.PushGate
+	refused []string
+	asked   []string
+}
+
+func (g *loadGate) AllowPush(peerId, spaceId string) bool {
+	g.asked = append(g.asked, peerId)
+	return spaceId != loadSpaceId || !slices.Contains(g.refused, peerId)
+}
+
 type noQueueSize struct{}
 
 func (noQueueSize) UpdateQueueSize(size uint64, msgType int, add bool) {}
@@ -359,6 +372,13 @@ func (fx *loadFixture) build(ctx context.Context) (tree SyncTree, receives []str
 		require.ElementsMatch(fx.t, tree.Heads(), heads)
 	}
 	return
+}
+
+// refuse gives the loader a gate that refuses the pushes to the peers.
+func (fx *loadFixture) refuse(peerIds ...string) *loadGate {
+	gate := &loadGate{refused: peerIds}
+	fx.getter.deps.PushGate = gate
+	return gate
 }
 
 func (fx *loadFixture) answer(peerId string, answer loadAnswer) {

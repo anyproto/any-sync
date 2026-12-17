@@ -111,6 +111,112 @@ func TestTreeRemoteGetter_Candidates(t *testing.T) {
 	})
 }
 
+func TestTreeRemoteGetter_GateOrder(t *testing.T) {
+	t.Run("a refused peer is asked after one that has the tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "node", "device")
+		fx.refuse("node")
+		fx.lacks("node", spacesyncproto.ErrSpaceMissing)
+		fx.has("device", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "device", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"device"}, fx.client.askedPeers())
+	})
+	t.Run("a refused peer that has the tree is asked after one that lacks it", func(t *testing.T) {
+		fx := newLoadFixture(t, "node", "device")
+		fx.refuse("node")
+		fx.has("node", loadServe{count: loadChanges})
+		fx.lacks("device", spacesyncproto.ErrSpaceMissing)
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "node", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"device", "node"}, fx.client.askedPeers())
+	})
+	t.Run("each group keeps the order of the peers", func(t *testing.T) {
+		fx := newLoadFixture(t, "node1", "device1", "node2", "device2", "node3")
+		gate := fx.refuse("node3", "node1", "node2")
+		for _, peerId := range []string{"node1", "device1", "node2", "device2", "node3"} {
+			fx.lacks(peerId, spacesyncproto.ErrSpaceMissing)
+		}
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
+		assert.Equal(t, []string{"device1", "device2", "node1", "node2", "node3"}, fx.client.askedPeers())
+		assert.Equal(t, []string{"node1", "device1", "node2", "device2", "node3"}, gate.asked)
+	})
+	t.Run("a gate that refuses nobody: the order of the peers", func(t *testing.T) {
+		fx := newLoadFixture(t, "node", "device")
+		fx.refuse()
+		fx.lacks("node", spacesyncproto.ErrSpaceMissing)
+		fx.has("device", loadServe{count: loadChanges})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"node", "device"}, fx.client.askedPeers())
+	})
+	t.Run("no gate: the order of the peers", func(t *testing.T) {
+		fx := newLoadFixture(t, "node", "device")
+		fx.has("node", loadServe{count: loadChanges})
+		fx.has("device", loadServe{count: loadChanges})
+
+		_, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "node", peerId)
+		assert.Equal(t, []string{"node"}, fx.client.askedPeers())
+	})
+	t.Run("a named peer is asked though it is refused", func(t *testing.T) {
+		fx := newLoadFixture(t, "device", "node")
+		gate := fx.refuse("node")
+		fx.has("node", loadServe{count: loadChanges})
+		fx.has("device", loadServe{count: loadChanges})
+
+		_, peerId, err := fx.getter.getTree(peer.CtxWithPeerId(context.Background(), "node"))
+		require.NoError(t, err)
+		assert.Equal(t, "node", peerId)
+		assert.Equal(t, []string{"node"}, fx.client.askedPeers())
+		assert.Empty(t, gate.asked)
+	})
+	for name, tc := range map[string]struct {
+		answer func(fx *loadFixture, peerId string)
+		check  func(t *testing.T, err error)
+	}{
+		"lacks the space": {
+			answer: func(fx *loadFixture, peerId string) { fx.lacks(peerId, spacesyncproto.ErrSpaceMissing) },
+			check:  func(t *testing.T, err error) { require.ErrorIs(t, err, spacesyncproto.ErrSpaceMissing) },
+		},
+		"drops the stream": {
+			answer: func(fx *loadFixture, peerId string) { fx.lacks(peerId, errStreamDropped) },
+			check:  func(t *testing.T, err error) { require.ErrorIs(t, err, errStreamDropped) },
+		},
+		"gives a bad root": {
+			answer: func(fx *loadFixture, peerId string) {
+				fx.has(peerId, loadServe{count: loadChanges, change: func(batch int, resp *response.Response) {
+					resp.Root = nil
+				}})
+			},
+			check: func(t *testing.T, err error) { require.ErrorIs(t, err, errBadRoot) },
+		},
+	} {
+		t.Run("nobody has the tree and the first of the peers, refused, "+name+": its error", func(t *testing.T) {
+			fx := newLoadFixture(t, "node", "device1", "device2")
+			fx.refuse("node")
+			tc.answer(fx, "node")
+			fx.lacks("device1", syncdeps.ErrPeerWriteDenied)
+			fx.lacks("device2", io.EOF)
+
+			_, _, err := fx.getter.getTree(fx.responsibleCtx())
+			tc.check(t, err)
+			assert.Equal(t, []string{"device1", "device2", "node"}, fx.client.askedPeers())
+			_, err = fx.storage.TreeStorage(context.Background(), fx.treeId)
+			require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+		})
+	}
+}
+
 func TestTreeRemoteGetter_Root(t *testing.T) {
 	for name, change := range map[string]func(batch int, resp *response.Response){
 		"no root": func(batch int, resp *response.Response) {
@@ -654,7 +760,8 @@ func TestTreeRemoteGetter_Holder(t *testing.T) {
 		assert.Equal(t, []string{"a"}, receives)
 	})
 	t.Run("two peers gave changes the other lacks: the tree is received from no peer", func(t *testing.T) {
-		fx := newLoadFixture(t, "device", "node")
+		fx := newLoadFixture(t, "node", "device")
+		fx.refuse("node")
 		device := newLoadStorage(t).putTree(t, fx, 1)
 		node := newLoadStorage(t).putTree(t, fx, 1)
 		ofDevice := fx.addChange(device, false)
@@ -669,7 +776,8 @@ func TestTreeRemoteGetter_Holder(t *testing.T) {
 		assert.ElementsMatch(t, []string{ofDevice.Id, ofNode.Id}, fx.headsOf(st))
 		assert.Equal(t, []string{"device", "node"}, fx.client.askedPeers())
 
-		fx = newLoadFixture(t, "device", "node")
+		fx = newLoadFixture(t, "node", "device")
+		fx.refuse("node")
 		device = newLoadStorage(t).putTree(t, fx, 1)
 		node = newLoadStorage(t).putTree(t, fx, 1)
 		fx.addChange(device, false)
