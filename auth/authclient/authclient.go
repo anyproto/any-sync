@@ -93,16 +93,16 @@ type Client interface {
 	CanWrite(perm authproto.Permission, spaceId string) bool
 	// Refused reports whether the coordinator enforces grants and the current receipt
 	// could not cover this write: a receipt that runs is judged now, one that has ended
-	// at its last second. A nil receipt covers nothing. Lapsed receipts and node denials
-	// are not refusals: where CanWrite is false and Refused is too, the write is not
-	// worth sending and the account is not to be locked. The answer is for this
-	// permission in this space: one for an empty space id is not one for the account.
-	// It may differ at every call of an Observe callback, also when State repeats:
-	// callers ask again for each permission and space then. It is the last word of the
-	// coordinator, which the Store keeps between runs: a saved receipt that can't be
-	// read is no refusal. After a start the saved receipt is judged by the clock of the
-	// device until the coordinator answers: a clock far off can misjudge a grant that
-	// ends inside its receipt.
+	// at its last second. A nil receipt covers nothing. The end of a receipt alone never
+	// makes a refusal, nor does a node's denial: where CanWrite is false and Refused is
+	// too, the write is not worth sending and the account is not to be locked. The answer
+	// is for this permission in this space: one for an empty space id is not one for the
+	// account. Callers subscribe with Observe before they first ask, and ask again for
+	// each permission and space at every callback, also when State repeats. It is the
+	// last word of the coordinator, which the Store keeps between runs: a saved receipt
+	// that can't be read is no refusal. After a start the saved receipt is judged by the
+	// clock of the device until the coordinator answers: a clock far off can misjudge a
+	// grant that ends inside its receipt.
 	Refused(perm authproto.Permission, spaceId string) bool
 	// State returns what the client knows now.
 	State() State
