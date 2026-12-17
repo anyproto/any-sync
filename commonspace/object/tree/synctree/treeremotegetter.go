@@ -217,6 +217,11 @@ func (t treeRemoteGetter) storedTree(ctx context.Context, loadErr error) (treeSt
 	treeStorage, err = t.deps.SpaceStorage.TreeStorage(ctx, t.treeId)
 	switch {
 	case err == nil && deletedErr == nil:
+		// the tree may be stored after the check above and deleted with that same write,
+		// as a child of a deleted tree is
+		if deletedErr = checkTreeDeleted(ctx, t.treeId, t.deps.SpaceStorage); deletedErr != nil {
+			return nil, "", deletedMeanwhile(ctx, deletedErr)
+		}
 		return treeStorage, "", nil
 	case ctx.Err() != nil:
 		return nil, "", ctx.Err()

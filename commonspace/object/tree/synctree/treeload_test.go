@@ -532,6 +532,21 @@ func TestTreeRemoteGetter_FirstCheck(t *testing.T) {
 
 func TestTreeRemoteGetter_LastLookup(t *testing.T) {
 	errStorage := errors.New("storage failed")
+	t.Run("a child of a deleted tree stored between the check of deletion and the lookup: not a success", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		fx.asChildOfDeleted()
+		// the storage takes the root of the child and marks it queued in one write
+		fx.getter.deps.SpaceStorage = &loadStorageCalls{loadStorage: fx.storage, onTreeStorage: func(call int) error {
+			if call == 2 {
+				fx.storage.putTree(t, fx, loadChanges)
+			}
+			return nil
+		}}
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		requireDeletedWhileStored(t, fx, err, loadChanges)
+	})
 	t.Run("the storage fails: its error", func(t *testing.T) {
 		fx := newLoadFixture(t, "a")
 		fx.getter.deps.SpaceStorage = &loadStorageCalls{loadStorage: fx.storage, onTreeStorage: func(call int) error {
