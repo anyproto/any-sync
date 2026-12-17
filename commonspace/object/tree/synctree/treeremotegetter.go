@@ -60,6 +60,10 @@ func (t treeRemoteGetter) treeRequest(ctx context.Context, peerId string) (colle
 	}
 	err = t.deps.SyncClient.SendTreeRequest(ctx, req, collector)
 	if err != nil {
+		collector.resetHeld()
+		return nil, err
+	}
+	if err = collector.finish(); err != nil {
 		return nil, err
 	}
 	return collector, nil
