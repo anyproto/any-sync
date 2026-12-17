@@ -254,11 +254,10 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 			}
 		}
 	}
-	settingsMissing := slices.Contains(missingIds, settingsId)
-	syncSettings := settingsMissing ||
+	syncSettings := slices.Contains(missingIds, settingsId) ||
 		slices.Contains(gated.Existing, settingsId) ||
 		(!round.refuses && slices.Contains(localIds, settingsId))
-	gated.OtherUnread = isAcl || syncStorage || settingsMissing
+	gated.OtherUnread = isAcl || syncStorage
 	gated.Number = round.number
 	// if we removed acl head from the list
 	if isAcl {

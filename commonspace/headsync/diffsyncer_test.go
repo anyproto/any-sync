@@ -990,14 +990,14 @@ func TestDiffSyncer_ReadOnly(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
-		require.Equal(t, []treesyncer.GatedRound{{Missing: []string{"settingsId"}, OtherUnread: true}}, fx.syncer.rounds)
+		require.Equal(t, []treesyncer.GatedRound{{Missing: []string{"settingsId"}}}, fx.syncer.rounds)
 
 		// missing settings leaves len(missingIds) > 0 so the next periodic round still walks
 		fx.round(p, hashA, false)
 		fx.walk(ldiff.Differing{})
 		require.NoError(t, fx.diffSyncer.SyncPeriodic(ctx))
 		require.Equal(t, []treesyncer.GatedRound{
-			{Missing: []string{"settingsId"}, OtherUnread: true},
+			{Missing: []string{"settingsId"}},
 			{},
 		}, fx.syncer.rounds)
 

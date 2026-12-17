@@ -623,14 +623,23 @@ func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testin
 }
 
 func TestSettings_SyncWithPeer(t *testing.T) {
-	t.Run("delegates to settings tree", func(t *testing.T) {
+	t.Run("delegates only after Init completes and stops after Close", func(t *testing.T) {
 		fx := newSettingsFixture(t)
 		defer fx.stop(t)
-		fx.init(t)
 		p := rpctest.MockPeer{}
+
+		// SyncTree assigned before Init completes must not be synced yet
+		unready := &settingsObject{SyncTree: fx.syncTree}
+		require.ErrorIs(t, unready.SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+
+		fx.init(t)
 		fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
 		svc := &settings{settingsObject: fx.doc}
 		require.NoError(t, svc.SyncWithPeer(ctx, p))
+
+		fx.syncTree.EXPECT().Close().Return(nil)
+		require.NoError(t, fx.doc.Close())
+		require.ErrorIs(t, svc.SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
 	})
 
 	t.Run("returns closed error when uninitialized", func(t *testing.T) {

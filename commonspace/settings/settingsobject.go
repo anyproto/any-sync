@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/anyproto/any-sync/commonspace/deletionmanager"
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
@@ -66,19 +67,6 @@ type Deps struct {
 	changeFactory settingsstate.ChangeFactory
 }
 
-type settingsObject struct {
-	synctree.SyncTree
-	account   accountservice.Service
-	spaceId   string
-	store     spacestorage.SpaceStorage
-	builder   settingsstate.StateBuilder
-	buildFunc BuildTreeFunc
-
-	state           *settingsstate.State
-	deletionManager deletionmanager.DeletionManager
-	changeFactory   settingsstate.ChangeFactory
-}
-
 func NewSettingsObject(deps Deps, spaceId string) (obj SettingsObject) {
 	var (
 		builder       settingsstate.StateBuilder
@@ -106,6 +94,19 @@ func NewSettingsObject(deps Deps, spaceId string) (obj SettingsObject) {
 	}
 	obj = s
 	return
+}
+
+type settingsObject struct {
+	synctree.SyncTree
+	account         accountservice.Service
+	store           spacestorage.SpaceStorage
+	builder         settingsstate.StateBuilder
+	buildFunc       BuildTreeFunc
+	state           *settingsstate.State
+	deletionManager deletionmanager.DeletionManager
+	changeFactory   settingsstate.ChangeFactory
+	spaceId         string
+	ready           atomic.Bool
 }
 
 func (s *settingsObject) updateIds(tr objecttree.ObjectTree) {
@@ -151,6 +152,7 @@ func (s *settingsObject) Init(ctx context.Context) (err error) {
 	if err = s.checkHistoryState(ctx); err != nil {
 		return
 	}
+	s.ready.Store(true)
 	return
 }
 
@@ -177,6 +179,7 @@ func (s *settingsObject) checkHistoryState(ctx context.Context) (err error) {
 }
 
 func (s *settingsObject) Close() error {
+	s.ready.Store(false)
 	if s.SyncTree != nil {
 		return s.SyncTree.Close()
 	}
@@ -184,7 +187,7 @@ func (s *settingsObject) Close() error {
 }
 
 func (s *settingsObject) SyncWithPeer(ctx context.Context, p peer.Peer) (err error) {
-	if s.SyncTree == nil {
+	if !s.ready.Load() || s.SyncTree == nil {
 		return synctree.ErrSyncTreeClosed
 	}
 	return s.SyncTree.SyncWithPeer(ctx, p)
