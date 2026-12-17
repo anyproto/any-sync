@@ -4,7 +4,7 @@ import "sync"
 
 // RemoteLoads are the trees whose load asks peers right now. A request of a peer for
 // such a tree is not answered from that load: the load may wait for the same peer.
-// A nil RemoteLoads holds nothing.
+// A nil RemoteLoads holds nothing; a zero one is ready to use.
 type RemoteLoads struct {
 	mu  sync.Mutex
 	ids map[string]int
@@ -20,6 +20,9 @@ func (l *RemoteLoads) Begin(id string) (end func()) {
 		return func() {}
 	}
 	l.mu.Lock()
+	if l.ids == nil {
+		l.ids = make(map[string]int)
+	}
 	l.ids[id]++
 	l.mu.Unlock()
 	return sync.OnceFunc(func() {

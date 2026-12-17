@@ -54,9 +54,12 @@ func (ap *answerPeers) peerId(i int) string {
 // returned func is called or the test ends.
 func (ap *answerPeers) holdLoads(i int) (release func()) {
 	tm := ap.fixtures[i].treeManager
+	tm.mx.Lock()
 	tm.wait = true
 	tm.loadStarted = make(chan struct{}, 1)
-	release = sync.OnceFunc(func() { close(tm.waitLoad) })
+	waitLoad := tm.waitLoad
+	tm.mx.Unlock()
+	release = sync.OnceFunc(func() { close(waitLoad) })
 	ap.t.Cleanup(release)
 	return release
 }
@@ -66,11 +69,13 @@ func (ap *answerPeers) holdLoads(i int) (release func()) {
 // when a lookup is held.
 func (ap *answerPeers) holdSpace(i int) (held chan struct{}, release func()) {
 	tm := ap.fixtures[i].treeManager
-	tm.spaceLoad = make(chan struct{})
-	tm.spaceLoadHeld = make(chan struct{}, 1)
-	release = sync.OnceFunc(func() { close(tm.spaceLoad) })
+	tm.mx.Lock()
+	spaceLoad, held := make(chan struct{}), make(chan struct{}, 1)
+	tm.spaceLoad, tm.spaceLoadHeld = spaceLoad, held
+	tm.mx.Unlock()
+	release = sync.OnceFunc(func() { close(spaceLoad) })
 	ap.t.Cleanup(release)
-	return tm.spaceLoadHeld, release
+	return held, release
 }
 
 // loadResult is how a load ended: with err, and ctxErr is the error its ctx had then.
@@ -126,8 +131,12 @@ func (ap *answerPeers) requireAnswered(done chan loadResult) {
 
 // waitStarted waits until a load of the peer is held, see holdLoads.
 func (ap *answerPeers) waitStarted(i int) {
+	tm := ap.fixtures[i].treeManager
+	tm.mx.Lock()
+	started := tm.loadStarted
+	tm.mx.Unlock()
 	select {
-	case <-ap.fixtures[i].treeManager.loadStarted:
+	case <-started:
 	case <-time.After(answerWait):
 		require.Fail(ap.t, "the load did not start")
 	}

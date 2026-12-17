@@ -13,6 +13,13 @@ func TestRemoteLoads(t *testing.T) {
 		assert.False(t, l.Has("id"))
 		end()
 	})
+	t.Run("a zero value marks", func(t *testing.T) {
+		var l RemoteLoads
+		end := l.Begin("id")
+		assert.True(t, l.Has("id"))
+		end()
+		assert.False(t, l.Has("id"))
+	})
 	t.Run("counts the loads of one tree", func(t *testing.T) {
 		l := NewRemoteLoads()
 		end1 := l.Begin("id")

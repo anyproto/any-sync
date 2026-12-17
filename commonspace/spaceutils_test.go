@@ -330,15 +330,18 @@ func (t *testTreeManager) Init(a *app.App) (err error) {
 		if err != nil {
 			return nil, err
 		}
-		if t.wait {
-			if t.loadStarted != nil {
+		t.mx.Lock()
+		wait, loadStarted, waitLoad := t.wait, t.loadStarted, t.waitLoad
+		t.mx.Unlock()
+		if wait {
+			if loadStarted != nil {
 				select {
-				case t.loadStarted <- struct{}{}:
+				case loadStarted <- struct{}{}:
 				default:
 				}
 			}
 			select {
-			case <-t.waitLoad:
+			case <-waitLoad:
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -372,15 +375,18 @@ func (t *testTreeManager) Close(ctx context.Context) (err error) {
 }
 
 func (t *testTreeManager) GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error) {
-	if t.spaceLoad != nil {
-		if t.spaceLoadHeld != nil {
+	t.mx.Lock()
+	spaceLoad, spaceLoadHeld := t.spaceLoad, t.spaceLoadHeld
+	t.mx.Unlock()
+	if spaceLoad != nil {
+		if spaceLoadHeld != nil {
 			select {
-			case t.spaceLoadHeld <- struct{}{}:
+			case spaceLoadHeld <- struct{}{}:
 			default:
 			}
 		}
 		select {
-		case <-t.spaceLoad:
+		case <-spaceLoad:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
