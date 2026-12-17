@@ -2,12 +2,14 @@ package synctree
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree/mock_objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/mock_synctree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
@@ -61,6 +63,7 @@ func TestTreeRemoteGetter(t *testing.T) {
 	ctx := context.Background()
 	peerId := "peerId"
 	treeRequest := &objectmessages.Request{}
+	errProbed := errors.New("probed")
 
 	t.Run("responsible peers", func(t *testing.T) {
 		fx := newTreeRemoteGetterFixture(t)
@@ -75,12 +78,17 @@ func TestTreeRemoteGetter(t *testing.T) {
 		fx.syncClientMock.EXPECT().SendTreeRequest(gomock.Any(), treeRequest, gomock.Any()).DoAndReturn(
 			func(_ context.Context, _ syncdeps.Request, collector syncdeps.ResponseCollector) error {
 				require.Same(t, coll, collector)
+				// the peer gives the tree
+				coll.objectTree = mock_objecttree.NewMockObjectTree(fx.ctrl)
+				coll.peerId = peerId
+				coll.gave++
 				return nil
 			})
 		retColl, final, err := fx.treeGetter.treeRequestLoop(tCtx)
 		require.NoError(t, err)
 		require.False(t, final)
 		require.Same(t, coll, retColl)
+		require.Equal(t, peerId, retColl.holder())
 	})
 
 	t.Run("request fails", func(t *testing.T) {
@@ -127,10 +135,13 @@ func TestTreeRemoteGetter(t *testing.T) {
 				fullReq := treeMsg.GetContent().GetFullSyncRequest()
 				require.NotNil(t, fullReq)
 				require.True(t, fullReq.Probe)
-				return nil
+				// the peer answers, and the validator of a probe ends the load with its error
+				coll.validateErr = errProbed
+				return errProbed
 			})
-		retColl, _, err := fx.treeGetter.treeRequestLoop(tCtx)
-		require.NoError(t, err)
+		retColl, final, err := fx.treeGetter.treeRequestLoop(tCtx)
+		require.ErrorIs(t, err, errProbed)
+		require.True(t, final)
 		require.Same(t, coll, retColl)
 	})
 }

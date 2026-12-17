@@ -3,6 +3,7 @@ package synctree
 import (
 	"context"
 	"errors"
+	"io"
 
 	"go.uber.org/zap"
 
@@ -90,7 +91,10 @@ func (t treeRemoteGetter) treeRequest(ctx context.Context, peerId string, collec
 func (t treeRemoteGetter) treeRequestLoop(ctx context.Context) (collector *fullResponseCollector, final bool, err error) {
 	peerIds, err := t.getPeers(ctx)
 	if err != nil {
-		return
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, true, ctxErr
+		}
+		return nil, false, err
 	}
 	// when no candidate has the tree the error is the one of the first candidate in the
 	// order the app gave, whatever order they are asked in
@@ -122,6 +126,10 @@ func (t treeRemoteGetter) treeRequestLoop(ctx context.Context) (collector *fullR
 		}
 	}
 	if collector.objectTree == nil {
+		// a candidate that ends its stream with no error and no response gave nothing
+		if firstErr == nil {
+			firstErr = io.EOF
+		}
 		return collector, false, firstErr
 	}
 	if err = checkTreeDeleted(ctx, t.treeId, t.deps.SpaceStorage); err != nil {
@@ -150,9 +158,16 @@ func (t treeRemoteGetter) getTree(ctx context.Context) (treeStorage objecttree.S
 	if err == nil || !errors.Is(err, treestorage.ErrUnknownTreeId) {
 		return
 	}
-	err = checkTreeDeleted(ctx, t.treeId, t.deps.SpaceStorage)
-	if err != nil {
-		return
+	if err = t.checkNotDeleted(ctx); err != nil {
+		return nil, "", err
+	}
+	// a load with no peer in its context asks nobody: the storage was just read, and
+	// the tree is unknown
+	if _, err = peer.CtxPeerId(ctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, "", ctxErr
+		}
+		return nil, "", treestorage.ErrUnknownTreeId
 	}
 
 	collector, final, err := t.treeRequestLoop(ctx)
@@ -163,6 +178,35 @@ func (t treeRemoteGetter) getTree(ctx context.Context) (treeStorage objecttree.S
 		return nil, "", err
 	}
 	return t.storedTree(ctx, err)
+}
+
+// checkNotDeleted is the check of deletion after the first lookup found no tree. A tree
+// that is deleted may be stored by now, as a child of a deleted tree is stored and marked
+// in one write: ErrTreeStorageAlreadyDeleted is returned only when the storage confirms
+// that nothing is stored.
+func (t treeRemoteGetter) checkNotDeleted(ctx context.Context) error {
+	deletedErr := checkTreeDeleted(ctx, t.treeId, t.deps.SpaceStorage)
+	if deletedErr == nil {
+		return nil
+	}
+	// a read the caller interrupts fails with an error of the storage
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if !errors.Is(deletedErr, spacestorage.ErrTreeStorageAlreadyDeleted) {
+		return deletedErr
+	}
+	_, err := t.deps.SpaceStorage.TreeStorage(ctx, t.treeId)
+	switch {
+	case err == nil:
+		return deletedMeanwhile(ctx, deletedErr)
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case !errors.Is(err, treestorage.ErrUnknownTreeId):
+		return err
+	default:
+		return deletedErr
+	}
 }
 
 // storedTree returns the tree that was stored while the peers were asked. There is no
@@ -184,8 +228,6 @@ func (t treeRemoteGetter) storedTree(ctx context.Context, loadErr error) (treeSt
 	// tells a deleter that nothing is stored
 	case deletedErr != nil:
 		return nil, "", deletedErr
-	case errors.Is(loadErr, peer.ErrPeerIdNotFoundInContext):
-		return nil, "", treestorage.ErrUnknownTreeId
 	default:
 		return nil, "", loadErr
 	}
