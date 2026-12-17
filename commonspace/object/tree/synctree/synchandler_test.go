@@ -951,6 +951,28 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		assert.Nil(t, req)
 	})
 
+	for name, allow := range map[string]bool{"refuses": false, "allows": true} {
+		t.Run("a head update without changes: the push gate is asked once about a peer it "+name, func(t *testing.T) {
+			fx := newSyncHandlerFixture(t)
+			defer fx.finish()
+			gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
+			gate.EXPECT().AllowPush(peerId, spaceId).Times(1).Return(allow)
+			reads := mock_syncdeps.NewMockPeerReads(fx.ctrl)
+			fx.syncHandler.refusals = refusals{gate: gate, reads: reads, spaceId: spaceId}
+			fx.tree.EXPECT().Heads().AnyTimes().Return(ahead)
+			fx.tree.EXPECT().Id().AnyTimes().Return(objectId)
+			update := headUpdate(t, fx, false)
+			fx.tree.EXPECT().HasChanges(rawCh.Id).Return(true)
+			fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, allow)
+			if !allow {
+				reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
+			}
+
+			_, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
+			require.NoError(t, err)
+		})
+	}
+
 	t.Run("a head update without changes: a tree at the heads of the peer is noted only while head sync waits for it", func(t *testing.T) {
 		fx, reads := noted(t, false, theirHeads)
 		defer fx.finish()

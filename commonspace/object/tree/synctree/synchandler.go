@@ -82,9 +82,12 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 		zap.Strings("ourHeads", s.tree.Heads()))
 	if len(contentUpdate.Changes) == 0 {
 		if s.hasHeads(s.tree, contentUpdate.Heads) {
-			allAdded := s.refusals.hasAll(peerId, s.tree.Heads(), contentUpdate.Heads)
+			// the gate is asked once: a peer that refuses has all of the tree only at the
+			// same heads, and its heads are noted where reads are kept
+			refuses := s.refusals.refuses(peerId)
+			allAdded := !refuses || slice.UnsortedEquals(s.tree.Heads(), contentUpdate.Heads)
 			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, allAdded)
-			if s.refusals.noted(peerId) {
+			if refuses && s.refusals.reads != nil {
 				s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
 			}
 			return nil, nil
