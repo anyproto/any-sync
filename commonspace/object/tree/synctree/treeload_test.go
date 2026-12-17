@@ -1,0 +1,845 @@
+package synctree
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	anystore "github.com/anyproto/any-store"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/response"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/spacestorage"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
+	"github.com/anyproto/any-sync/net/peer"
+)
+
+// countValidator counts the calls of the default validator.
+func countValidator(fx *loadFixture) *int {
+	calls := new(int)
+	fx.getter.deps.ValidateObjectTree = func(payload treestorage.TreeStorageCreatePayload, storageCreator objecttree.TreeStorageCreator, aclList list.AclList) (objecttree.ObjectTree, error) {
+		*calls++
+		return objecttree.ValidateRawTreeDefault(payload, storageCreator, aclList)
+	}
+	return calls
+}
+
+func garbageChanges(batch int, resp *response.Response) {
+	resp.Changes = []*treechangeproto.RawTreeChangeWithId{{Id: "garbage", RawChange: []byte("garbage")}}
+}
+
+func TestTreeRemoteGetter_Candidates(t *testing.T) {
+	t.Run("first lacks the space, second has the tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
+	})
+	t.Run("the stream of the first breaks before a batch, the second has the tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("a", errStreamDropped)
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
+	})
+	t.Run("a tree in storage asks nobody", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		fx.storage.putTree(t, fx, loadChanges)
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Empty(t, peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Empty(t, fx.client.asked)
+	})
+	t.Run("all lack the tree: the error of the first", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b", "c")
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.lacks("b", syncdeps.ErrPeerWriteDenied)
+		fx.lacks("c", errStreamDropped)
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
+		assert.Equal(t, []string{"a", "b", "c"}, fx.client.askedPeers())
+
+		fx = newLoadFixture(t, "a", "b")
+		fx.lacks("a", syncdeps.ErrPeerWriteDenied)
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+		_, _, err = fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, syncdeps.ErrPeerWriteDenied)
+	})
+	t.Run("a named peer is the only one asked", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+		fx.has("a", loadServe{count: loadChanges})
+
+		_, _, err := fx.getter.getTree(peer.CtxWithPeerId(context.Background(), "b"))
+		require.ErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
+		assert.Equal(t, []string{"b"}, fx.client.askedPeers())
+
+		st, peerId, err := fx.getter.getTree(peer.CtxWithPeerId(context.Background(), "a"))
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+	})
+	t.Run("no peer in the context", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		_, _, err := fx.getter.getTree(context.Background())
+		require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+		assert.Empty(t, fx.client.asked)
+	})
+}
+
+func TestTreeRemoteGetter_Root(t *testing.T) {
+	for name, change := range map[string]func(batch int, resp *response.Response){
+		"no root": func(batch int, resp *response.Response) {
+			resp.Root = nil
+		},
+		"root of another tree": func(batch int, resp *response.Response) {
+			resp.Root = &treechangeproto.RawTreeChangeWithId{Id: "other", RawChange: resp.Root.RawChange}
+		},
+		"root that is not what its id says": func(batch int, resp *response.Response) {
+			resp.Root = &treechangeproto.RawTreeChangeWithId{Id: resp.Root.Id, RawChange: []byte("forged")}
+		},
+	} {
+		t.Run(name+": the next candidate is asked", func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b")
+			validated := countValidator(fx)
+			fx.has("a", loadServe{count: loadChanges, change: change})
+			fx.has("b", loadServe{count: loadChanges})
+
+			st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+			require.NoError(t, err)
+			assert.Equal(t, "b", peerId)
+			assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+			assert.Equal(t, 1, *validated)
+		})
+	}
+	t.Run("all give a bad root: the error of the first, nothing stored", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, change: func(batch int, resp *response.Response) {
+			resp.Root = nil
+		}})
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.Error(t, err)
+		require.NotErrorIs(t, err, spacesyncproto.ErrSpaceMissing)
+		_, err = fx.storage.TreeStorage(context.Background(), fx.treeId)
+		require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+	})
+}
+
+func TestTreeRemoteGetter_Validator(t *testing.T) {
+	errRejected := errors.New("rejected")
+	for name, probe := range map[string]bool{"full request": false, "probe": true} {
+		t.Run(name+": an error after a good root ends the load", func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b", "c")
+			fx.getter.deps.Probe = probe
+			fx.getter.deps.ValidateObjectTree = func(payload treestorage.TreeStorageCreatePayload, storageCreator objecttree.TreeStorageCreator, aclList list.AclList) (objecttree.ObjectTree, error) {
+				return nil, errRejected
+			}
+			fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+			fx.has("b", loadServe{count: loadChanges})
+			fx.has("c", loadServe{count: loadChanges})
+
+			_, _, err := fx.getter.getTree(fx.responsibleCtx())
+			require.Equal(t, errRejected, err)
+			assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
+			assert.Equal(t, probe, fx.client.asked[1].probe)
+		})
+	}
+	t.Run("the error stays when the tree is stored meanwhile", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.getter.deps.ValidateObjectTree = func(payload treestorage.TreeStorageCreatePayload, storageCreator objecttree.TreeStorageCreator, aclList list.AclList) (objecttree.ObjectTree, error) {
+			fx.storage.putTree(t, fx, loadChanges)
+			return nil, errRejected
+		}
+		fx.has("a", loadServe{count: loadChanges})
+		fx.has("b", loadServe{count: loadChanges})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.Equal(t, errRejected, err)
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+	})
+}
+
+func TestTreeRemoteGetter_StoredMeanwhile(t *testing.T) {
+	t.Run("the validator finds the tree stored: the stored tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: 1, before: func() {
+			fx.storage.putTree(t, fx, loadChanges)
+		}})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Empty(t, peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+	})
+	t.Run("the validator finds the tree stored and deleted", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, before: func() {
+			fx.storage.putTree(t, fx, loadChanges)
+			fx.storage.markDeleted(t, fx.treeId)
+		}})
+		fx.has("b", loadServe{count: loadChanges})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		requireDeletedWhileStored(t, fx, err, loadChanges)
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+	})
+	t.Run("stored while every candidate lacks it: the stored tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.answer("b", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.putTree(t, fx, loadChanges)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Empty(t, peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+	})
+	t.Run("stored while the named peer lacks it: the stored tree", func(t *testing.T) {
+		fx := newLoadFixture(t)
+		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.putTree(t, fx, loadChanges)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		st, peerId, err := fx.getter.getTree(peer.CtxWithPeerId(context.Background(), "a"))
+		require.NoError(t, err)
+		assert.Empty(t, peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+	})
+	t.Run("deleted while a candidate lacks it, then one has the tree: the tree, as from a first candidate", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, headstorage.DeletedStatusQueued, fx.deletedStatus())
+		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
+	})
+	t.Run("deleted while every candidate lacks it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.answer("b", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, spacestorage.ErrTreeStorageAlreadyDeleted)
+	})
+}
+
+func TestTreeRemoteGetter_LastLookup(t *testing.T) {
+	errStorage := errors.New("storage failed")
+	t.Run("the storage fails: its error", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		fx.getter.deps.SpaceStorage = &loadStorageCalls{loadStorage: fx.storage, onTreeStorage: func(call int) error {
+			if call == 2 {
+				return errStorage
+			}
+			return nil
+		}}
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.Equal(t, errStorage, err)
+	})
+	t.Run("the storage fails and the tree is deleted: the error of the storage", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		fx.getter.deps.SpaceStorage = &loadStorageCalls{loadStorage: fx.storage, onTreeStorage: func(call int) error {
+			if call == 2 {
+				return errStorage
+			}
+			return nil
+		}}
+		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.putTree(t, fx, loadChanges)
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.Equal(t, errStorage, err)
+	})
+	t.Run("the caller cancels: its error", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		ctx, cancel := context.WithCancel(fx.responsibleCtx())
+		fx.getter.deps.SpaceStorage = &loadStorageCalls{loadStorage: fx.storage, onTreeStorage: func(call int) error {
+			if call == 2 {
+				cancel()
+				return fmt.Errorf("failed to get head entry: %w", ctx.Err())
+			}
+			return nil
+		}}
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(ctx)
+		require.Equal(t, context.Canceled, err)
+	})
+}
+
+func TestTreeRemoteGetter_Cancel(t *testing.T) {
+	t.Run("a silent first candidate is waited for as long as the caller waits", func(t *testing.T) {
+		// a clock that moves only while nothing else can: the wait is the caller's 20 s
+		synctest.Test(t, func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b")
+			fx.silent("a")
+			fx.has("b", loadServe{count: loadChanges})
+			ctx, cancel := context.WithTimeout(fx.responsibleCtx(), 20*time.Second)
+			defer cancel()
+
+			start := time.Now()
+			_, _, err := fx.getter.getTree(ctx)
+			require.Equal(t, context.DeadlineExceeded, err)
+			assert.Equal(t, 20*time.Second, time.Since(start))
+			assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+		})
+	})
+	t.Run("the caller cancels while the last check of a part reads the storage: its error", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		ctx, cancel := context.WithCancel(fx.responsibleCtx())
+		fx.getter.deps.SpaceStorage = &loadHeadCalls{loadStorage: fx.storage, onGetEntry: func(call int) error {
+			if call == 2 {
+				cancel()
+				return anystore.ErrDBIsClosed
+			}
+			return nil
+		}}
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(ctx)
+		require.Equal(t, context.Canceled, err)
+	})
+	t.Run("the caller cancels: its error, nobody else asked", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		ctx, cancel := context.WithCancel(fx.responsibleCtx())
+		fx.answer("a", func(context.Context, *objectmessages.Request, syncdeps.ResponseCollector) error {
+			cancel()
+			return spacesyncproto.ErrSpaceMissing
+		})
+		fx.has("b", loadServe{count: loadChanges})
+
+		_, _, err := fx.getter.getTree(ctx)
+		require.Equal(t, context.Canceled, err)
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+	})
+	t.Run("the caller cancels after a part is stored: its error", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		ctx, cancel := context.WithCancel(fx.responsibleCtx())
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.answer("b", func(context.Context, *objectmessages.Request, syncdeps.ResponseCollector) error {
+			cancel()
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(ctx)
+		require.Equal(t, context.Canceled, err)
+	})
+	t.Run("the caller cancels while the tree is stored meanwhile: its error", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		ctx, cancel := context.WithCancel(fx.responsibleCtx())
+		fx.answer("a", func(context.Context, *objectmessages.Request, syncdeps.ResponseCollector) error {
+			fx.storage.putTree(t, fx, loadChanges)
+			cancel()
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(ctx)
+		require.Equal(t, context.Canceled, err)
+	})
+}
+
+func TestTreeRemoteGetter_MidStream(t *testing.T) {
+	t.Run("a drop after the first batch, then a peer that ends the stream with no response: the part", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.lacks("b", io.EOF)
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, fx.head(1), fx.headsOf(st))
+		require.Len(t, fx.client.asked, 2)
+		assert.Nil(t, fx.client.asked[0].heads)
+		assert.Equal(t, fx.head(1), fx.client.asked[1].heads)
+	})
+	for name, count := range map[string]int{"is behind": 1, "is at the same heads": 2} {
+		t.Run("a drop after two batches, then a peer that "+name+": the part", func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b")
+			fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+			fx.has("b", loadServe{count: count})
+
+			st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+			require.NoError(t, err)
+			assert.Equal(t, "a", peerId)
+			assert.Equal(t, fx.head(2), fx.headsOf(st))
+			assert.Equal(t, fx.head(2), fx.client.asked[1].heads)
+		})
+	}
+	for name, count := range map[string]int{"is behind": 1, "is at the same heads": 2} {
+		t.Run("a drop, then a peer that "+name+", then a peer that has the tree: all of it", func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b", "c")
+			fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+			fx.has("b", loadServe{count: count})
+			fx.has("c", loadServe{count: loadChanges})
+
+			st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+			require.NoError(t, err)
+			assert.Equal(t, "c", peerId)
+			assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+			assert.Equal(t, []string{"a", "b", "c"}, fx.client.askedPeers())
+		})
+	}
+	t.Run("a drop, then a peer that is at the same heads, deleted meanwhile: no part of a deleted tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.has("b", loadServe{count: 2, before: func() {
+			fx.storage.markDeleted(t, fx.treeId)
+		}})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		requireDeletedWhileStored(t, fx, err, 2)
+	})
+	t.Run("a drop, then a peer that has the rest, deleted meanwhile: the tree, as from one stream", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.has("b", loadServe{count: loadChanges, before: func() {
+			fx.storage.markDeleted(t, fx.treeId)
+		}})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, headstorage.DeletedStatusQueued, fx.deletedStatus())
+	})
+	t.Run("a peer at the same heads does not write over heads stored meanwhile", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.has("b", loadServe{count: 2, before: func() {
+			st, err := fx.storage.TreeStorage(context.Background(), fx.treeId)
+			require.NoError(t, err)
+			other, err := objecttree.BuildObjectTree(st, fx.acl)
+			require.NoError(t, err)
+			other.Lock()
+			defer other.Unlock()
+			_, err = other.AddRawChanges(context.Background(), objecttree.RawChangesPayload{
+				NewHeads:   fx.head(loadChanges),
+				RawChanges: fx.changes[2:],
+			})
+			require.NoError(t, err)
+		}})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		stored, err := fx.storage.TreeStorage(context.Background(), fx.treeId)
+		require.NoError(t, err)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(stored))
+	})
+	t.Run("a drop past a snapshot, then a peer that is behind it: the part, of the first", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.makeChanges(1)
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.has("b", loadServe{count: 1})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, fx.head(2), fx.headsOf(st))
+		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
+	})
+	t.Run("a drop after the first batch, then a peer that has the tree: all of it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		validated := countValidator(fx)
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, fx.head(1), fx.client.asked[1].heads)
+		assert.Equal(t, 1, *validated)
+	})
+	for name, change := range map[string]func(batch int, resp *response.Response){
+		"changes that do not apply": garbageChanges,
+		"a bad root": func(batch int, resp *response.Response) {
+			resp.Root = &treechangeproto.RawTreeChangeWithId{Id: resp.Root.Id, RawChange: []byte("forged")}
+		},
+	} {
+		t.Run("a drop, then "+name+": the part", func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b")
+			fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+			fx.has("b", loadServe{count: loadChanges, change: change})
+
+			st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+			require.NoError(t, err)
+			assert.Equal(t, "a", peerId)
+			assert.Equal(t, fx.head(1), fx.headsOf(st))
+
+			stored, err := fx.storage.TreeStorage(context.Background(), fx.treeId)
+			require.NoError(t, err)
+			tree, err := objecttree.BuildObjectTree(stored, fx.acl)
+			require.NoError(t, err)
+			assert.Equal(t, fx.head(1), tree.Heads())
+		})
+		t.Run("a drop, then "+name+", then a peer that has the tree: all of it", func(t *testing.T) {
+			fx := newLoadFixture(t, "a", "b", "c")
+			fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+			fx.has("b", loadServe{count: loadChanges, change: change})
+			fx.has("c", loadServe{count: loadChanges})
+
+			st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+			require.NoError(t, err)
+			assert.Equal(t, "c", peerId)
+			assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		})
+	}
+	t.Run("a drop, then a peer that gives the rest: the next one is not asked", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b", "c")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges})
+		fx.lacks("c", spacesyncproto.ErrSpaceMissing)
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
+	})
+	t.Run("two drops past a snapshot: the next is asked from where the second left the tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b", "c")
+		fx.makeChanges(1)
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges, dropAfter: 1})
+		fx.lacks("c", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		require.Len(t, fx.client.asked, 3)
+		for i, count := range []int{1, 2} {
+			at := newLoadStorage(t).putTree(t, fx, count)
+			path, err := at.SnapshotPath()
+			require.NoError(t, err)
+			assert.Equal(t, fx.head(count), fx.client.asked[i+1].heads)
+			assert.Equal(t, path, fx.client.asked[i+1].snapshotPath)
+		}
+		assert.NotEqual(t, fx.client.asked[1].snapshotPath, fx.client.asked[2].snapshotPath)
+	})
+	t.Run("two drops: what both gave", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b", "c")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges, dropAfter: 1})
+		fx.lacks("c", spacesyncproto.ErrSpaceMissing)
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(2), fx.headsOf(st))
+	})
+	t.Run("a named peer drops after the first batch: the part", func(t *testing.T) {
+		fx := newLoadFixture(t)
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+
+		st, peerId, err := fx.getter.getTree(peer.CtxWithPeerId(context.Background(), "a"))
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, fx.head(1), fx.headsOf(st))
+	})
+	t.Run("deleted after a part is stored", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.answer("b", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		requireDeletedWhileStored(t, fx, err, 1)
+	})
+}
+
+func TestTreeRemoteGetter_Holder(t *testing.T) {
+	t.Run("one peer gave the tree: the tree is received from it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.has("b", loadServe{count: loadChanges})
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, fx.head(loadChanges), tree.Heads())
+		assert.Equal(t, []string{"b"}, receives)
+		assert.Equal(t, 1, fx.client.broadcasts)
+	})
+	t.Run("one peer gave a part and no other has more: the tree is received from it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.has("b", loadServe{count: 1})
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, fx.head(2), tree.Heads())
+		assert.Equal(t, []string{"a"}, receives)
+	})
+	t.Run("the peer that gave the rest has the heads of the tree: the tree is received from it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges})
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, fx.head(loadChanges), tree.Heads())
+		assert.Equal(t, []string{"b"}, receives)
+		assert.Equal(t, 1, fx.client.broadcasts)
+	})
+	t.Run("one peer gave a tree with two heads in a batch each: the tree is received from it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		holder := newLoadStorage(t).putTree(t, fx, 1)
+		other := newLoadStorage(t).putTree(t, fx, 1)
+		ofHolder := fx.addChange(holder, false)
+		ofOther := fx.addChange(other, false)
+		holder.Lock()
+		_, err := holder.AddRawChanges(context.Background(), objecttree.RawChangesPayload{
+			NewHeads:   []string{ofHolder.Id, ofOther.Id},
+			RawChanges: []*treechangeproto.RawTreeChangeWithId{ofOther},
+		})
+		holder.Unlock()
+		require.NoError(t, err)
+		var lastHeads []string
+		fx.serves("a", holder, loadServe{change: func(batch int, resp *response.Response) {
+			lastHeads = resp.Heads
+		}})
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{ofHolder.Id, ofOther.Id}, tree.Heads())
+		assert.Len(t, lastHeads, 1)
+		assert.Equal(t, []string{"a"}, receives)
+	})
+	t.Run("two peers gave changes the other lacks: the tree is received from no peer", func(t *testing.T) {
+		fx := newLoadFixture(t, "device", "node")
+		device := newLoadStorage(t).putTree(t, fx, 1)
+		node := newLoadStorage(t).putTree(t, fx, 1)
+		ofDevice := fx.addChange(device, false)
+		fx.addChange(device, false)
+		ofNode := fx.addChange(node, false)
+		fx.serves("device", device, loadServe{dropAfter: 2})
+		fx.serves("node", node, loadServe{})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, peer.CtxResponsiblePeers, peerId)
+		assert.ElementsMatch(t, []string{ofDevice.Id, ofNode.Id}, fx.headsOf(st))
+		assert.Equal(t, []string{"device", "node"}, fx.client.askedPeers())
+
+		fx = newLoadFixture(t, "device", "node")
+		device = newLoadStorage(t).putTree(t, fx, 1)
+		node = newLoadStorage(t).putTree(t, fx, 1)
+		fx.addChange(device, false)
+		fx.addChange(device, false)
+		fx.addChange(node, false)
+		fx.serves("device", device, loadServe{dropAfter: 2})
+		fx.serves("node", node, loadServe{})
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Len(t, tree.Heads(), 2)
+		assert.Empty(t, receives)
+		assert.Equal(t, 1, fx.client.broadcasts)
+	})
+	t.Run("two peers gave the tree and the last has its heads; one that is behind answers after: received from the last", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b", "c")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("c", loadServe{count: 1})
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, fx.head(2), tree.Heads())
+		assert.Equal(t, []string{"b"}, receives)
+		assert.Equal(t, []string{"a", "b", "c"}, fx.client.askedPeers())
+	})
+	t.Run("two peers gave changes the other lacks; one at the heads of the tree answers after: received from no peer", func(t *testing.T) {
+		fx := newLoadFixture(t, "device", "node", "c")
+		device := newLoadStorage(t).putTree(t, fx, 1)
+		node := newLoadStorage(t).putTree(t, fx, 1)
+		both := newLoadStorage(t).putTree(t, fx, 1)
+		ofDevice := fx.addChange(device, false)
+		fx.addChange(device, false)
+		ofNode := fx.addChange(node, false)
+		fx.addChange(node, false)
+		both.Lock()
+		_, err := both.AddRawChanges(context.Background(), objecttree.RawChangesPayload{
+			NewHeads:   []string{ofDevice.Id, ofNode.Id},
+			RawChanges: []*treechangeproto.RawTreeChangeWithId{ofDevice, ofNode},
+		})
+		both.Unlock()
+		require.NoError(t, err)
+		fx.serves("device", device, loadServe{dropAfter: 2})
+		fx.serves("node", node, loadServe{dropAfter: 2})
+		fx.serves("c", both, loadServe{})
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{ofDevice.Id, ofNode.Id}, tree.Heads())
+		assert.Empty(t, receives)
+		assert.Equal(t, 1, fx.client.broadcasts)
+		assert.Equal(t, []string{"device", "node", "c"}, fx.client.askedPeers())
+	})
+	t.Run("a tree stored meanwhile is received from no peer and not told to the peers", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.putTree(t, fx, loadChanges)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		tree, receives, err := fx.build(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, fx.head(loadChanges), tree.Heads())
+		assert.Empty(t, receives)
+		assert.Zero(t, fx.client.broadcasts)
+	})
+}
+
+// requireDeletedWhileStored tells that err is of a deleted tree of which that many changes
+// are stored: not the error a deleter takes for nothing to delete, and what is stored and
+// the status are as they were, for the deleter to come again.
+func requireDeletedWhileStored(t *testing.T, fx *loadFixture, err error, stored int) {
+	require.ErrorIs(t, err, errDeletedWhileStored)
+	require.NotErrorIs(t, err, spacestorage.ErrTreeStorageAlreadyDeleted)
+	st, err := fx.storage.TreeStorage(context.Background(), fx.treeId)
+	require.NoError(t, err)
+	assert.Equal(t, fx.head(stored), fx.headsOf(st))
+	var ids []string
+	require.NoError(t, st.GetAfterOrder(context.Background(), "", func(_ context.Context, change objecttree.StorageChange) (bool, error) {
+		ids = append(ids, change.Id)
+		return true, nil
+	}))
+	want := []string{fx.treeId}
+	for _, change := range fx.changes[:stored] {
+		want = append(want, change.Id)
+	}
+	assert.Equal(t, want, ids)
+	assert.Equal(t, headstorage.DeletedStatusQueued, fx.deletedStatus())
+}
+
+func TestTreeRemoteGetter_Deleted(t *testing.T) {
+	t.Run("a named peer drops and the tree is deleted after its first batch", func(t *testing.T) {
+		fx := newLoadFixture(t)
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2, change: func(batch int, resp *response.Response) {
+			if batch == 1 {
+				fx.storage.markDeleted(t, fx.treeId)
+			}
+		}})
+
+		_, _, err := fx.getter.getTree(peer.CtxWithPeerId(context.Background(), "a"))
+		requireDeletedWhileStored(t, fx, err, 2)
+	})
+	t.Run("a drop, and the tree is deleted while the next candidate is asked", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.answer("b", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		requireDeletedWhileStored(t, fx, err, 1)
+	})
+	t.Run("the deletion is done before a later candidate gives the tree: the tree, as from a first candidate", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.mark(t, fx.treeId, headstorage.DeletedStatusDeleted)
+			return spacesyncproto.ErrSpaceMissing
+		})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, headstorage.DeletedStatusDeleted, fx.deletedStatus())
+	})
+	t.Run("a child of a tree queued for deletion from a later candidate: the tree, queued too", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.asChildOfDeleted()
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, headstorage.DeletedStatusQueued, fx.deletedStatus())
+	})
+	t.Run("a child of a tree queued for deletion, a drop, then a peer that has the rest: the tree, queued too", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.asChildOfDeleted()
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, headstorage.DeletedStatusQueued, fx.deletedStatus())
+	})
+	t.Run("stored by another and deleted while every candidate lacks it", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.lacks("a", spacesyncproto.ErrSpaceMissing)
+		fx.answer("b", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.putTree(t, fx, loadChanges)
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		requireDeletedWhileStored(t, fx, err, loadChanges)
+	})
+	t.Run("deleted with nothing stored: the error of a deleted tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a")
+		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
+			fx.storage.markDeleted(t, fx.treeId)
+			return spacesyncproto.ErrSpaceMissing
+		})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, spacestorage.ErrTreeStorageAlreadyDeleted)
+	})
+}

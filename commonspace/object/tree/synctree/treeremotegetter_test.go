@@ -13,6 +13,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/peer/mock_peer"
 )
@@ -48,6 +49,14 @@ func (fx *treeRemoteGetterFixture) stop() {
 	fx.ctrl.Finish()
 }
 
+func setCollector(t *testing.T, coll *fullResponseCollector) {
+	prev := createCollector
+	createCollector = func(deps BuildDeps) *fullResponseCollector {
+		return coll
+	}
+	t.Cleanup(func() { createCollector = prev })
+}
+
 func TestTreeRemoteGetter(t *testing.T) {
 	ctx := context.Background()
 	peerId := "peerId"
@@ -58,18 +67,20 @@ func TestTreeRemoteGetter(t *testing.T) {
 		defer fx.stop()
 		mockPeer := mock_peer.NewMockPeer(fx.ctrl)
 		coll := newFullResponseCollector(BuildDeps{})
-		createCollector = func(deps BuildDeps) *fullResponseCollector {
-			return coll
-		}
+		setCollector(t, coll)
 		tCtx := peer.CtxWithPeerId(ctx, "*")
 		mockPeer.EXPECT().Id().AnyTimes().Return(peerId)
 		fx.peerGetterMock.EXPECT().GetResponsiblePeers(tCtx).Return([]peer.Peer{mockPeer}, nil)
 		fx.syncClientMock.EXPECT().CreateNewTreeRequest("peerId", "treeId").Return(treeRequest)
-		fx.syncClientMock.EXPECT().SendTreeRequest(tCtx, treeRequest, coll).Return(nil)
-		retColl, pId, err := fx.treeGetter.treeRequestLoop(tCtx)
+		fx.syncClientMock.EXPECT().SendTreeRequest(gomock.Any(), treeRequest, gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ syncdeps.Request, collector syncdeps.ResponseCollector) error {
+				require.Same(t, coll, collector)
+				return nil
+			})
+		retColl, final, err := fx.treeGetter.treeRequestLoop(tCtx)
 		require.NoError(t, err)
-		require.Equal(t, "peerId", pId)
-		require.Equal(t, coll, retColl)
+		require.False(t, final)
+		require.Same(t, coll, retColl)
 	})
 
 	t.Run("request fails", func(t *testing.T) {
@@ -77,33 +88,25 @@ func TestTreeRemoteGetter(t *testing.T) {
 		defer fx.stop()
 		mockPeer := mock_peer.NewMockPeer(fx.ctrl)
 		coll := newFullResponseCollector(BuildDeps{})
-		createCollector = func(deps BuildDeps) *fullResponseCollector {
-			return coll
-		}
+		setCollector(t, coll)
 		tCtx := peer.CtxWithPeerId(ctx, "*")
 		mockPeer.EXPECT().Id().AnyTimes().Return(peerId)
 		fx.peerGetterMock.EXPECT().GetResponsiblePeers(tCtx).Return([]peer.Peer{mockPeer}, nil)
 		fx.syncClientMock.EXPECT().CreateNewTreeRequest("peerId", "treeId").Return(treeRequest)
-		fx.syncClientMock.EXPECT().SendTreeRequest(tCtx, treeRequest, coll).Return(fmt.Errorf("error"))
-		_, _, err := fx.treeGetter.treeRequestLoop(tCtx)
+		fx.syncClientMock.EXPECT().SendTreeRequest(gomock.Any(), treeRequest, gomock.Any()).Return(fmt.Errorf("error"))
+		_, final, err := fx.treeGetter.treeRequestLoop(tCtx)
 		require.Error(t, err)
+		require.False(t, final)
 	})
 
 	t.Run("no responsible peers", func(t *testing.T) {
 		fx := newTreeRemoteGetterFixture(t)
 		defer fx.stop()
-		mockPeer := mock_peer.NewMockPeer(fx.ctrl)
-		coll := newFullResponseCollector(BuildDeps{})
-		createCollector = func(deps BuildDeps) *fullResponseCollector {
-			return coll
-		}
 		tCtx := peer.CtxWithPeerId(ctx, "*")
-		mockPeer.EXPECT().Id().AnyTimes().Return(peerId)
-		fx.peerGetterMock.EXPECT().GetResponsiblePeers(tCtx).Return([]peer.Peer{mockPeer}, nil)
-		fx.syncClientMock.EXPECT().CreateNewTreeRequest("peerId", "treeId").Return(treeRequest)
-		fx.syncClientMock.EXPECT().SendTreeRequest(tCtx, treeRequest, coll).Return(fmt.Errorf("error"))
-		_, _, err := fx.treeGetter.treeRequestLoop(tCtx)
-		require.Error(t, err)
+		fx.peerGetterMock.EXPECT().GetResponsiblePeers(tCtx).Return(nil, nil)
+		_, final, err := fx.treeGetter.treeRequestLoop(tCtx)
+		require.ErrorIs(t, err, ErrNoResponsiblePeers)
+		require.False(t, final)
 	})
 
 	t.Run("probe deps send a probe request instead of a full one", func(t *testing.T) {
@@ -111,11 +114,9 @@ func TestTreeRemoteGetter(t *testing.T) {
 		defer fx.stop()
 		fx.treeGetter.deps.Probe = true
 		coll := newFullResponseCollector(BuildDeps{})
-		createCollector = func(deps BuildDeps) *fullResponseCollector {
-			return coll
-		}
+		setCollector(t, coll)
 		tCtx := peer.CtxWithPeerId(ctx, peerId)
-		fx.syncClientMock.EXPECT().SendTreeRequest(tCtx, gomock.Any(), coll).DoAndReturn(
+		fx.syncClientMock.EXPECT().SendTreeRequest(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, rq any, _ any) error {
 				req, ok := rq.(*objectmessages.Request)
 				require.True(t, ok)
@@ -128,9 +129,8 @@ func TestTreeRemoteGetter(t *testing.T) {
 				require.True(t, fullReq.Probe)
 				return nil
 			})
-		retColl, pId, err := fx.treeGetter.treeRequestLoop(tCtx)
+		retColl, _, err := fx.treeGetter.treeRequestLoop(tCtx)
 		require.NoError(t, err)
-		require.Equal(t, peerId, pId)
-		require.Equal(t, coll, retColl)
+		require.Same(t, coll, retColl)
 	})
 }
