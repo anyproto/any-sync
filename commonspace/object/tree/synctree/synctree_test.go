@@ -176,6 +176,7 @@ func Test_BuildSyncTree(t *testing.T) {
 			refusals:   refusals{gate: gate, reads: reads, spaceId: "spaceId"},
 			spaceId:    "spaceId",
 		}, handler)
+		require.Equal(t, handler.refusals, res.(*syncTree).refusals)
 	})
 }
 
@@ -391,4 +392,87 @@ func Test_SyncTree(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expectedRes, res)
 	})
+}
+
+// gatedTree is a tree over mocks, with a push gate or without.
+type gatedTree struct {
+	tree    *syncTree
+	objTree *testObjMock
+	client  *mock_synctree.MockSyncClient
+	status  *mock_syncstatus.MockStatusUpdater
+}
+
+func Test_SyncTree_HeadsApply_PushGate(t *testing.T) {
+	const peerId, treeId, spaceId = "peerId", "id", "spaceId"
+	one, two := []string{"their"}, []string{"a", "b"}
+	ahead := []string{"their", "local"}
+	cases := []struct {
+		name       string
+		gate       bool
+		allow      bool
+		theirHeads []string
+		ourHeads   []string
+		// lacking is set when the tree is without a head of the peer
+		lacking  bool
+		allAdded bool
+	}{
+		{name: "a peer that refuses and a tree with more than its heads", gate: true, theirHeads: one, ourHeads: ahead},
+		{name: "a peer that refuses and a tree at its heads", gate: true, theirHeads: one, ourHeads: one, allAdded: true},
+		{name: "a peer that refuses and a tree at its heads in another order", gate: true, theirHeads: two, ourHeads: []string{"b", "a"}, allAdded: true},
+		{name: "a peer that refuses and a tree without a head of it", gate: true, theirHeads: one, ourHeads: []string{"local"}, lacking: true},
+		{name: "a peer that takes writes", gate: true, allow: true, theirHeads: one, ourHeads: ahead, allAdded: true},
+		{name: "a peer that takes writes and a tree without a head of it", gate: true, allow: true, theirHeads: two, ourHeads: []string{"a", "local"}, lacking: true},
+		{name: "no push gate", theirHeads: one, ourHeads: ahead, allAdded: true},
+		{name: "no push gate and a tree without a head of the peer", theirHeads: two, ourHeads: []string{"a", "local"}, lacking: true},
+	}
+	// gated returns a tree with the push gate of the case
+	gated := func(t *testing.T, gate, allow bool) gatedTree {
+		ctrl := gomock.NewController(t)
+		fx := gatedTree{
+			objTree: newTestObjMock(mock_objecttree.NewMockObjectTree(ctrl)),
+			client:  mock_synctree.NewMockSyncClient(ctrl),
+			status:  mock_syncstatus.NewMockStatusUpdater(ctrl),
+		}
+		fx.objTree.EXPECT().Id().AnyTimes().Return(treeId)
+		fx.tree = &syncTree{ObjectTree: fx.objTree, syncClient: fx.client, syncStatus: fx.status}
+		if gate {
+			pushGate := mock_syncdeps.NewMockPushGate(ctrl)
+			pushGate.EXPECT().AllowPush(peerId, spaceId).MaxTimes(1).Return(allow)
+			fx.tree.refusals = refusals{gate: pushGate, spaceId: spaceId}
+		}
+		return fx
+	}
+	for _, tc := range cases {
+		if tc.lacking {
+			continue
+		}
+		t.Run("the tree has the heads of the peer: "+tc.name, func(t *testing.T) {
+			fx := gated(t, tc.gate, tc.allow)
+			fx.objTree.EXPECT().Heads().AnyTimes().Return(tc.ourHeads)
+			fx.objTree.EXPECT().HasChanges(tc.theirHeads).AnyTimes().Return(true)
+			fx.status.EXPECT().HeadsApply(peerId, treeId, tc.ourHeads, tc.allAdded)
+
+			res, err := fx.tree.AddRawChangesFromPeer(ctx, peerId, objecttree.RawChangesPayload{NewHeads: tc.theirHeads})
+			require.NoError(t, err)
+			require.Equal(t, objecttree.Nothing, res.Mode)
+		})
+	}
+	for _, tc := range cases {
+		t.Run("the changes of the peer are added: "+tc.name, func(t *testing.T) {
+			fx := gated(t, tc.gate, tc.allow)
+			payload := objecttree.RawChangesPayload{NewHeads: tc.theirHeads}
+			fx.objTree.EXPECT().Heads().Return([]string{"prev"}).Times(2)
+			fx.objTree.EXPECT().Heads().Return(tc.ourHeads)
+			fx.objTree.EXPECT().HasChanges(tc.theirHeads).Return(false)
+			fx.objTree.EXPECT().AddRawChangesWithUpdater(gomock.Any(), payload, gomock.Any()).
+				Return(objecttree.AddResult{Heads: tc.ourHeads, Mode: objecttree.Append}, nil)
+			headUpdate := &objectmessages.HeadUpdate{}
+			fx.client.EXPECT().CreateHeadUpdate(fx.tree, peerId, gomock.Any()).Return(headUpdate, nil)
+			fx.client.EXPECT().Broadcast(gomock.Any(), headUpdate)
+			fx.status.EXPECT().HeadsApply(peerId, treeId, tc.ourHeads, tc.allAdded)
+
+			_, err := fx.tree.AddRawChangesFromPeer(ctx, peerId, payload)
+			require.NoError(t, err)
+		})
+	}
 }

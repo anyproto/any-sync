@@ -33,12 +33,17 @@ type syncHandler struct {
 
 var createResponseProducer = response.NewResponseProducer
 
+// NewSyncHandler returns a handler that refuses what the tree it is given refuses.
 func NewSyncHandler(tree SyncTree, syncClient SyncClient, spaceId string) syncdeps.ObjectSyncHandler {
-	return &syncHandler{
+	handler := &syncHandler{
 		tree:       tree,
 		syncClient: syncClient,
 		spaceId:    spaceId,
 	}
+	if st, ok := tree.(*syncTree); ok {
+		handler.refusals = st.refusals
+	}
+	return handler
 }
 
 func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncstatus.StatusUpdater, headUpdate drpc.Message) (req syncdeps.Request, err error) {
@@ -77,7 +82,8 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 		zap.Strings("ourHeads", s.tree.Heads()))
 	if len(contentUpdate.Changes) == 0 {
 		if s.hasHeads(s.tree, contentUpdate.Heads) {
-			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, true)
+			allAdded := s.refusals.hasAll(peerId, s.tree.Heads(), contentUpdate.Heads)
+			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, allAdded)
 			if s.refusals.noted(peerId) {
 				s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
 			}
@@ -293,6 +299,13 @@ type refusals struct {
 // refuses reports whether the peer would refuse the changes of this account.
 func (r refusals) refuses(peerId string) bool {
 	return r.gate != nil && !r.gate.AllowPush(peerId, r.spaceId)
+}
+
+// hasAll reports whether the peer has every change of a tree at ourHeads, which has all
+// of theirHeads. A peer that refuses has them only at the same heads: what the tree has
+// above its heads may be what it refused.
+func (r refusals) hasAll(peerId string, ourHeads, theirHeads []string) bool {
+	return !r.refuses(peerId) || slice.UnsortedEquals(ourHeads, theirHeads)
 }
 
 // noted reports whether what the tree has read from the peer is kept.
