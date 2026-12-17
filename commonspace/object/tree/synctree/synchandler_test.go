@@ -254,6 +254,92 @@ func TestSyncHandler_HeadUpdate_PushGate(t *testing.T) {
 	})
 }
 
+func TestSyncHandler_HeadUpdate_PushGate_HeadsApply(t *testing.T) {
+	const peerId, objectId, spaceId = "peerId", "objectId", "spaceId"
+	one := []string{"their"}
+	ahead := []string{"their", "local"}
+	peerCtx := peer.CtxWithPeerId(ctx, peerId)
+	cases := []struct {
+		name       string
+		gate       bool
+		allow      bool
+		theirHeads []string
+		ourHeads   []string
+		allAdded   bool
+	}{
+		{name: "a peer that refuses and a tree with more than its heads", gate: true, theirHeads: one, ourHeads: ahead},
+		{name: "a peer that refuses and a tree at its heads", gate: true, theirHeads: one, ourHeads: one, allAdded: true},
+		{name: "a peer that refuses and a tree at its heads in another order", gate: true, theirHeads: []string{"a", "b"}, ourHeads: []string{"b", "a"}, allAdded: true},
+		{name: "a peer that takes writes", gate: true, allow: true, theirHeads: one, ourHeads: ahead, allAdded: true},
+		{name: "no push gate", theirHeads: one, ourHeads: ahead, allAdded: true},
+	}
+	for _, tc := range cases {
+		t.Run("a head update without changes, the tree has its heads: "+tc.name, func(t *testing.T) {
+			fx := newSyncHandlerFixture(t)
+			defer fx.finish()
+			if tc.gate {
+				gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
+				gate.EXPECT().AllowPush(peerId, spaceId).Return(tc.allow)
+				fx.syncHandler.refusals = refusals{gate: gate, spaceId: spaceId}
+			}
+			root := &treechangeproto.RawTreeChangeWithId{RawChange: []byte("abcd"), Id: "root"}
+			marshaled, err := treechangeproto.WrapHeadUpdate(&treechangeproto.TreeHeadUpdate{Heads: tc.theirHeads}, root).MarshalVT()
+			require.NoError(t, err)
+			fx.tree.EXPECT().Heads().AnyTimes().Return(tc.ourHeads)
+			fx.tree.EXPECT().HasChanges(tc.theirHeads).AnyTimes().Return(true)
+			fx.syncStatus.EXPECT().HeadsReceive(peerId, objectId, tc.theirHeads)
+			fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, tc.theirHeads, tc.allAdded)
+
+			req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, &objectmessages.HeadUpdate{
+				Bytes: marshaled,
+				Meta:  objectmessages.ObjectMeta{PeerId: peerId, ObjectId: objectId, SpaceId: spaceId},
+			})
+			require.NoError(t, err)
+			assert.Nil(t, req)
+		})
+	}
+}
+
+func TestNewSyncHandler_Refusals(t *testing.T) {
+	const peerId, treeId, spaceId = "peerId", "id", "spaceId"
+	theirHeads := []string{"their"}
+	ahead := []string{"their", "local"}
+	root := &treechangeproto.RawTreeChangeWithId{RawChange: []byte("abcd"), Id: treeId}
+	peerCtx := peer.CtxWithPeerId(ctx, peerId)
+	for name, changes := range map[string][]*treechangeproto.RawTreeChangeWithId{
+		"without changes":           nil,
+		"with changes the tree has": {{RawChange: []byte("abcd"), Id: "their"}},
+	} {
+		t.Run("a head update "+name+" of a peer the tree refuses: the peer does not have all", func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			objTree := newTestObjMock(mock_objecttree.NewMockObjectTree(ctrl))
+			objTree.EXPECT().Id().AnyTimes().Return(treeId)
+			objTree.EXPECT().Heads().AnyTimes().Return(ahead)
+			objTree.EXPECT().HasChanges(theirHeads).AnyTimes().Return(true)
+			gate := mock_syncdeps.NewMockPushGate(ctrl)
+			gate.EXPECT().AllowPush(peerId, spaceId).AnyTimes().Return(false)
+			status := mock_syncstatus.NewMockStatusUpdater(ctrl)
+			tree := &syncTree{
+				ObjectTree: objTree,
+				syncStatus: status,
+				refusals:   refusals{gate: gate, spaceId: spaceId},
+			}
+			handler := NewSyncHandler(tree, mock_synctree.NewMockSyncClient(ctrl), spaceId)
+			marshaled, err := treechangeproto.WrapHeadUpdate(&treechangeproto.TreeHeadUpdate{Heads: theirHeads, Changes: changes}, root).MarshalVT()
+			require.NoError(t, err)
+			status.EXPECT().HeadsReceive(peerId, treeId, theirHeads)
+			status.EXPECT().HeadsApply(peerId, treeId, gomock.Any(), false)
+
+			req, err := handler.HandleHeadUpdate(peerCtx, status, &objectmessages.HeadUpdate{
+				Bytes: marshaled,
+				Meta:  objectmessages.ObjectMeta{PeerId: peerId, ObjectId: treeId, SpaceId: spaceId},
+			})
+			require.NoError(t, err)
+			assert.Nil(t, req)
+		})
+	}
+}
+
 func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 	t.Run("heads are different, we send request", func(t *testing.T) {
 		fx := newSyncHandlerFixture(t)
@@ -857,13 +943,35 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		defer fx.finish()
 		update := headUpdate(t, fx, false)
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(true)
-		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, true)
+		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, false)
 		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
 
 		req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
 		require.NoError(t, err)
 		assert.Nil(t, req)
 	})
+
+	for name, allow := range map[string]bool{"refuses": false, "allows": true} {
+		t.Run("a head update without changes: the push gate is asked once about a peer it "+name, func(t *testing.T) {
+			fx := newSyncHandlerFixture(t)
+			defer fx.finish()
+			gate := mock_syncdeps.NewMockPushGate(fx.ctrl)
+			gate.EXPECT().AllowPush(peerId, spaceId).Times(1).Return(allow)
+			reads := mock_syncdeps.NewMockPeerReads(fx.ctrl)
+			fx.syncHandler.refusals = refusals{gate: gate, reads: reads, spaceId: spaceId}
+			fx.tree.EXPECT().Heads().AnyTimes().Return(ahead)
+			fx.tree.EXPECT().Id().AnyTimes().Return(objectId)
+			update := headUpdate(t, fx, false)
+			fx.tree.EXPECT().HasChanges(rawCh.Id).Return(true)
+			fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, allow)
+			if !allow {
+				reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
+			}
+
+			_, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
+			require.NoError(t, err)
+		})
+	}
 
 	t.Run("a head update without changes: a tree at the heads of the peer is noted only while head sync waits for it", func(t *testing.T) {
 		fx, reads := noted(t, false, theirHeads)
@@ -1082,7 +1190,7 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 
 		update = headUpdate(t, fx, false)
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(true)
-		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, true)
+		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, theirHeads, false)
 		req, err = fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, update)
 		require.NoError(t, err)
 		assert.Nil(t, req)

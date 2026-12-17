@@ -14,6 +14,7 @@ import (
 
 	"github.com/anyproto/any-sync/commonspace/acl/aclclient"
 	"github.com/anyproto/any-sync/commonspace/deletionmanager"
+	"github.com/anyproto/any-sync/commonspace/internal/gateorder"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
 	"github.com/anyproto/any-sync/commonspace/object/keyvalue"
@@ -97,6 +98,8 @@ type spaceService struct {
 	metric               metric.Metric
 	app                  *app.App
 	pool                 pool.Pool
+	// pushGate is nil where every peer takes every write
+	pushGate syncdeps.PushGate
 	// pullRetryInterval paces the wait for a responsible peer in
 	// getSpaceStorageFromRemote; a field so tests can shorten it
 	pullRetryInterval time.Duration
@@ -111,6 +114,7 @@ func (s *spaceService) Init(a *app.App) (err error) {
 	s.peerManagerProvider = a.MustComponent(peermanager.CName).(peermanager.PeerManagerProvider)
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
 	s.metric, _ = a.Component(metric.CName).(metric.Metric)
+	s.pushGate, _ = a.Component(syncdeps.CNamePushGate).(syncdeps.PushGate)
 	s.app = a
 	s.pullRetryInterval = time.Second
 	return nil
@@ -342,6 +346,7 @@ func (s *spaceService) getSpaceStorageFromRemote(ctx context.Context, id string,
 			break
 		}
 	}
+	peers = gateorder.AllowedFirst(s.pushGate, id, peers, peer.Peer.Id)
 	for i, p := range peers {
 		notifyPull(deps.PullObserver, PullEvent{Kind: PullEventAttempt, SpaceId: id, PeerId: p.Id()})
 		st, err = s.spacePullWithPeer(ctx, p, id, deps)

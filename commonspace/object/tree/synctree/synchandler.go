@@ -33,12 +33,17 @@ type syncHandler struct {
 
 var createResponseProducer = response.NewResponseProducer
 
+// NewSyncHandler returns a handler that refuses what the tree it is given refuses.
 func NewSyncHandler(tree SyncTree, syncClient SyncClient, spaceId string) syncdeps.ObjectSyncHandler {
-	return &syncHandler{
+	handler := &syncHandler{
 		tree:       tree,
 		syncClient: syncClient,
 		spaceId:    spaceId,
 	}
+	if st, ok := tree.(*syncTree); ok {
+		handler.refusals = st.refusals
+	}
+	return handler
 }
 
 func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncstatus.StatusUpdater, headUpdate drpc.Message) (req syncdeps.Request, err error) {
@@ -77,8 +82,12 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 		zap.Strings("ourHeads", s.tree.Heads()))
 	if len(contentUpdate.Changes) == 0 {
 		if s.hasHeads(s.tree, contentUpdate.Heads) {
-			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, true)
-			if s.refusals.noted(peerId) {
+			// the gate is asked once: a peer that refuses has all of the tree only at the
+			// same heads, and its heads are noted where reads are kept
+			refuses := s.refusals.refuses(peerId)
+			allAdded := !refuses || slice.UnsortedEquals(s.tree.Heads(), contentUpdate.Heads)
+			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, allAdded)
+			if refuses && s.refusals.reads != nil {
 				s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
 			}
 			return nil, nil
@@ -293,6 +302,13 @@ type refusals struct {
 // refuses reports whether the peer would refuse the changes of this account.
 func (r refusals) refuses(peerId string) bool {
 	return r.gate != nil && !r.gate.AllowPush(peerId, r.spaceId)
+}
+
+// hasAll reports whether the peer has every change of a tree at ourHeads, which has all
+// of theirHeads. A peer that refuses has them only at the same heads: what the tree has
+// above its heads may be what it refused.
+func (r refusals) hasAll(peerId string, ourHeads, theirHeads []string) bool {
+	return !r.refuses(peerId) || slice.UnsortedEquals(ourHeads, theirHeads)
 }
 
 // noted reports whether what the tree has read from the peer is kept.

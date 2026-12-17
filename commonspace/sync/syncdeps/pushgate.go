@@ -13,12 +13,13 @@ const CNamePushGate = "common.sync.pushgate"
 // treesyncer.GatedSyncer a periodic head sync round compares the objects with the peer
 // only while it may have something to read. The head update of a local change goes out
 // through the PeerManager of the space, which is not asked here: it leaves out the peers
-// AllowPush refuses.
+// AllowPush refuses. A space or a tree that this side lacks is asked for from the peers
+// AllowPush allows before the others, which may lack what they refused.
 type PushGate interface {
 	app.Component
 	// AllowPush reports whether the peer would take a write of this account to the space.
-	// It is called in every sync round with the peer and for the head updates and
-	// responses of a peer, so it must be cheap.
+	// It is called in every sync round with the peer, for the head updates and responses
+	// of a peer and for every peer a space or a tree may be loaded from, so it must be cheap.
 	AllowPush(peerId, spaceId string) bool
 	// PushFailed tells of a write to the space that the peer has answered with err.
 	PushFailed(peerId, spaceId string, err error)
