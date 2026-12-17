@@ -83,6 +83,10 @@ func (r *fullResponseCollector) given(peerId string, added bool, heads []string)
 // response made no tree yet: it is the root only, or adds nothing to a held root.
 func (r *fullResponseCollector) newTree(treeId string, treeResp *response.Response) (held bool, err error) {
 	if r.held == nil {
+		// the root is checked before it is held: what is held is of this tree
+		if !isTreeRoot(treeResp.Root, treeId) {
+			return false, errBadRoot
+		}
 		payload := treestorage.TreeStorageCreatePayload{
 			RootRawChange: treeResp.Root,
 			Changes:       treeResp.Changes,
@@ -94,6 +98,9 @@ func (r *fullResponseCollector) newTree(treeId string, treeResp *response.Respon
 			return true, nil
 		}
 		return false, r.createTree(treeId, payload)
+	}
+	if treeResp.Root != nil && !isTreeRoot(treeResp.Root, treeId) {
+		return false, errBadRoot
 	}
 	if len(treeResp.Changes) == 0 {
 		return true, nil

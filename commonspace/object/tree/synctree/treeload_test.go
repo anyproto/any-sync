@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -902,6 +903,169 @@ func TestTreeRemoteGetter_MidStream(t *testing.T) {
 
 		_, _, err := fx.getter.getTree(fx.responsibleCtx())
 		requireDeletedWhileStored(t, fx, err, 1)
+	})
+}
+
+// A peer whose first change fills a response batch sends the root alone first. The root is
+// held until the next response of that peer, or the end of its stream.
+func TestTreeRemoteGetter_HeldRoot(t *testing.T) {
+	// batches reports what a peer that has all of the tree sends: the root, then a change each
+	batches := func(t *testing.T, fx *loadFixture, peerId string) *[]int {
+		var sizes []int
+		fx.has(peerId, loadServe{count: loadChanges, change: func(batch int, resp *response.Response) {
+			sizes = append(sizes, len(resp.Changes))
+		}})
+		t.Cleanup(func() {
+			if len(sizes) > 0 {
+				require.Equal(t, 1, sizes[0], "the first response is the root alone")
+			}
+		})
+		return &sizes
+	}
+	t.Run("the root alone, then the rest from the same peer: the tree, from that peer", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		sizes := batches(t, fx, "a")
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+		assert.Len(t, *sizes, loadChanges+1)
+	})
+	t.Run("the root alone, then the peer drops: nothing is stored, and the next gives the whole tree", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.has("b", loadServe{count: loadChanges, before: func() {
+			_, err := fx.storage.TreeStorage(context.Background(), fx.treeId)
+			require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+		}})
+		// what the first peer left held is not joined to the responses of the next
+		var validated [][]string
+		fx.getter.deps.ValidateObjectTree = func(payload treestorage.TreeStorageCreatePayload, storageCreator objecttree.TreeStorageCreator, aclList list.AclList) (objecttree.ObjectTree, error) {
+			var ids []string
+			for _, change := range payload.Changes {
+				ids = append(ids, change.Id)
+			}
+			validated = append(validated, ids)
+			return objecttree.ValidateRawTreeDefault(payload, storageCreator, aclList)
+		}
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{fx.treeId, fx.changes[0].Id}}, validated)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		// the next candidate is asked for the tree, not for the rest of one
+		require.Len(t, fx.client.asked, 2)
+		assert.Nil(t, fx.client.asked[1].heads)
+	})
+	t.Run("the root alone, then the peer drops, and nobody else has the tree: the error of the first", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 1})
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, errStreamDropped)
+		_, err = fx.storage.TreeStorage(context.Background(), fx.treeId)
+		require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+	})
+	t.Run("the root alone and the end of the stream: a tree of the root, from that peer", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.has("a", loadServe{count: 0})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, []string{fx.treeId}, fx.headsOf(st))
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+	})
+	t.Run("the root alone of a derived tree and the end of the stream: refused, nothing stored, nobody else asked", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.asDerived()
+		fx.has("a", loadServe{count: 0})
+		fx.has("b", loadServe{count: 0})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, objecttree.ErrDerived)
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+		_, err = fx.storage.TreeStorage(context.Background(), fx.treeId)
+		require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+	})
+	t.Run("a part that began with the root alone, then another peer gives the rest: the tree, from the other", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		// the root and the first change made the part the other peer is asked to complete
+		require.Len(t, fx.client.asked, 2)
+		assert.Equal(t, fx.head(1), fx.client.asked[1].heads)
+	})
+	t.Run("a part that began with the root alone, and nobody has the rest: the part, from the first", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		fx.has("a", loadServe{count: loadChanges, dropAfter: 2})
+		fx.lacks("b", spacesyncproto.ErrSpaceMissing)
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		assert.Equal(t, "a", peerId)
+		assert.Equal(t, fx.head(1), fx.headsOf(st))
+	})
+	t.Run("the validator refuses the root with the changes that follow it: the load ends", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		errRejected := errors.New("rejected")
+		var payloads []int
+		fx.getter.deps.ValidateObjectTree = func(payload treestorage.TreeStorageCreatePayload, storageCreator objecttree.TreeStorageCreator, aclList list.AclList) (objecttree.ObjectTree, error) {
+			payloads = append(payloads, len(payload.Changes))
+			return nil, errRejected
+		}
+		fx.has("a", loadServe{count: loadChanges})
+		fx.has("b", loadServe{count: loadChanges})
+
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.Equal(t, errRejected, err)
+		assert.Equal(t, []string{"a"}, fx.client.askedPeers())
+		// the validator is asked once, about the root with the first change
+		assert.Equal(t, []int{2}, payloads)
+	})
+	t.Run("the root alone of another tree is not held: the next candidate is asked", func(t *testing.T) {
+		fx := newLoadFixture(t, "a", "b")
+		fx.largeFirstChange()
+		other := &treechangeproto.RawTreeChangeWithId{Id: fx.root.Id, RawChange: slices.Clone(fx.root.RawChange)}
+		other.RawChange[0] ^= 1
+		var validated int
+		fx.getter.deps.ValidateObjectTree = func(payload treestorage.TreeStorageCreatePayload, storageCreator objecttree.TreeStorageCreator, aclList list.AclList) (objecttree.ObjectTree, error) {
+			validated++
+			require.Equal(t, fx.root.RawChange, payload.RootRawChange.RawChange)
+			return objecttree.ValidateRawTreeDefault(payload, storageCreator, aclList)
+		}
+		var sent int
+		fx.has("a", loadServe{count: loadChanges, change: func(batch int, resp *response.Response) {
+			sent++
+			resp.Root = other
+		}})
+		fx.has("b", loadServe{count: loadChanges})
+
+		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
+		require.NoError(t, err)
+		// the root is refused where it comes, not with the response after it
+		assert.Equal(t, 1, sent)
+		assert.Equal(t, "b", peerId)
+		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		assert.Equal(t, 1, validated)
+		assert.Nil(t, fx.client.asked[1].heads)
 	})
 }
 

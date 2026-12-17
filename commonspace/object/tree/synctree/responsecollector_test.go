@@ -190,6 +190,67 @@ func TestFullResponseCollector_CollectResponse(t *testing.T) {
 		require.NoError(t, coll.validateErr)
 	})
 
+	t.Run("no object tree: the root alone of another tree is not held", func(t *testing.T) {
+		root := testRoot(t)
+		coll := newFullResponseCollector(BuildDeps{
+			ValidateObjectTree: func(treestorage.TreeStorageCreatePayload, objecttree.TreeStorageCreator, list.AclList) (objecttree.ObjectTree, error) {
+				require.Fail(t, "the validator must not see a bad root")
+				return nil, nil
+			},
+		})
+		bad := &treechangeproto.RawTreeChangeWithId{Id: root.Id, RawChange: []byte("another")}
+
+		err := coll.CollectResponse(ctx, "peerId", root.Id, &response.Response{
+			Root:    bad,
+			Changes: []*treechangeproto.RawTreeChangeWithId{bad},
+			Heads:   []string{root.Id},
+		})
+		require.ErrorIs(t, err, errBadRoot)
+		assert.Nil(t, coll.held)
+		assert.Zero(t, coll.gave)
+	})
+	t.Run("no object tree: a held root gives nothing until it makes a tree, then the peer has given", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		root := testRoot(t)
+		objTree := mock_objecttree.NewMockObjectTree(ctrl)
+		coll := newFullResponseCollector(BuildDeps{
+			ValidateObjectTree: func(treestorage.TreeStorageCreatePayload, objecttree.TreeStorageCreator, list.AclList) (objecttree.ObjectTree, error) {
+				return objTree, nil
+			},
+		})
+		rootOnly := &response.Response{Root: root, Changes: []*treechangeproto.RawTreeChangeWithId{root}, Heads: []string{root.Id}}
+
+		require.NoError(t, coll.CollectResponse(ctx, "a", root.Id, rootOnly))
+		assert.Zero(t, coll.gave)
+		assert.Empty(t, coll.peerId)
+
+		// the stream of the peer fails: the next peer starts anew, and its end makes the tree
+		coll.resetHeld()
+		require.NoError(t, coll.CollectResponse(ctx, "b", root.Id, rootOnly))
+		require.NoError(t, coll.finish("b", root.Id))
+		assert.Equal(t, 1, coll.gave)
+		assert.Equal(t, "b", coll.holder())
+		assert.Equal(t, []string{root.Id}, coll.peerHeads)
+		assert.False(t, coll.mixed)
+	})
+	t.Run("no object tree: a response of another tree after a held root makes no tree", func(t *testing.T) {
+		root := testRoot(t)
+		coll := newFullResponseCollector(BuildDeps{
+			ValidateObjectTree: func(treestorage.TreeStorageCreatePayload, objecttree.TreeStorageCreator, list.AclList) (objecttree.ObjectTree, error) {
+				require.Fail(t, "the validator must not see a bad root")
+				return nil, nil
+			},
+		})
+		bad := &treechangeproto.RawTreeChangeWithId{Id: root.Id, RawChange: []byte("another")}
+
+		require.NoError(t, coll.CollectResponse(ctx, "peerId", root.Id, &response.Response{
+			Root: root, Changes: []*treechangeproto.RawTreeChangeWithId{root}, Heads: []string{root.Id},
+		}))
+		err := coll.CollectResponse(ctx, "peerId", root.Id, &response.Response{Root: bad, Changes: changes, Heads: heads})
+		require.ErrorIs(t, err, errBadRoot)
+		assert.Nil(t, coll.objectTree)
+	})
 	t.Run("root-only first batch held until next batch", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		objTree := mock_objecttree.NewMockObjectTree(ctrl)

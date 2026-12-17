@@ -250,6 +250,8 @@ type loadFixture struct {
 	client  *loadSyncClient
 	getter  treeRemoteGetter
 	added   byte
+	// nextSize, when set, is the size of the data of the next change made
+	nextSize int
 }
 
 func newLoadFixture(t *testing.T, peerIds ...string) *loadFixture {
@@ -338,7 +340,11 @@ func (fx *loadFixture) addChange(tree objecttree.ObjectTree, isSnapshot bool) *t
 	defer tree.Unlock()
 	// the same data on the same heads would be the same change
 	fx.added++
-	data := make([]byte, loadChangeSize)
+	size := loadChangeSize
+	if fx.nextSize != 0 {
+		size, fx.nextSize = fx.nextSize, 0
+	}
+	data := make([]byte, size)
 	data[0] = fx.added
 	res, err := tree.AddContent(context.Background(), objecttree.SignableChangeContent{
 		Data:       data,
@@ -349,6 +355,24 @@ func (fx *loadFixture) addChange(tree objecttree.ObjectTree, isSnapshot bool) *t
 	require.NoError(fx.t, err)
 	require.Len(fx.t, res.Added, 1)
 	return res.RawChanges()[0]
+}
+
+// largeFirstChange gives the tree a chain whose first change fills a response batch: a
+// peer sends the root alone in its first response.
+func (fx *loadFixture) largeFirstChange() {
+	fx.nextSize = batchSize
+	fx.makeChanges(-1)
+}
+
+// asDerived makes the tree of the fixture a derived one; it has no changes.
+func (fx *loadFixture) asDerived() {
+	root, err := objecttree.DeriveObjectTreeRoot(objecttree.ObjectTreeDerivePayload{
+		ChangeType: "type",
+		SpaceId:    loadSpaceId,
+	}, fx.acl)
+	require.NoError(fx.t, err)
+	fx.root, fx.treeId, fx.getter.treeId = root, root.Id, root.Id
+	fx.changes = nil
 }
 
 func (fx *loadFixture) responsibleCtx() context.Context {
