@@ -16,6 +16,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/updatelistener"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treestorage"
+	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
@@ -90,6 +91,8 @@ type BuildDeps struct {
 	PushGate syncdeps.PushGate
 	// PeerReads is nil where nobody asks what was read from a peer that refuses
 	PeerReads syncdeps.PeerReads
+	// RemoteLoads is told while the load of a tree asks peers; nil where nobody asks
+	RemoteLoads *spacestate.RemoteLoads
 	// Probe makes the remote fetch request the tree's root and current
 	// heads only (no change bodies). The response never yields a usable
 	// tree by itself, so Probe callers must supply a ValidateObjectTree

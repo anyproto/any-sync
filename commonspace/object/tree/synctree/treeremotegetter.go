@@ -19,6 +19,8 @@ var (
 	ErrNoResponsiblePeers = errors.New("no responsible peers")
 
 	errDeletedWhileStored = errors.New("tree is deleted and a part of it is stored")
+	// errNotStored is what storedTree is told to return for a tree that is not stored
+	errNotStored = errors.New("tree is not stored")
 )
 
 type treeGetter interface {
@@ -165,13 +167,30 @@ func (t treeRemoteGetter) getTree(ctx context.Context) (treeStorage objecttree.S
 	if err = t.checkNotDeleted(ctx); err != nil {
 		return nil, "", err
 	}
-	// a load with no peer in its context asks nobody: the storage was just read, and
-	// the tree is unknown
+	// a load with no peer in its context asks nobody: it is not marked, the storage was just
+	// read, and the tree is unknown
 	if _, err = peer.CtxPeerId(ctx); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, "", ctxErr
 		}
 		return nil, "", treestorage.ErrUnknownTreeId
+	}
+	// a peer asked here may ask this side for the same tree: its request must not wait
+	// for this load. The mark starts before the peers are looked for, which may wait,
+	// and ends before the tree is built.
+	defer t.deps.RemoteLoads.Begin(t.treeId)()
+	// a request that found the tree stored and not marked waits for this load: another
+	// writer stored the tree after the lookup above and before the mark. The request
+	// reads the storage before the mark, so this lookup, after the mark, finds that tree
+	// and the load asks nobody.
+	// Deletion is read again with it: a deletion that ended since the check above left
+	// nothing stored, and peers are not asked for a deleted tree.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, "", ctxErr
+	}
+	treeStorage, peerId, err = t.storedTree(ctx, errNotStored)
+	if !errors.Is(err, errNotStored) {
+		return
 	}
 
 	collector, final, err := t.treeRequestLoop(ctx)
@@ -213,7 +232,7 @@ func (t treeRemoteGetter) checkNotDeleted(ctx context.Context) error {
 	}
 }
 
-// storedTree returns the tree that was stored while the peers were asked. There is no
+// storedTree returns the tree that another writer stored during the load. There is no
 // peer to return with it: it comes from this side. When the storage has no such tree the
 // error is loadErr.
 func (t treeRemoteGetter) storedTree(ctx context.Context, loadErr error) (treeStorage objecttree.Storage, peerId string, err error) {

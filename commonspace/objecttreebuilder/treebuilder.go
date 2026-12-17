@@ -79,14 +79,15 @@ type treeBuilder struct {
 	// peerReads is nil where nobody asks what was read from a peer that refuses
 	peerReads syncdeps.PeerReads
 
-	log       logger.CtxLogger
-	builder   objecttree.BuildObjectTreeFunc
-	treeStats *synctree.TreeStatsCollector
-	debugStat debugstat.StatService
-	spaceId   string
-	aclList   list.AclList
-	treesUsed *atomic.Int32
-	isClosed  *atomic.Bool
+	log         logger.CtxLogger
+	builder     objecttree.BuildObjectTreeFunc
+	treeStats   *synctree.TreeStatsCollector
+	debugStat   debugstat.StatService
+	spaceId     string
+	aclList     list.AclList
+	treesUsed   *atomic.Int32
+	remoteLoads *spacestate.RemoteLoads
+	isClosed    *atomic.Bool
 }
 
 func (t *treeBuilder) ProvideStat() any {
@@ -125,6 +126,7 @@ func (t *treeBuilder) Init(a *app.App) (err error) {
 	t.spaceId = state.SpaceId
 	t.isClosed = state.SpaceIsClosed
 	t.treesUsed = state.TreesUsed
+	t.remoteLoads = state.RemoteLoads
 	t.builder = state.TreeBuilderFunc
 	t.aclList = a.MustComponent(syncacl.CName).(syncacl.SyncAcl)
 	t.spaceStorage = a.MustComponent(spacestorage.CName).(spacestorage.SpaceStorage)
@@ -169,6 +171,7 @@ func (t *treeBuilder) BuildTree(ctx context.Context, id string, opts BuildTreeOp
 		StatsCollector:     t.treeStats,
 		PushGate:           t.pushGate,
 		PeerReads:          t.peerReads,
+		RemoteLoads:        t.remoteLoads,
 		Probe:              opts.Probe,
 	}
 	t.treesUsed.Add(1)

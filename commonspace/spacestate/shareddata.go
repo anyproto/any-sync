@@ -14,6 +14,8 @@ type SpaceState struct {
 	SpaceIsClosed   *atomic.Bool
 	TreesUsed       *atomic.Int32
 	TreeBuilderFunc objecttree.BuildObjectTreeFunc
+	// RemoteLoads is nil where no request of a peer is answered while a tree loads
+	RemoteLoads *RemoteLoads
 }
 
 func (s *SpaceState) Init(a *app.App) (err error) {

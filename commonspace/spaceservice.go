@@ -220,6 +220,7 @@ func (s *spaceService) NewSpace(ctx context.Context, id string, deps Deps) (Spac
 		SpaceId:       st.Id(),
 		SpaceIsClosed: spaceIsClosed,
 		TreesUsed:     &atomic.Int32{},
+		RemoteLoads:   spacestate.NewRemoteLoads(),
 	}
 	if s.config.KeepTreeDataInMemory {
 		state.TreeBuilderFunc = objecttree.BuildObjectTree
