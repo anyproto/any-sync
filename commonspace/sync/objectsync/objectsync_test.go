@@ -21,6 +21,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	"github.com/anyproto/any-sync/commonspace/object/treesyncer"
+	"github.com/anyproto/any-sync/commonspace/objectmanager"
 	"github.com/anyproto/any-sync/commonspace/objectmanager/mock_objectmanager"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
@@ -186,7 +187,7 @@ func TestObjectSync_HandleStreamRequest(t *testing.T) {
 		}
 		byteReq := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", payload)
 		expectedReq := synctree.NewRequest("peerId", "spaceId", "objectId", nil, nil, nil)
-		fx.objectManager.EXPECT().GetObject(context.Background(), "objectId").Return(nil, fmt.Errorf("no object"))
+		fx.objectManager.EXPECT().GetStoredObject(context.Background(), "objectId").Return(nil, fmt.Errorf("no object"))
 		r, err := fx.objectSync.HandleStreamRequest(ctx, byteReq, nil, sendResponse)
 		require.Equal(t, treechangeproto.ErrGetTree, err)
 		require.Equal(t, expectedReq, r)
@@ -208,12 +209,41 @@ func TestObjectSync_HandleStreamRequest(t *testing.T) {
 		}
 		byteReq := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", payload)
 		objHandler := mock_syncdeps.NewMockObjectSyncHandler(fx.ctrl)
-		fx.objectManager.EXPECT().GetObject(context.Background(), "objectId").Return(syncGetter{objHandler}, nil)
+		fx.objectManager.EXPECT().GetStoredObject(context.Background(), "objectId").Return(syncGetter{objHandler}, nil)
 		objHandler.EXPECT().HandleStreamRequest(ctx, byteReq, nil, gomock.Any()).Return(nil, nil)
 		r, err := fx.objectSync.HandleStreamRequest(ctx, byteReq, nil, sendResponse)
 		require.NoError(t, err)
 		require.Nil(t, r)
 	})
+	for name, lookupErr := range map[string]error{
+		"not stored":         objectmanager.ErrObjectNotStored,
+		"loading from peers": objectmanager.ErrObjectLoading,
+	} {
+		t.Run("handle stream request, object "+name+", requester has heads: missing and asked back", func(t *testing.T) {
+			fx := newFixture(t)
+			defer fx.close(t)
+			treeSyncMsg := treechangeproto.WrapFullRequest(&treechangeproto.TreeFullSyncRequest{Heads: []string{"headId"}}, &treechangeproto.RawTreeChangeWithId{Id: "objectId"})
+			payload, err := treeSyncMsg.MarshalVT()
+			require.NoError(t, err)
+			byteReq := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", payload)
+			fx.objectManager.EXPECT().GetStoredObject(context.Background(), "objectId").Return(nil, lookupErr)
+			r, err := fx.objectSync.HandleStreamRequest(ctx, byteReq, nil, func(proto.Message) error { return nil })
+			require.Equal(t, treechangeproto.ErrGetTree, err)
+			require.Equal(t, synctree.NewRequest("peerId", "spaceId", "objectId", nil, nil, nil), r)
+		})
+		t.Run("handle stream request, object "+name+", requester has nothing: missing", func(t *testing.T) {
+			fx := newFixture(t)
+			defer fx.close(t)
+			treeSyncMsg := treechangeproto.WrapFullRequest(&treechangeproto.TreeFullSyncRequest{}, nil)
+			payload, err := treeSyncMsg.MarshalVT()
+			require.NoError(t, err)
+			byteReq := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", payload)
+			fx.objectManager.EXPECT().GetStoredObject(context.Background(), "objectId").Return(nil, lookupErr)
+			r, err := fx.objectSync.HandleStreamRequest(ctx, byteReq, nil, func(proto.Message) error { return nil })
+			require.Equal(t, treechangeproto.ErrGetTree, err)
+			require.Nil(t, r)
+		})
+	}
 }
 
 func TestObjectSync_ApplyRequest(t *testing.T) {
