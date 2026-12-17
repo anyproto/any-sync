@@ -229,6 +229,8 @@ type spaceProcess struct {
 	manager        *testTreeManager
 	periodicCall   periodicsync.PeriodicSync
 	onlyCreate     bool
+	// quiet keeps the process out of the app: nothing writes to the space
+	quiet bool
 }
 
 func newSpaceProcess(spaceId string, onlyCreate bool) *spaceProcess {

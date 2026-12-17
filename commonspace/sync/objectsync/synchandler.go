@@ -110,9 +110,11 @@ func (o *objectSync) shouldPull(ctx context.Context, update *objectmessages.Head
 }
 
 func (o *objectSync) HandleStreamRequest(ctx context.Context, rq syncdeps.Request, updater syncdeps.QueueSizeUpdater, sendResponse func(resp proto.Message) error) (syncdeps.Request, error) {
-	obj, err := o.manager.GetObject(context.Background(), rq.ObjectId())
+	// the peer waits for the answer and its own load may wait for this side: a tree that
+	// is not here, or is being loaded from peers, is answered as missing at once
+	obj, err := o.manager.GetStoredObject(context.Background(), rq.ObjectId())
 	if err != nil {
-		log.Debug("handle stream request no object", zap.String("spaceId", o.spaceId), zap.String("peerId", rq.PeerId()), zap.String("objectId", rq.ObjectId()))
+		log.Debug("handle stream request no object", zap.String("spaceId", o.spaceId), zap.String("peerId", rq.PeerId()), zap.String("objectId", rq.ObjectId()), zap.Error(err))
 		req, ok := rq.(*objectmessages.Request)
 		if !ok {
 			return nil, treechangeproto.ErrGetTree

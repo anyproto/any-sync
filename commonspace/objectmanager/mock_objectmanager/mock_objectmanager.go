@@ -99,6 +99,21 @@ func (mr *MockObjectManagerMockRecorder) GetObject(ctx, objectId any) *gomock.Ca
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetObject", reflect.TypeOf((*MockObjectManager)(nil).GetObject), ctx, objectId)
 }
 
+// GetStoredObject mocks base method.
+func (m *MockObjectManager) GetStoredObject(ctx context.Context, objectId string) (syncobjectgetter.SyncObject, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetStoredObject", ctx, objectId)
+	ret0, _ := ret[0].(syncobjectgetter.SyncObject)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetStoredObject indicates an expected call of GetStoredObject.
+func (mr *MockObjectManagerMockRecorder) GetStoredObject(ctx, objectId any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetStoredObject", reflect.TypeOf((*MockObjectManager)(nil).GetStoredObject), ctx, objectId)
+}
+
 // GetTree mocks base method.
 func (m *MockObjectManager) GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error) {
 	m.ctrl.T.Helper()

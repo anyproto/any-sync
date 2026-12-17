@@ -287,6 +287,12 @@ type testTreeManager struct {
 	treesToPut  map[string]treestorage.TreeStorageCreatePayload
 	wait        bool
 	waitLoad    chan struct{}
+	// loadStarted, when set, is told that a load waits for waitLoad
+	loadStarted chan struct{}
+	// spaceLoad, when set, holds GetTree until it is closed: an app that loads its space
+	spaceLoad chan struct{}
+	// spaceLoadHeld, when set, is told that a GetTree waits for spaceLoad
+	spaceLoadHeld chan struct{}
 }
 
 func (t *testTreeManager) ValidateAndPutTree(ctx context.Context, spaceId string, payload treestorage.TreeStorageCreatePayload) error {
@@ -324,8 +330,21 @@ func (t *testTreeManager) Init(a *app.App) (err error) {
 		if err != nil {
 			return nil, err
 		}
-		if t.wait {
-			<-t.waitLoad
+		t.mx.Lock()
+		wait, loadStarted, waitLoad := t.wait, t.loadStarted, t.waitLoad
+		t.mx.Unlock()
+		if wait {
+			if loadStarted != nil {
+				select {
+				case loadStarted <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-waitLoad:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		t.mx.Lock()
 		if tr, ok := t.treesToPut[id]; ok {
@@ -356,6 +375,22 @@ func (t *testTreeManager) Close(ctx context.Context) (err error) {
 }
 
 func (t *testTreeManager) GetTree(ctx context.Context, spaceId, treeId string) (objecttree.ObjectTree, error) {
+	t.mx.Lock()
+	spaceLoad, spaceLoadHeld := t.spaceLoad, t.spaceLoadHeld
+	t.mx.Unlock()
+	if spaceLoad != nil {
+		if spaceLoadHeld != nil {
+			select {
+			case spaceLoadHeld <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-spaceLoad:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	val, err := t.cache.Get(ctx, treeId)
 	if err != nil {
 		return nil, err
@@ -368,20 +403,23 @@ func (t *testTreeManager) CreateTree(ctx context.Context, spaceId string) (objec
 	if err != nil {
 		return nil, err
 	}
-	rnd := []byte(fmt.Sprint(rand.Uint32()))
-	payload := objecttree.ObjectTreeCreatePayload{
-		PrivKey:     t.accService.Account().SignKey,
-		ChangeType:  "change",
-		SpaceId:     spaceId,
-		IsEncrypted: true,
-		Seed:        rnd,
-		Timestamp:   time.Now().UnixNano(),
-	}
-	createPayload, err := sp.TreeBuilder().CreateTree(ctx, payload)
+	createPayload, err := t.createPayload(ctx, sp)
 	if err != nil {
 		return nil, err
 	}
 	return t.PutTree(ctx, createPayload)
+}
+
+// createPayload returns the payload of a new tree of the space and stores nothing.
+func (t *testTreeManager) createPayload(ctx context.Context, sp Space) (treestorage.TreeStorageCreatePayload, error) {
+	return sp.TreeBuilder().CreateTree(ctx, objecttree.ObjectTreeCreatePayload{
+		PrivKey:     t.accService.Account().SignKey,
+		ChangeType:  "change",
+		SpaceId:     sp.Id(),
+		IsEncrypted: true,
+		Seed:        []byte(fmt.Sprint(rand.Uint32())),
+		Timestamp:   time.Now().UnixNano(),
+	})
 }
 
 func (t *testTreeManager) PutTree(ctx context.Context, payload treestorage.TreeStorageCreatePayload) (objecttree.ObjectTree, error) {
@@ -623,7 +661,10 @@ func Test(t *testing.T) {
 	defer fx.app.Close(context.Background())
 }
 
-func newPeerFixture(t *testing.T, spaceId string, onlyCreate bool, keys *accountdata.AccountKeys, peerPool *synctest.PeerGlobalPool, provider *spaceStorageProvider) *spaceFixture {
+// newPeerFixture returns the fixture of a peer of the space of the process. A quiet process
+// (process.quiet) is not registered, which leaves the space with no writer.
+func newPeerFixture(t *testing.T, process *spaceProcess, keys *accountdata.AccountKeys, peerPool *synctest.PeerGlobalPool, provider *spaceStorageProvider) *spaceFixture {
+	spaceId := process.spaceId
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	fx := &spaceFixture{
 		ctx:                  ctx,
@@ -638,7 +679,7 @@ func newPeerFixture(t *testing.T, spaceId string, onlyCreate bool, keys *account
 		treeManager:          newMockTreeManager(spaceId),
 		pool:                 &mockPool{},
 		spaceService:         New(),
-		process:              newSpaceProcess(spaceId, onlyCreate),
+		process:              process,
 	}
 	fx.app.Register(fx.account).
 		Register(syncqueues.New()).
@@ -657,8 +698,10 @@ func newPeerFixture(t *testing.T, spaceId string, onlyCreate bool, keys *account
 		Register(fx.peerManagerProvider).
 		Register(fx.treeManager).
 		Register(fx.spaceService).
-		Register(NewRpcServer()).
-		Register(fx.process)
+		Register(NewRpcServer())
+	if !process.quiet {
+		fx.app.Register(fx.process)
+	}
 	err := fx.app.Start(ctx)
 	if err != nil {
 		fx.cancelFunc()
@@ -678,6 +721,15 @@ func (m *multiPeerFixture) Close() {
 }
 
 func newMultiPeerFixture(t *testing.T, peerNum int, onlyCreate bool) *multiPeerFixture {
+	return newMultiPeerFixtureWith(t, peerNum, onlyCreate, false)
+}
+
+// newQuietMultiPeerFixture returns peers of one space that nothing writes to.
+func newQuietMultiPeerFixture(t *testing.T, peerNum int) *multiPeerFixture {
+	return newMultiPeerFixtureWith(t, peerNum, false, true)
+}
+
+func newMultiPeerFixtureWith(t *testing.T, peerNum int, onlyCreate, quiet bool) *multiPeerFixture {
 	keys, err := accountdata.NewRandom()
 	require.NoError(t, err)
 	masterKey, _, err := crypto.GenerateRandomEd25519KeyPair()
@@ -747,7 +799,9 @@ func newMultiPeerFixture(t *testing.T, peerNum int, onlyCreate bool) *multiPeerF
 	peerPool.MakePeers()
 	var peerFixtures []*spaceFixture
 	for i := 0; i < peerNum; i++ {
-		fx := newPeerFixture(t, createSpace.SpaceHeaderWithId.Id, onlyCreate, allKeys[i], peerPool, providers[i])
+		process := newSpaceProcess(createSpace.SpaceHeaderWithId.Id, onlyCreate)
+		process.quiet = quiet
+		fx := newPeerFixture(t, process, allKeys[i], peerPool, providers[i])
 		peerFixtures = append(peerFixtures, fx)
 	}
 	return &multiPeerFixture{peerFixtures: peerFixtures}
