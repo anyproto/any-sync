@@ -92,11 +92,17 @@ type Client interface {
 	// of its nodes. Reads and exchanges between devices never depend on it.
 	CanWrite(perm authproto.Permission, spaceId string) bool
 	// Refused reports whether the coordinator enforces grants and the current receipt
-	// could not cover this write even at the last second of its life. A nil receipt
-	// covers nothing. Lapsed receipts and node denials are not refusals: where CanWrite
-	// is false and Refused is too, the write waits for a renewal or for the node. Like
-	// Enforced of State it is the last word of the coordinator, which the Store keeps
-	// between runs.
+	// could not cover this write: a receipt that runs is judged now, one that has ended
+	// at its last second. A nil receipt covers nothing. Lapsed receipts and node denials
+	// are not refusals: where CanWrite is false and Refused is too, the write is not
+	// worth sending and the account is not to be locked. The answer is for this
+	// permission in this space: one for an empty space id is not one for the account.
+	// It may differ at every call of an Observe callback, also when State repeats:
+	// callers ask again for each permission and space then. It is the last word of the
+	// coordinator, which the Store keeps between runs: a saved receipt that can't be
+	// read is no refusal. After a start the saved receipt is judged by the clock of the
+	// device until the coordinator answers: a clock far off can misjudge a grant that
+	// ends inside its receipt.
 	Refused(perm authproto.Permission, spaceId string) bool
 	// State returns what the client knows now.
 	State() State
@@ -162,6 +168,9 @@ type snapshot struct {
 	gen      uint64
 	enforced bool
 	fetched  bool
+	// unread tells that the Store holds a receipt the client could not read: what the
+	// coordinator last gave is not known until it answers
+	unread bool
 }
 
 func (s *snapshot) state() (st State) {
@@ -295,6 +304,7 @@ func (c *client) load(ctx context.Context) {
 		// the clock offset of a saved receipt is not known: it is judged by the local clock
 		if snap.receipt, err = c.read(saved.Receipt, time.Time{}); err != nil {
 			log.Warn("the saved sync receipt is not usable", zap.Error(err))
+			snap.unread = true
 		}
 	}
 	if snap.receipt != nil {
@@ -350,7 +360,7 @@ func (c *client) CanWrite(perm authproto.Permission, spaceId string) bool {
 
 func (c *client) Refused(perm authproto.Permission, spaceId string) bool {
 	snap := c.snap.Load()
-	if snap == nil || !snap.enforced {
+	if snap == nil || !snap.enforced || snap.unread {
 		return false
 	}
 	return snap.receipt == nil || !snap.receipt.couldCover(write{spaceId: spaceId, perm: perm}, c.now())
