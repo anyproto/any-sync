@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	anystore "github.com/anyproto/any-store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -67,16 +68,40 @@ func TestDeletionState_Add(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.stop()
 		id := "newId"
+		called := false
+		fx.delState.AddObserver(func(ids []string) {
+			called = true
+		})
 		fx.delState.queued[id] = struct{}{}
 		fx.delState.Add(map[string]struct{}{id: {}})
+		assert.False(t, called)
 	})
 
 	t.Run("add existing deleted", func(t *testing.T) {
 		fx := newFixture(t)
 		defer fx.stop()
 		id := "newId"
+		called := false
+		fx.delState.AddObserver(func(ids []string) {
+			called = true
+		})
 		fx.delState.deleted[id] = struct{}{}
 		fx.delState.Add(map[string]struct{}{id: {}})
+		assert.False(t, called)
+	})
+
+	t.Run("add update status error", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.stop()
+		id := "newId"
+		called := false
+		fx.delState.AddObserver(func(ids []string) {
+			called = true
+		})
+		fx.headStorage.EXPECT().UpdateEntry(gomock.Any(), gomock.Any()).Return(fmt.Errorf("db error"))
+		fx.delState.Add(map[string]struct{}{id: {}})
+		assert.False(t, fx.delState.Exists(id))
+		assert.False(t, called)
 	})
 }
 

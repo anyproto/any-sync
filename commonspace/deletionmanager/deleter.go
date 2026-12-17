@@ -69,6 +69,19 @@ func (d *deleter) deleteBoundChildren(ctx context.Context, spaceId, parentId str
 		d.log.Error("failed to get bound children", zap.String("parentId", parentId), zap.Error(err))
 		return
 	}
+	var toQueue map[string]struct{}
+	for _, child := range children {
+		if child.DeletedStatus >= headstorage.DeletedStatusDeleted || d.state.Exists(child.Id) {
+			continue
+		}
+		if toQueue == nil {
+			toQueue = make(map[string]struct{}, len(children))
+		}
+		toQueue[child.Id] = struct{}{}
+	}
+	if len(toQueue) > 0 {
+		d.state.Add(toQueue)
+	}
 	for _, child := range children {
 		if ctx.Err() != nil {
 			return
@@ -77,6 +90,10 @@ func (d *deleter) deleteBoundChildren(ctx context.Context, spaceId, parentId str
 			continue
 		}
 		childLog := d.log.With(zap.String("treeId", child.Id), zap.String("parentId", parentId))
+		if !d.state.Exists(child.Id) {
+			childLog.Error("failed to queue bound child for deletion")
+			continue
+		}
 		shouldDelete, err := d.tryMarkDeleted(ctx, spaceId, child.Id)
 		if !shouldDelete {
 			if err != nil {
