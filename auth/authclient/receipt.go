@@ -113,10 +113,25 @@ func (r *receipt) nextEnd(local time.Time) (at time.Time) {
 // A grant with a permission or a scope this version does not know could: the node decides.
 // A grant for single spaces does not cover a write without a space.
 func (r *receipt) mayCover(w write, local time.Time) bool {
+	return r.mayCoverAt(w, r.clock(local))
+}
+
+// couldCover reports whether a grant of the receipt could cover the write at the local
+// time, or at the last second of the receipt once it has ended: a receipt that was not
+// renewed says what it said while it ran.
+func (r *receipt) couldCover(w write, local time.Time) bool {
+	// a receipt that ends at zero has no last second
+	if r.validUntil == 0 {
+		return false
+	}
+	return r.mayCoverAt(w, min(r.clock(local), r.validUntil-1))
+}
+
+// mayCoverAt is mayCover at the coordinator's time now.
+func (r *receipt) mayCoverAt(w write, now uint64) bool {
 	if w.perm == authproto.Permission_PermUnspecified {
 		return false
 	}
-	now := r.clock(local)
 	for _, g := range r.grants {
 		if !r.live(g, now) || !permMayMatch(g.GetPerms(), w.perm) {
 			continue

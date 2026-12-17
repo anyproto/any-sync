@@ -91,6 +91,13 @@ type Client interface {
 	// The refusal of one node counts for the network: the write is worth sending to none
 	// of its nodes. Reads and exchanges between devices never depend on it.
 	CanWrite(perm authproto.Permission, spaceId string) bool
+	// Refused reports whether the coordinator enforces grants and the current receipt
+	// could not cover this write even at the last second of its life. A nil receipt
+	// covers nothing. Lapsed receipts and node denials are not refusals: where CanWrite
+	// is false and Refused is too, the write waits for a renewal or for the node. Like
+	// Enforced of State it is the last word of the coordinator, which the Store keeps
+	// between runs.
+	Refused(perm authproto.Permission, spaceId string) bool
 	// State returns what the client knows now.
 	State() State
 	// Refresh fetches a receipt now, whatever the schedule says. The app calls it when
@@ -107,9 +114,9 @@ type Client interface {
 	// auth.IsGrantDenied knows or by a notice on the sync stream. The client asks the
 	// node, which also presents the receipt again, and CanWrite turns false if it confirms.
 	WriteDenied(peerId string, perm authproto.Permission, spaceId string)
-	// Observe calls fn after every change of what State and CanWrite return, the end of
-	// a grant included, until cancel is called. fn runs on the worker of the client
-	// and must not block. A call on its way when cancel is called may come after
+	// Observe calls fn after every change of what State, CanWrite and Refused return,
+	// the end of a grant included, until cancel is called. fn runs on the worker of the
+	// client and must not block. A call on its way when cancel is called may come after
 	// cancel has returned.
 	Observe(fn func(State)) (cancel func())
 	peer.HeaderProvider
@@ -339,6 +346,14 @@ func (c *client) CanWrite(perm authproto.Permission, spaceId string) bool {
 		return true
 	}
 	return snap.receipt != nil && snap.receipt.mayCover(w, c.now())
+}
+
+func (c *client) Refused(perm authproto.Permission, spaceId string) bool {
+	snap := c.snap.Load()
+	if snap == nil || !snap.enforced {
+		return false
+	}
+	return snap.receipt == nil || !snap.receipt.couldCover(write{spaceId: spaceId, perm: perm}, c.now())
 }
 
 func (c *client) State() State {
