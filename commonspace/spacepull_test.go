@@ -2,6 +2,8 @@ package commonspace
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -9,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/config"
@@ -21,6 +24,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/spacepayloads"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
@@ -32,8 +36,8 @@ import (
 )
 
 func TestSpaceService_SpacePull(t *testing.T) {
-	var makeClientServer = func(t *testing.T) (fxC, fxS *spacePullFixture, peerId string) {
-		fxC = newSpacePullFixture(t)
+	var makeClientServer = func(t *testing.T, clientComponents ...app.Component) (fxC, fxS *spacePullFixture, peerId string) {
+		fxC = newSpacePullFixture(t, clientComponents...)
 		fxS = newSpacePullFixture(t)
 		peerId = "peer"
 		mcS, mcC := rpctest.MultiConnPair(peerId, peerId+"client")
@@ -186,6 +190,85 @@ func TestSpaceService_SpacePull(t *testing.T) {
 		require.NoError(t, events[4].err)
 	})
 
+	// pull tells the attempts of a pull of the space from the peers
+	var pull = func(t *testing.T, fxC *spacePullFixture, spaceId string, peers ...peer.Peer) (attempted []string, err error) {
+		obs := &pullEventRecorder{}
+		fxC.managerProvider.peers = peers
+		_, err = fxC.spaceService.NewSpace(ctx, spaceId, Deps{
+			SyncStatus:     syncstatus.NewNoOpSyncStatus(),
+			TreeSyncer:     &mockTreeSyncer{},
+			AccountService: fxC.account,
+			PullObserver:   obs,
+		})
+		events := obs.getEvents()
+		require.Equal(t, "waiting", events[0].kind)
+		for i, ev := range events[1:] {
+			// an attempt and its result come in pairs
+			require.Equal(t, []string{"attempt", "result"}[i%2], ev.kind)
+			if ev.kind == "attempt" {
+				attempted = append(attempted, ev.peerId)
+			}
+		}
+		require.Len(t, events, 1+2*len(attempted))
+		return
+	}
+	var (
+		errNode   = errors.New("node refuses")
+		errDevice = errors.New("device fails")
+	)
+
+	t.Run("a refused peer is pulled from after the others", func(t *testing.T) {
+		gate := &pullGate{refused: []string{"node"}}
+		fxC, fxS, _ := makeClientServer(t, gate)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		spaceId, _ := fxS.createTestSpace(t)
+		device := fxC.managerProvider.peer
+
+		attempted, err := pull(t, fxC, spaceId, failingPeer{id: "node", err: errNode}, device)
+		require.NoError(t, err)
+		assert.Equal(t, []string{device.Id()}, attempted)
+		assert.Equal(t, []string{spaceId + "/node", spaceId + "/" + device.Id()}, gate.asked)
+	})
+
+	t.Run("a refused peer that has the space is pulled from after one that fails", func(t *testing.T) {
+		fxC, fxS, node := makeClientServer(t, &pullGate{refused: []string{"peer"}})
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		spaceId, _ := fxS.createTestSpace(t)
+
+		attempted, err := pull(t, fxC, spaceId, fxC.managerProvider.peer, failingPeer{id: "device", err: errDevice})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"device", node}, attempted)
+	})
+
+	t.Run("each group keeps the order of the peers, the error is of the last pull", func(t *testing.T) {
+		fxC, fxS, _ := makeClientServer(t, &pullGate{refused: []string{"node2", "node1"}})
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+		peers := []peer.Peer{
+			failingPeer{id: "node1", err: assert.AnError},
+			failingPeer{id: "device1", err: assert.AnError},
+			failingPeer{id: "node2", err: errNode},
+			failingPeer{id: "device2", err: errDevice},
+		}
+
+		attempted, err := pull(t, fxC, "missing.space", peers...)
+		require.ErrorIs(t, err, errNode)
+		assert.Equal(t, []string{"device1", "device2", "node1", "node2"}, attempted)
+		assert.Equal(t, "node1", fxC.managerProvider.peers[0].Id(), "the peers of the manager keep their order")
+	})
+
+	t.Run("no gate: the order of the peers, the error is of the last pull", func(t *testing.T) {
+		fxC, fxS, _ := makeClientServer(t)
+		defer fxC.Finish(t)
+		defer fxS.Finish(t)
+
+		attempted, err := pull(t, fxC, "missing.space", failingPeer{id: "node", err: errNode}, failingPeer{id: "device", err: errDevice})
+		require.ErrorIs(t, err, errDevice)
+		assert.Equal(t, []string{"node", "device"}, attempted)
+	})
+
 	t.Run("waiting for peers is reported once", func(t *testing.T) {
 		fxC, fxS, _ := makeClientServer(t)
 		defer fxC.Finish(t)
@@ -301,6 +384,37 @@ func TestSpaceService_SpacePull(t *testing.T) {
 	})
 }
 
+// pullGate refuses the pushes to some peers.
+type pullGate struct {
+	refused []string
+	asked   []string
+}
+
+func (g *pullGate) Init(a *app.App) error { return nil }
+func (g *pullGate) Name() string          { return syncdeps.CNamePushGate }
+
+func (g *pullGate) AllowPush(peerId, spaceId string) bool {
+	g.asked = append(g.asked, spaceId+"/"+peerId)
+	return !slices.Contains(g.refused, peerId)
+}
+
+func (g *pullGate) PushFailed(peerId, spaceId string, err error) {}
+
+// failingPeer fails every request with err.
+type failingPeer struct {
+	peer.Peer
+	id  string
+	err error
+}
+
+func (p failingPeer) Id() string {
+	return p.id
+}
+
+func (p failingPeer) DoDrpc(ctx context.Context, do func(conn drpc.Conn) error) error {
+	return p.err
+}
+
 type pullEvent struct {
 	kind    string
 	spaceId string
@@ -358,7 +472,7 @@ type spacePullFixture struct {
 	managerProvider *mockPeerManagerProvider
 }
 
-func newSpacePullFixture(t *testing.T) (fx *spacePullFixture) {
+func newSpacePullFixture(t *testing.T, components ...app.Component) (fx *spacePullFixture) {
 	ts := rpctest.NewTestServer()
 	fx = &spacePullFixture{
 		spaceService:    New().(*spaceService),
@@ -390,6 +504,9 @@ func newSpacePullFixture(t *testing.T) (fx *spacePullFixture) {
 		Register(fx.tp).
 		Register(fx.ts).
 		Register(fx.configService)
+	for _, component := range components {
+		fx.app.Register(component)
+	}
 
 	require.NoError(t, spacesyncproto.DRPCRegisterSpaceSync(ts, &testSpaceSyncServer{spaceService: fx.spaceService}))
 	require.NoError(t, fx.app.Start(ctx))
