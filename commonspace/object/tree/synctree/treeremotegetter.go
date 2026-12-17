@@ -80,7 +80,11 @@ func (t treeRemoteGetter) treeRequest(ctx context.Context, peerId string, collec
 	if err != nil {
 		return err
 	}
-	return t.deps.SyncClient.SendTreeRequest(ctx, req, collector)
+	if err = t.deps.SyncClient.SendTreeRequest(ctx, req, collector); err != nil {
+		collector.resetHeld()
+		return err
+	}
+	return collector.finish(peerId, t.treeId)
 }
 
 // treeRequestLoop asks the candidates in turn until one gives the tree. When a candidate

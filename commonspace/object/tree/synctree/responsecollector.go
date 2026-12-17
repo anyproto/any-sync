@@ -3,6 +3,7 @@ package synctree
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/response"
@@ -31,6 +32,10 @@ type fullResponseCollector struct {
 	mixed bool
 	// validateErr is what the validator said of a tree with a verified root
 	validateErr error
+	// held is a first response of a peer with the root only. It is kept until the next
+	// response of that peer or the end of its stream: a tree is validated with the changes
+	// that follow its root, and only a stream that ends there is a tree of the root alone.
+	held *treestorage.TreeStorageCreatePayload
 }
 
 func newFullResponseCollector(deps BuildDeps) *fullResponseCollector {
@@ -46,22 +51,80 @@ func (r *fullResponseCollector) CollectResponse(ctx context.Context, peerId, obj
 	}
 	added := true
 	if r.objectTree == nil {
-		err = r.createTree(objectId, treeResp)
+		var held bool
+		if held, err = r.newTree(objectId, treeResp); held {
+			// nothing is given until what is held makes a tree
+			return nil
+		}
 	} else {
 		added, err = r.addChanges(ctx, objectId, treeResp)
 	}
 	if err != nil {
 		return
 	}
+	r.given(peerId, added, treeResp.Heads)
+	return
+}
+
+// given notes that the peer gave a response with heads; added tells whether it had
+// changes the tree lacked.
+func (r *fullResponseCollector) given(peerId string, added bool, heads []string) {
 	if added {
 		r.mixed = r.mixed || (r.peerId != "" && r.peerId != peerId)
 		r.peerId = peerId
 		r.gave++
 	}
 	if peerId == r.peerId {
-		r.peerHeads = treeResp.Heads
+		r.peerHeads = heads
 	}
-	return
+}
+
+// newTree takes a response for a tree this side has nothing of. held reports that the
+// response made no tree yet: it is the root only, or adds nothing to a held root.
+func (r *fullResponseCollector) newTree(treeId string, treeResp *response.Response) (held bool, err error) {
+	if r.held == nil {
+		payload := treestorage.TreeStorageCreatePayload{
+			RootRawChange: treeResp.Root,
+			Changes:       treeResp.Changes,
+			Heads:         treeResp.Heads,
+		}
+		if isRootOnlyBatch(treeResp) {
+			payload.Changes, payload.Heads = slices.Clone(treeResp.Changes), slices.Clone(treeResp.Heads)
+			r.held = &payload
+			return true, nil
+		}
+		return false, r.createTree(treeId, payload)
+	}
+	if len(treeResp.Changes) == 0 {
+		return true, nil
+	}
+	first := r.held
+	r.held = nil
+	return false, r.createTree(treeId, treestorage.TreeStorageCreatePayload{
+		RootRawChange: first.RootRawChange,
+		Changes:       slices.Concat(first.Changes, treeResp.Changes),
+		Heads:         treeResp.Heads,
+	})
+}
+
+// finish ends the stream of a peer that ended with no error: a root that is still held
+// is a tree of the root alone, and the peer gave it.
+func (r *fullResponseCollector) finish(peerId, treeId string) error {
+	if r.held == nil {
+		return nil
+	}
+	held := r.held
+	r.held = nil
+	if err := r.createTree(treeId, *held); err != nil {
+		return err
+	}
+	r.given(peerId, true, held.Heads)
+	return nil
+}
+
+// resetHeld drops what is held of a peer whose stream failed: the next peer starts anew.
+func (r *fullResponseCollector) resetHeld() {
+	r.held = nil
 }
 
 // holder returns the peer that has every head of the loaded tree: the only peer that
@@ -80,14 +143,9 @@ func (r *fullResponseCollector) holder() string {
 	return peer.CtxResponsiblePeers
 }
 
-func (r *fullResponseCollector) createTree(treeId string, treeResp *response.Response) error {
-	if !isTreeRoot(treeResp.Root, treeId) {
+func (r *fullResponseCollector) createTree(treeId string, createPayload treestorage.TreeStorageCreatePayload) error {
+	if !isTreeRoot(createPayload.RootRawChange, treeId) {
 		return errBadRoot
-	}
-	createPayload := treestorage.TreeStorageCreatePayload{
-		RootRawChange: treeResp.Root,
-		Changes:       treeResp.Changes,
-		Heads:         treeResp.Heads,
 	}
 	validator := r.deps.ValidateObjectTree
 	if validator == nil {
@@ -155,4 +213,11 @@ func (r *responseCollector) CollectResponse(ctx context.Context, peerId, objectI
 
 func (r *responseCollector) NewResponse() syncdeps.Response {
 	return &response.Response{}
+}
+
+func isRootOnlyBatch(treeResp *response.Response) bool {
+	return treeResp.Root != nil &&
+		len(treeResp.Changes) == 1 &&
+		treeResp.Changes[0] != nil &&
+		treeResp.Changes[0].Id == treeResp.Root.Id
 }

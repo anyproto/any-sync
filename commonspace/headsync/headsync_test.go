@@ -32,6 +32,8 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/treesyncer/mock_treesyncer"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/peermanager/mock_peermanager"
+	"github.com/anyproto/any-sync/commonspace/settings"
+	"github.com/anyproto/any-sync/commonspace/settings/mock_settings"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
@@ -74,6 +76,7 @@ type headSyncFixture struct {
 	diffMock               *mock_ldiff.MockDiff
 	clientMock             *mock_spacesyncproto.MockDRPCSpaceSyncClient
 	aclMock                *mock_syncacl.MockSyncAcl
+	settingsMock           *mock_settings.MockSettings
 	headStorage            *mock_headstorage.MockHeadStorage
 	stateStorage           *mock_statestorage.MockStateStorage
 	headSync               *headSync
@@ -108,17 +111,21 @@ func newHeadSyncFixture(t *testing.T) *headSyncFixture {
 	defStore.EXPECT().Id().Return("store").AnyTimes()
 	storageMock.EXPECT().HeadStorage().AnyTimes().Return(headStorage)
 	storageMock.EXPECT().StateStorage().AnyTimes().Return(stateStorage)
+	stateStorage.EXPECT().SettingsId().AnyTimes().Return("settingsId")
 	treeSyncerMock.EXPECT().Name().AnyTimes().Return(treesyncer.CName)
 	diffMock := mock_ldiff.NewMockDiff(ctrl)
 	clientMock := mock_spacesyncproto.NewMockDRPCSpaceSyncClient(ctrl)
 	aclMock := mock_syncacl.NewMockSyncAcl(ctrl)
 	aclMock.EXPECT().Name().AnyTimes().Return(syncacl.CName)
+	settingsMock := mock_settings.NewMockSettings(ctrl)
+	anymock.ExpectComp(settingsMock.EXPECT(), settings.CName)
 
 	hs := &headSync{}
 	a := &app.App{}
 	a.Register(spaceState).
 		Register(aclMock).
 		Register(kvMock).
+		Register(settingsMock).
 		Register(mockConfig{}).
 		Register(configurationMock).
 		Register(storageMock).
@@ -148,6 +155,7 @@ func newHeadSyncFixture(t *testing.T) *headSyncFixture {
 		diffMock:               diffMock,
 		clientMock:             clientMock,
 		aclMock:                aclMock,
+		settingsMock:           settingsMock,
 	}
 }
 
@@ -163,6 +171,9 @@ func (fx *headSyncFixture) init(t *testing.T) {
 }
 
 func (fx *headSyncFixture) stop() {
+	if fx.diffSyncer != nil {
+		fx.diffSyncer.Close()
+	}
 	fx.ctrl.Finish()
 }
 

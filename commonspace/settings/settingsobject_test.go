@@ -2,10 +2,14 @@ package settings
 
 import (
 	"context"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	anystore "github.com/anyproto/any-store"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -28,6 +32,9 @@ import (
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate"
 	"github.com/anyproto/any-sync/commonspace/settings/settingsstate/mock_settingsstate"
 	"github.com/anyproto/any-sync/commonspace/spacestorage/mock_spacestorage"
+	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/syncstatus"
+	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/util/crypto"
 )
 
@@ -138,6 +145,7 @@ func (fx *settingsFixture) init(t *testing.T) {
 		SettingsId: fx.docId,
 	}, nil)
 	fx.spaceStorage.EXPECT().HeadStorage().AnyTimes().Return(fx.headStorage)
+	fx.syncTree.EXPECT().SetDeferredUpdater(true)
 	fx.stateBuilder.EXPECT().Build(fx.historyTree, nil).Return(&settingsstate.State{}, nil)
 	fx.doc.state = &settingsstate.State{}
 
@@ -447,4 +455,197 @@ func TestSettingsObject_DeleteObject_Restricted_NonAuthorCannotDelete(t *testing
 	fx.doc.state = &settingsstate.State{LastIteratedId: "someId"}
 	err := fx.doc.DeleteObject(ctx, delId)
 	require.ErrorIs(t, err, list.ErrInsufficientPermissions)
+}
+
+type failOnceAddAllStorage struct {
+	objecttree.Storage
+	failNext atomic.Bool
+}
+
+func (s *failOnceAddAllStorage) AddAll(ctx context.Context, changes []objecttree.StorageChange, heads []string, commonSnapshot string) error {
+	if s.failNext.CompareAndSwap(true, false) {
+		return context.DeadlineExceeded
+	}
+	return s.Storage.AddAll(ctx, changes, heads, commonSnapshot)
+}
+
+func TestSettingsObject_DeferredUpdaterRollbackInDeleteRestrictedSpace(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	setup := newValidatorTestSetup(t, true)
+	ownerKeys := setup.executor.ActualAccounts()["a"].Keys
+	writerKeys := setup.executor.ActualAccounts()["b"].Keys
+
+	const deletedObjId = "obj1"
+	objRootExists := true
+	var authorLookups atomic.Int32
+	getAuthor := func(id string) (crypto.PubKey, error) {
+		authorLookups.Add(1)
+		if id == deletedObjId && objRootExists {
+			return writerKeys.SignKey.GetPublic(), nil
+		}
+		return nil, anystore.ErrDocNotFound
+	}
+
+	rootPayload := objecttree.ObjectTreeCreatePayload{
+		PrivKey:       ownerKeys.SignKey,
+		ChangeType:    "settings",
+		SpaceId:       "spaceId",
+		IsEncrypted:   false,
+		Seed:          []byte("seed"),
+		Timestamp:     1,
+		ChangePayload: nil,
+	}
+	rootChange, err := objecttree.CreateObjectTreeRoot(rootPayload, setup.acl)
+	require.NoError(t, err)
+
+	openStorage := func(name string) objecttree.Storage {
+		db, openErr := anystore.Open(ctx, filepath.Join(t.TempDir(), name), nil)
+		require.NoError(t, openErr)
+		t.Cleanup(func() { _ = db.Close() })
+		hs, hsErr := headstorage.New(ctx, db)
+		require.NoError(t, hsErr)
+		st, stErr := objecttree.CreateStorage(ctx, rootChange, hs, db)
+		require.NoError(t, stErr)
+		st.(interface{ SetAddSeq(*atomic.Uint64) }).SetAddSeq(&atomic.Uint64{})
+		return st
+	}
+
+	// Peer tree creates a valid plaintext delete change authored by writer "b".
+	peerStorage := openStorage("peer.db")
+	peerTree, err := objecttree.BuildObjectTree(peerStorage, setup.acl)
+	require.NoError(t, err)
+	peerTree.Lock()
+	addRes, err := peerTree.AddContent(ctx, objecttree.SignableChangeContent{
+		Data:              makeDeleteChangeData(t, deletedObjId),
+		Key:               writerKeys.SignKey,
+		ShouldBeEncrypted: false,
+	})
+	peerTree.Unlock()
+	require.NoError(t, err)
+	require.Len(t, addRes.Added, 1)
+	changeId := addRes.Added[0].Id
+	var rawChanges []*treechangeproto.RawTreeChangeWithId
+	for _, ch := range addRes.Added {
+		sc, rawErr := peerStorage.Get(ctx, ch.Id)
+		require.NoError(t, rawErr)
+		rawChanges = append(rawChanges, &treechangeproto.RawTreeChangeWithId{
+			Id:        sc.Id,
+			RawChange: sc.RawChange,
+		})
+	}
+	payload := objecttree.RawChangesPayload{
+		NewHeads:     addRes.Heads,
+		RawChanges:   rawChanges,
+		SnapshotPath: []string{rootChange.Id},
+	}
+
+	// Local settings tree wraps real storage with a one-shot AddAll deadline failure.
+	baseStorage := openStorage("local.db")
+	faultStorage := &failOnceAddAllStorage{Storage: baseStorage}
+	builder := objecttree.BuildObjectTreeWithContentValidator(newSettingsContentValidator(getAuthor))
+
+	stMock := mock_spacestorage.NewMockSpaceStorage(ctrl)
+	stateStMock := mock_statestorage.NewMockStateStorage(ctrl)
+	delMgrMock := mock_deletionmanager.NewMockDeletionManager(ctrl)
+	syncClientMock := mock_synctree.NewMockSyncClient(ctrl)
+	stMock.EXPECT().StateStorage().AnyTimes().Return(stateStMock)
+	stateStMock.EXPECT().GetState(gomock.Any()).Return(statestorage.State{SettingsId: rootChange.Id}, nil)
+	stMock.EXPECT().TreeStorage(gomock.Any(), rootChange.Id).Return(faultStorage, nil)
+	syncClientMock.EXPECT().CreateHeadUpdate(gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes().Return(&objectmessages.HeadUpdate{}, nil)
+	syncClientMock.EXPECT().Broadcast(gomock.Any(), gomock.Any()).AnyTimes().Return(nil)
+
+	var delivered []string
+	delMgrMock.EXPECT().UpdateState(gomock.Any(), gomock.Any()).AnyTimes().DoAndReturn(
+		func(_ context.Context, st *settingsstate.State) error {
+			if _, ok := st.DeletedIds[deletedObjId]; ok {
+				objRootExists = false
+				delivered = append(delivered, deletedObjId)
+			}
+			return nil
+		},
+	)
+
+	origBuildHistory := buildHistoryTree
+	buildHistoryTree = func(objTree objecttree.ObjectTree) (objecttree.ReadableObjectTree, error) {
+		return objTree, nil
+	}
+	t.Cleanup(func() { buildHistoryTree = origBuildHistory })
+
+	doc := NewSettingsObject(Deps{
+		BuildFunc: func(buildCtx context.Context, id string, listener updatelistener.UpdateListener) (synctree.SyncTree, error) {
+			return synctree.BuildSyncTreeOrGetRemote(buildCtx, id, synctree.BuildDeps{
+				SpaceId:         "spaceId",
+				SyncClient:      syncClientMock,
+				SyncStatus:      syncstatus.NewNoOpSyncStatus(),
+				SpaceStorage:    stMock,
+				AclList:         setup.acl,
+				Listener:        listener,
+				OnClose:         func(string) {},
+				BuildObjectTree: builder,
+			})
+		},
+		Store:      stMock,
+		DelManager: delMgrMock,
+	}, "spaceId").(*settingsObject)
+	require.NoError(t, doc.Init(ctx))
+	t.Cleanup(func() { _ = doc.Close() })
+	initialLastId := doc.state.LastIteratedId
+
+	// First attempt fails during storage.AddAll(ctx): validator checks getAuthor,
+	// deferred updater must NOT run, and objecttree rolls back the failed attachment.
+	faultStorage.failNext.Store(true)
+	doc.SyncTree.Lock()
+	_, err = doc.SyncTree.AddRawChangesFromPeer(ctx, "peerB", payload)
+	doc.SyncTree.Unlock()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, int32(1), authorLookups.Load())
+	assert.True(t, objRootExists)
+	assert.Empty(t, delivered)
+	assert.Equal(t, initialLastId, doc.state.LastIteratedId)
+	_, err = baseStorage.Get(ctx, changeId)
+	require.ErrorIs(t, err, anystore.ErrDocNotFound)
+
+	// Replay re-validates via getAuthor, persists the change in storage, and notifies deletionManager.
+	doc.SyncTree.Lock()
+	res, err := doc.SyncTree.AddRawChangesFromPeer(ctx, "peerB", payload)
+	doc.SyncTree.Unlock()
+	require.NoError(t, err)
+	assert.Equal(t, objecttree.Append, res.Mode)
+	assert.Equal(t, int32(2), authorLookups.Load())
+	assert.False(t, objRootExists)
+	assert.Equal(t, []string{deletedObjId}, delivered)
+	assert.Contains(t, doc.state.DeletedIds, deletedObjId)
+	storedChange, err := baseStorage.Get(ctx, changeId)
+	require.NoError(t, err)
+	assert.Equal(t, changeId, storedChange.Id)
+}
+
+func TestSettings_SyncWithPeer(t *testing.T) {
+	t.Run("delegates only after Init completes and stops after Close", func(t *testing.T) {
+		fx := newSettingsFixture(t)
+		defer fx.stop(t)
+		p := rpctest.MockPeer{}
+
+		// SyncTree assigned before Init completes must not be synced yet
+		unready := &settingsObject{SyncTree: fx.syncTree}
+		require.ErrorIs(t, unready.SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+
+		fx.init(t)
+		fx.syncTree.EXPECT().SyncWithPeer(ctx, p).Return(nil)
+		svc := &settings{settingsObject: fx.doc}
+		require.NoError(t, svc.SyncWithPeer(ctx, p))
+
+		fx.syncTree.EXPECT().Close().Return(nil)
+		require.NoError(t, fx.doc.Close())
+		require.ErrorIs(t, svc.SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+	})
+
+	t.Run("returns closed error when uninitialized", func(t *testing.T) {
+		p := rpctest.MockPeer{}
+		require.ErrorIs(t, (&settingsObject{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settings{}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+		require.ErrorIs(t, (&settings{settingsObject: &settingsObject{}}).SyncWithPeer(ctx, p), synctree.ErrSyncTreeClosed)
+	})
 }

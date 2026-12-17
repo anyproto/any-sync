@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/treemanager"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
+	"github.com/anyproto/any-sync/commonspace/settings"
 	"github.com/anyproto/any-sync/commonspace/spacestorage"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
@@ -51,6 +53,7 @@ func newDiffSyncer(hs *headSync) DiffSyncer {
 		log:                newSyncLogger(hs.log, logPeriodSecs),
 		deletionState:      hs.deletionState,
 		syncAcl:            hs.syncAcl,
+		settings:           hs.settings,
 		treeSyncer:         hs.treeSyncer,
 		pushGate:           hs.pushGate,
 		reads:              hs.reads,
@@ -58,7 +61,6 @@ func newDiffSyncer(hs *headSync) DiffSyncer {
 }
 
 type diffSyncer struct {
-	spaceId            string
 	diffManager        *DiffManager
 	peerManager        peermanager.PeerManager
 	headUpdater        *headUpdater
@@ -73,10 +75,12 @@ type diffSyncer struct {
 	credentialProvider credentialprovider.CredentialProvider
 	keyValue           kvinterfaces.KeyValueService
 	syncAcl            syncacl.SyncAcl
+	settings           settings.Settings
 	// pushGate is nil where every peer takes every write
 	pushGate syncdeps.PushGate
 	// reads is nil where no round is left out
-	reads *peerReads
+	reads   *peerReads
+	spaceId string
 	// rounds counts the rounds that have started
 	rounds atomic.Uint64
 }
@@ -204,6 +208,7 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 	p, newIds, changedIds, removedIds := round.peer, ids.newIds, ids.changedIds, ids.removedIds
 	syncAclId := d.syncAcl.Id()
 	storageId := d.keyValue.DefaultStore().Id()
+	settingsId := d.storage.StateStorage().SettingsId()
 	totalLen := len(newIds) + len(changedIds) + len(removedIds)
 	var (
 		isStorage = false
@@ -249,12 +254,20 @@ func (d *diffSyncer) applyDiff(ctx context.Context, round peerRound, ids diffIds
 			}
 		}
 	}
+	syncSettings := slices.Contains(missingIds, settingsId) ||
+		slices.Contains(gated.Existing, settingsId) ||
+		(!round.refuses && slices.Contains(localIds, settingsId))
 	gated.OtherUnread = isAcl || syncStorage
 	gated.Number = round.number
 	// if we removed acl head from the list
 	if isAcl {
 		if syncErr := d.syncAcl.SyncWithPeer(ctx, p); syncErr != nil {
 			log.Warn("failed to send acl sync message to peer", zap.String("aclId", syncAclId))
+		}
+	}
+	if syncSettings {
+		if syncErr := d.settings.SyncWithPeer(ctx, p); syncErr != nil {
+			log.Warn("failed to send settings sync message to peer", zap.String("settingsId", settingsId), zap.Error(syncErr))
 		}
 	}
 	if syncStorage {
