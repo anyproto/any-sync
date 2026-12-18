@@ -1262,6 +1262,7 @@ func TestClient_Refused(t *testing.T) {
 			assert.False(t, fx.canSync(testSpace), name)
 			assert.False(t, fx.Refused(syncWrite, testSpace), "what the coordinator gave is not known")
 			assert.Empty(t, seen, name)
+			assert.Equal(t, Saved{Receipt: raw, Enforced: true}, store.only(t), "an offline step keeps what is saved")
 
 			// the coordinator says what it gives: nothing
 			fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Enforced: true}, nil)

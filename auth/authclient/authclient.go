@@ -527,7 +527,8 @@ func (c *client) step(ctx context.Context) (next time.Time) {
 }
 
 // endDue reports whether a grant or the receipt has ended since the last look: CanWrite
-// may answer differently with no new receipt. It plans the look at the next end.
+// and Refused may answer differently with no new receipt. It plans the look at the next
+// end.
 func (c *client) endDue() bool {
 	now := c.now()
 	c.mu.Lock()
@@ -669,7 +670,7 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 	c.plan.fetchAt = now.Add(delay)
 	c.snap.Store(next)
 	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched ||
-		len(next.denied) != len(prev.denied)
+		next.unread != prev.unread || len(next.denied) != len(prev.denied)
 }
 
 // noteLost keeps the rights an answer has dropped though the receipt held gave them for
