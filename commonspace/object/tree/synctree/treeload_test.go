@@ -456,7 +456,7 @@ func TestTreeRemoteGetter_StoredMeanwhile(t *testing.T) {
 		assert.Empty(t, peerId)
 		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
 	})
-	t.Run("deleted while a candidate lacks it, then one has the tree: the tree, as from a first candidate", func(t *testing.T) {
+	t.Run("deleted while a candidate lacks it, then one has the tree: refused without storing", func(t *testing.T) {
 		fx := newLoadFixture(t, "a", "b")
 		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
 			fx.storage.markDeleted(t, fx.treeId)
@@ -464,10 +464,10 @@ func TestTreeRemoteGetter_StoredMeanwhile(t *testing.T) {
 		})
 		fx.has("b", loadServe{count: loadChanges})
 
-		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
-		require.NoError(t, err)
-		assert.Equal(t, "b", peerId)
-		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, spacestorage.ErrTreeStorageAlreadyDeleted)
+		_, err = fx.storage.TreeStorage(context.Background(), fx.treeId)
+		assert.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
 		assert.Equal(t, headstorage.DeletedStatusQueued, fx.deletedStatus())
 		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
 	})
@@ -1268,7 +1268,7 @@ func TestTreeRemoteGetter_Deleted(t *testing.T) {
 		_, _, err := fx.getter.getTree(fx.responsibleCtx())
 		requireDeletedWhileStored(t, fx, err, 1)
 	})
-	t.Run("the deletion is done before a later candidate gives the tree: the tree, as from a first candidate", func(t *testing.T) {
+	t.Run("the deletion is done before a later candidate gives the tree: refused without storing", func(t *testing.T) {
 		fx := newLoadFixture(t, "a", "b")
 		fx.answer("a", func(ctx context.Context, req *objectmessages.Request, collector syncdeps.ResponseCollector) error {
 			fx.storage.mark(t, fx.treeId, headstorage.DeletedStatusDeleted)
@@ -1276,11 +1276,12 @@ func TestTreeRemoteGetter_Deleted(t *testing.T) {
 		})
 		fx.has("b", loadServe{count: loadChanges})
 
-		st, peerId, err := fx.getter.getTree(fx.responsibleCtx())
-		require.NoError(t, err)
-		assert.Equal(t, "b", peerId)
-		assert.Equal(t, fx.head(loadChanges), fx.headsOf(st))
+		_, _, err := fx.getter.getTree(fx.responsibleCtx())
+		require.ErrorIs(t, err, spacestorage.ErrTreeStorageAlreadyDeleted)
+		_, err = fx.storage.TreeStorage(context.Background(), fx.treeId)
+		assert.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
 		assert.Equal(t, headstorage.DeletedStatusDeleted, fx.deletedStatus())
+		assert.Equal(t, []string{"a", "b"}, fx.client.askedPeers())
 	})
 	t.Run("a child of a tree queued for deletion from a later candidate: the tree, queued too", func(t *testing.T) {
 		fx := newLoadFixture(t, "a", "b")

@@ -9,9 +9,10 @@ import (
 )
 
 var (
-	ErrUnknownTreeId = errors.New("tree does not exist")
-	ErrTreeExists    = errors.New("tree already exists")
-	ErrUnknownChange = errors.New("change doesn't exist")
+	ErrUnknownTreeId             = errors.New("tree does not exist")
+	ErrTreeExists                = errors.New("tree already exists")
+	ErrUnknownChange             = errors.New("change doesn't exist")
+	ErrTreeStorageAlreadyDeleted = errors.New("tree storage already deleted")
 )
 
 type TreeStorageCreatePayload struct {

@@ -28,7 +28,7 @@ type storageDeferredCreation struct {
 
 // CreateStorageWithDeferredCreation defers actual creation of a storage until any call to updating methods (AddAll, Delete, etc.)
 // The point is to create storage and add all changes in one transaction. We can't afford long transactions because of the single write connection.
-// It returns ErrTreeExists if storage already exists.
+// It returns treestorage.ErrTreeExists if storage already exists, or treestorage.ErrTreeStorageAlreadyDeleted if the tree is marked deleted.
 func CreateStorageWithDeferredCreation(ctx context.Context, root *treechangeproto.RawTreeChangeWithId, headStorage headstorage.HeadStorage, store anystore.DB) (Storage, error) {
 	firstOrder := lexId.Next("")
 	stChange := StorageChange{
@@ -48,6 +48,10 @@ func CreateStorageWithDeferredCreation(ctx context.Context, root *treechangeprot
 		root:        stChange,
 		heads:       []string{root.Id},
 	}
+	delErr := checkHeadNotDeleted(ctx, headStorage, root.Id)
+	if delErr != nil && !errors.Is(delErr, treestorage.ErrTreeStorageAlreadyDeleted) {
+		return nil, delErr
+	}
 	ok, err := st.isRootChangeStored(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("check if storage exists: %w", err)
@@ -55,25 +59,14 @@ func CreateStorageWithDeferredCreation(ctx context.Context, root *treechangeprot
 	if ok {
 		return nil, treestorage.ErrTreeExists
 	}
+	if delErr != nil {
+		return nil, delErr
+	}
 	return st, nil
 }
 
 func (s *storageDeferredCreation) isRootChangeStored(ctx context.Context) (bool, error) {
-	changesColl, err := s.store.OpenCollection(ctx, CollName)
-	if errors.Is(err, anystore.ErrCollectionNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	_, err = changesColl.FindId(ctx, s.root.Id)
-	if err == nil {
-		return true, nil
-	}
-	if errors.Is(err, anystore.ErrDocNotFound) {
-		return false, nil
-	}
-	return false, err
+	return isChangeStored(ctx, s.store, s.root.Id)
 }
 
 func (s *storageDeferredCreation) createStorage(ctx context.Context) error {

@@ -118,6 +118,18 @@ func CreateStorageTx(ctx context.Context, root *treechangeproto.RawTreeChangeWit
 	if err != nil {
 		return nil, err
 	}
+	if err = checkHeadNotDeleted(ctx, headStorage, root.Id); err != nil {
+		if errors.Is(err, treestorage.ErrTreeStorageAlreadyDeleted) {
+			stored, findErr := isChangeStored(ctx, store, root.Id)
+			if findErr != nil {
+				return nil, findErr
+			}
+			if stored {
+				return nil, treestorage.ErrTreeExists
+			}
+		}
+		return nil, err
+	}
 	firstOrder := lexId.Next("")
 	stChange := StorageChange{
 		RawChange:       root.RawChange,
@@ -427,4 +439,34 @@ func newStorageChangeValue(ch StorageChange, arena *anyenc.Arena) *anyenc.Value 
 		newVal.Set(AddSeqKey, arena.NewNumberInt(int(ch.AddSeq)))
 	}
 	return newVal
+}
+
+func checkHeadNotDeleted(ctx context.Context, headStorage headstorage.HeadStorage, id string) error {
+	entry, err := headStorage.GetEntry(ctx, id)
+	switch {
+	case err == nil && entry.DeletedStatus != headstorage.DeletedStatusNotDeleted:
+		return treestorage.ErrTreeStorageAlreadyDeleted
+	case err != nil && !errors.Is(err, anystore.ErrDocNotFound):
+		return err
+	default:
+		return nil
+	}
+}
+
+func isChangeStored(ctx context.Context, store anystore.DB, id string) (bool, error) {
+	changesColl, err := store.OpenCollection(ctx, CollName)
+	if errors.Is(err, anystore.ErrCollectionNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = changesColl.FindId(ctx, id)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, anystore.ErrDocNotFound) {
+		return false, nil
+	}
+	return false, err
 }
