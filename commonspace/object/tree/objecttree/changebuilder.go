@@ -60,6 +60,25 @@ func (c *nonVerifiableChangeBuilder) Unmarshall(rawChange *treechangeproto.RawTr
 	return c.ChangeBuilder.Unmarshall(rawChange, false)
 }
 
+func (c *nonVerifiableChangeBuilder) UnmarshallData(rawChange *treechangeproto.RawTreeChangeWithId, _ bool) (*Change, error) {
+	if dcb, ok := c.ChangeBuilder.(dataChangeBuilder); ok {
+		return dcb.UnmarshallData(rawChange, false)
+	}
+	return c.ChangeBuilder.Unmarshall(rawChange, false)
+}
+
+func (c *nonVerifiableChangeBuilder) KeepData() bool {
+	if dcb, ok := c.ChangeBuilder.(dataChangeBuilder); ok {
+		return dcb.KeepData()
+	}
+	return true
+}
+
+type dataChangeBuilder interface {
+	UnmarshallData(rawIdChange *treechangeproto.RawTreeChangeWithId, verify bool) (*Change, error)
+	KeepData() bool
+}
+
 type ChangeBuilder interface {
 	Unmarshall(rawIdChange *treechangeproto.RawTreeChangeWithId, verify bool) (ch *Change, err error)
 	UnmarshallReduced(rawIdChange *treechangeproto.RawTreeChangeWithId) (ch *Change, err error)
@@ -85,6 +104,18 @@ func NewEmptyDataChangeBuilder(keys crypto.KeyStorage, rootChange *treechangepro
 }
 
 func (c *changeBuilder) Unmarshall(rawIdChange *treechangeproto.RawTreeChangeWithId, verify bool) (ch *Change, err error) {
+	return c.unmarshall(rawIdChange, verify, c.hasData)
+}
+
+func (c *changeBuilder) UnmarshallData(rawIdChange *treechangeproto.RawTreeChangeWithId, verify bool) (*Change, error) {
+	return c.unmarshall(rawIdChange, verify, true)
+}
+
+func (c *changeBuilder) KeepData() bool {
+	return c.hasData
+}
+
+func (c *changeBuilder) unmarshall(rawIdChange *treechangeproto.RawTreeChangeWithId, verify, withData bool) (ch *Change, err error) {
 	if rawIdChange.GetRawChange() == nil {
 		err = ErrEmptyChange
 		return
@@ -108,7 +139,7 @@ func (c *changeBuilder) Unmarshall(rawIdChange *treechangeproto.RawTreeChangeWit
 	if err != nil {
 		return
 	}
-	ch, err = c.unmarshallRawChange(raw, rawIdChange.Id)
+	ch, err = c.unmarshallRawChange(raw, rawIdChange.Id, withData)
 	if err != nil {
 		return
 	}
@@ -336,7 +367,7 @@ func (c *changeBuilder) Marshall(ch *Change) (raw *treechangeproto.RawTreeChange
 	return
 }
 
-func (c *changeBuilder) unmarshallRawChange(raw *treechangeproto.RawTreeChange, id string) (ch *Change, err error) {
+func (c *changeBuilder) unmarshallRawChange(raw *treechangeproto.RawTreeChange, id string, withData bool) (ch *Change, err error) {
 	var key crypto.PubKey
 	if c.isRoot(id) {
 		unmarshalled := &treechangeproto.RootChange{}
@@ -355,7 +386,7 @@ func (c *changeBuilder) unmarshallRawChange(raw *treechangeproto.RawTreeChange, 
 		ch = NewChangeFromRoot(id, key, unmarshalled, raw.Signature, unmarshalled.IsDerived)
 		return
 	}
-	if !c.hasData {
+	if !withData {
 		change := &treechangeproto.NoDataTreeChange{}
 		err = change.UnmarshalVT(raw.Payload)
 		if err != nil {

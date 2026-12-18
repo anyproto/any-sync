@@ -80,11 +80,17 @@ type ReadableObjectTree interface {
 	AclList() list.AclList
 
 	HasChanges(...string) bool
+	// GetChange returns the in-memory Change for id (Data is nil on empty-data trees, including local writes).
 	GetChange(string) (*Change, error)
 
 	Debug(parser DescriptionParser) (DebugInfo, error)
+	// IterateRoot walks in-memory changes from the root; on empty-data trees, decode payloads via IterateAfterAddSeq.
 	IterateRoot(convert ChangeConvertFunc, iterate ChangeIterateFunc) error
+	// IterateFrom walks in-memory changes from id; on empty-data trees, decode payloads via IterateAfterAddSeq.
 	IterateFrom(id string, convert ChangeConvertFunc, iterate ChangeIterateFunc) error
+	// IterateAfterAddSeq scans stored changes with AddSeq > addSeq in tree order and is the only path that decodes
+	// payloads on empty-data trees (using NewChangeBuilder or NewEmptyDataChangeBuilder; custom ChangeBuilder
+	// implementations without internal UnmarshallData receive Data == nil on empty-data trees).
 	IterateAfterAddSeq(ctx context.Context, addSeq uint64, convert ChangeConvertFunc, iterate ChangeIterateFunc) error
 }
 
@@ -301,6 +307,9 @@ func (ot *objectTree) AddContentWithValidator(ctx context.Context, content Signa
 	if content.IsSnapshot {
 		// clearing tree, because we already saved everything in the last snapshot
 		ot.tree = &Tree{}
+	}
+	if dcb, ok := ot.changeBuilder.(dataChangeBuilder); ok && !dcb.KeepData() {
+		objChange.Data = nil
 	}
 	err = ot.tree.AddMergedHead(objChange)
 	if err != nil {
@@ -722,14 +731,28 @@ func (ot *objectTree) IterateFrom(id string, convert ChangeConvertFunc, iterate 
 	return
 }
 
+// IterateAfterAddSeq scans stored changes with AddSeq > addSeq in tree order and is the only path that decodes
+// payloads on empty-data trees (using NewChangeBuilder or NewEmptyDataChangeBuilder; custom ChangeBuilder
+// implementations without internal UnmarshallData receive Data == nil on empty-data trees).
 func (ot *objectTree) IterateAfterAddSeq(ctx context.Context, addSeq uint64, convert ChangeConvertFunc, iterate ChangeIterateFunc) (err error) {
 	if ot.isDeleted {
 		return ErrDeleted
 	}
-	var buf []byte
+	var (
+		buf         []byte
+		dcb, hasDCB = ot.changeBuilder.(dataChangeBuilder)
+	)
 	return ot.storage.GetAfterAddSeq(ctx, addSeq, func(ctx context.Context, sc StorageChange) (bool, error) {
 		raw := sc.RawTreeChangeWithId()
-		ch, uErr := ot.changeBuilder.Unmarshall(raw, false)
+		var (
+			ch   *Change
+			uErr error
+		)
+		if convert != nil && hasDCB {
+			ch, uErr = dcb.UnmarshallData(raw, false)
+		} else {
+			ch, uErr = ot.changeBuilder.Unmarshall(raw, false)
+		}
 		if uErr != nil {
 			return false, uErr
 		}

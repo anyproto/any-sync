@@ -4,6 +4,8 @@ package spacestorage
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync/atomic"
 
 	anystore "github.com/anyproto/any-store"
@@ -19,7 +21,10 @@ import (
 	"github.com/anyproto/any-sync/consensus/consensusproto"
 )
 
-const CName = "common.commonspace.spacestorage"
+const (
+	CName         = "common.commonspace.spacestorage"
+	addSeqIdxName = objecttree.TreeKey + "," + objecttree.AddSeqKey + "," + objecttree.OrderKey
+)
 
 var (
 	ErrSpaceStorageExists   = errors.New("space storage exists")
@@ -27,6 +32,11 @@ var (
 	ErrIncorrectSpaceHeader = errors.New("incorrect space header")
 
 	ErrTreeStorageAlreadyDeleted = treestorage.ErrTreeStorageAlreadyDeleted
+
+	addSeqIdx = anystore.IndexInfo{
+		Fields: []string{objecttree.TreeKey, objecttree.AddSeqKey, objecttree.OrderKey},
+		Unique: true,
+	}
 )
 
 type SpaceStorage interface {
@@ -161,6 +171,26 @@ func New(ctx context.Context, spaceId string, store anystore.DB) (SpaceStorage, 
 		return nil, err
 	}
 	return s, nil
+}
+
+// EnsureAddSeqIndex creates the client-side unique non-sparse (t, q, o) index on changes when absent.
+// Callers must invoke it once during physical store open after New or Create, on the sole open DB handle,
+// outside any caller transaction, and before concurrent readers or writers use the store.
+func EnsureAddSeqIndex(ctx context.Context, store anystore.DB) error {
+	changesColl, err := store.OpenCollection(ctx, objecttree.CollName)
+	if err != nil {
+		return err
+	}
+	for _, idx := range changesColl.GetIndexes() {
+		info := idx.Info()
+		if info.Unique && !info.Sparse && slices.Equal(info.Fields, addSeqIdx.Fields) {
+			return nil
+		}
+		if info.Name == addSeqIdxName || slices.Equal(info.Fields, addSeqIdx.Fields) {
+			return fmt.Errorf("conflicting changes index %q: %w", info.Name, anystore.ErrIndexExists)
+		}
+	}
+	return changesColl.EnsureIndex(ctx, addSeqIdx)
 }
 
 type spaceStorage struct {

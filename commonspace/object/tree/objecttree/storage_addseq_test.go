@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	anystore "github.com/anyproto/any-store"
+	"github.com/anyproto/any-store/anyenc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -387,6 +388,43 @@ func (it *iterFaultIterator) Err() error {
 	return it.Iterator.Err()
 }
 
+type explainRecordColl struct {
+	anystore.Collection
+	explains []anystore.Explain
+}
+
+func (c *explainRecordColl) Find(qry any) anystore.Query {
+	return &explainRecordQuery{Query: c.Collection.Find(qry), out: &c.explains}
+}
+
+type explainRecordQuery struct {
+	anystore.Query
+	out *[]anystore.Explain
+}
+
+func (q *explainRecordQuery) Sort(fields ...any) anystore.Query {
+	return &explainRecordQuery{Query: q.Query.Sort(fields...), out: q.out}
+}
+
+func (q *explainRecordQuery) Iter(ctx context.Context) (anystore.Iterator, error) {
+	ex, err := q.Query.Explain(ctx)
+	if err != nil {
+		return nil, err
+	}
+	*q.out = append(*q.out, ex)
+	return q.Query.Iter(ctx)
+}
+
+func usedIndexNames(ex anystore.Explain) []string {
+	var used []string
+	for _, idx := range ex.Indexes {
+		if idx.Used {
+			used = append(used, idx.Name)
+		}
+	}
+	return used
+}
+
 func TestStorage_GetAfterAddSeqAndOrder_PropagateIteratorErr(t *testing.T) {
 	ctx := context.Background()
 	st, _ := createTestStorage(t, "tree-iter-err")
@@ -395,29 +433,42 @@ func TestStorage_GetAfterAddSeqAndOrder_PropagateIteratorErr(t *testing.T) {
 	var counter atomic.Uint64
 	rawSt.SetAddSeq(&counter)
 
-	batch := []StorageChange{
+	batch1 := []StorageChange{
 		{Id: "ch1", OrderId: "b", RawChange: []byte("d1"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
 		{Id: "ch2", OrderId: "c", RawChange: []byte("d2"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
-		{Id: "ch3", OrderId: "d", RawChange: []byte("d3"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
 	}
-	require.NoError(t, st.AddAll(ctx, batch, []string{"ch3"}, "tree-iter-err"))
+	require.NoError(t, st.AddAll(ctx, batch1, []string{"ch2"}, "tree-iter-err"))
+	batch2 := []StorageChange{
+		{Id: "ch3", OrderId: "d", RawChange: []byte("d3"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
+		{Id: "ch4", OrderId: "e", RawChange: []byte("d4"), SnapshotId: "tree-iter-err", SnapshotCounter: 1},
+	}
+	require.NoError(t, st.AddAll(ctx, batch2, []string{"ch4"}, "tree-iter-err"))
 
 	origColl := rawSt.changesColl
 	injected := errors.New("injected mid-scan iterator failure")
+	t.Cleanup(func() { rawSt.changesColl = origColl })
+
+	// GetAfterAddSeq(0) seeks past root.OrderId on (t, o), yielding ch1 before failing.
 	rawSt.changesColl = &iterFaultCollection{
 		Collection: origColl,
 		failAfter:  1,
 		iterErr:    injected,
 	}
-	t.Cleanup(func() { rawSt.changesColl = origColl })
-
-	var gotAddSeq []string
+	var gotAddSeqZero []string
 	err := st.GetAfterAddSeq(ctx, 0, func(_ context.Context, ch StorageChange) (bool, error) {
-		gotAddSeq = append(gotAddSeq, ch.Id)
+		gotAddSeqZero = append(gotAddSeqZero, ch.Id)
 		return true, nil
 	})
 	require.ErrorIs(t, err, injected)
-	assert.Equal(t, []string{"ch1"}, gotAddSeq)
+	assert.Equal(t, []string{"ch1"}, gotAddSeqZero)
+
+	var gotAddSeqPos []string
+	err = st.GetAfterAddSeq(ctx, 1, func(_ context.Context, ch StorageChange) (bool, error) {
+		gotAddSeqPos = append(gotAddSeqPos, ch.Id)
+		return true, nil
+	})
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, []string{"ch3"}, gotAddSeqPos)
 
 	var gotOrder []string
 	err = st.GetAfterOrder(ctx, "b", func(_ context.Context, ch StorageChange) (bool, error) {
@@ -426,4 +477,111 @@ func TestStorage_GetAfterAddSeqAndOrder_PropagateIteratorErr(t *testing.T) {
 	})
 	require.ErrorIs(t, err, injected)
 	assert.Equal(t, []string{"ch1"}, gotOrder)
+}
+
+func TestAddSeq_WithAddSeqIndex(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	changesColl, err := store.Collection(ctx, CollName)
+	require.NoError(t, err)
+	// Start with only (t, o), mirroring an existing store before upgrade.
+	require.NoError(t, changesColl.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{TreeKey, OrderKey}, Unique: true},
+	))
+
+	hs, err := headstorage.New(ctx, store)
+	require.NoError(t, err)
+	creator := NewMockChangeCreator(nil)
+	root := creator.CreateRoot("tree-idx", "aclHead")
+	st, err := CreateStorage(ctx, root, hs, store)
+	require.NoError(t, err)
+	rawSt := st.(*storage)
+
+	var counter atomic.Uint64
+	rawSt.SetAddSeq(&counter)
+
+	// Insert multiple legacy rows without q and initial sequenced batches BEFORE adding (t, q, o)
+	// so the test exercises production upgrade backfill across mixed legacy and sequenced rows.
+	arena := &anyenc.Arena{}
+	for _, legacy := range []StorageChange{
+		{Id: "leg1", TreeId: "tree-idx", OrderId: "a1", RawChange: []byte("l1"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+		{Id: "leg2", TreeId: "tree-idx", OrderId: "a2", RawChange: []byte("l2"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+	} {
+		require.NoError(t, changesColl.Insert(ctx, newStorageChangeValue(legacy, arena)))
+		arena.Reset()
+	}
+
+	// Batch 1 (seq=1): multi-row batch at orders b and e.
+	require.NoError(t, st.AddAll(ctx, []StorageChange{
+		{Id: "ch1", OrderId: "b", RawChange: []byte("d1"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+		{Id: "ch2", OrderId: "e", RawChange: []byte("d2"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+	}, []string{"ch2"}, "tree-idx"))
+
+	// Batch 2 (seq=2): inserts orders c and d between batch 1's b and e, plus an unattached row with OrderId == "".
+	require.NoError(t, st.AddAll(ctx, []StorageChange{
+		{Id: "unattached", OrderId: "", RawChange: []byte("u1"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+		{Id: "ch3", OrderId: "c", RawChange: []byte("d3"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+		{Id: "ch4", OrderId: "d", RawChange: []byte("d4"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+	}, []string{"ch2", "ch4"}, "tree-idx"))
+
+	// Backfill (t, q, o) over existing legacy and sequenced rows.
+	require.NoError(t, changesColl.EnsureIndex(ctx,
+		anystore.IndexInfo{Fields: []string{TreeKey, AddSeqKey, OrderKey}, Unique: true},
+	))
+
+	// Batch 3 (seq=3): inserts order b2 (before batch 2's c and d to verify OrderId sorting on q > 0)
+	// with (t, q, o) active.
+	require.NoError(t, st.AddAll(ctx, []StorageChange{
+		{Id: "ch5", OrderId: "b2", RawChange: []byte("d5"), SnapshotId: "tree-idx", SnapshotCounter: 1},
+	}, []string{"ch5"}, "tree-idx"))
+
+	origColl := rawSt.changesColl
+	rec := &explainRecordColl{Collection: origColl}
+	rawSt.changesColl = rec
+	t.Cleanup(func() { rawSt.changesColl = origColl })
+
+	collectIds := func(afterSeq uint64) ([]string, anystore.Explain) {
+		rec.explains = rec.explains[:0]
+		var ids []string
+		err := st.GetAfterAddSeq(ctx, afterSeq, func(_ context.Context, ch StorageChange) (bool, error) {
+			ids = append(ids, ch.Id)
+			return true, nil
+		})
+		require.NoError(t, err)
+		require.Len(t, rec.explains, 1)
+		return ids, rec.explains[0]
+	}
+
+	ids0, ex0 := collectIds(0)
+	assert.Equal(t, []string{"ch1", "ch5", "ch3", "ch4", "ch2"}, ids0)
+	assert.Equal(t, []string{"t,o"}, usedIndexNames(ex0))
+	assert.Contains(t, ex0.Sql, "_changes_t,o_idx", "GetAfterAddSeq(0) must select (t, o)")
+	assert.NotContains(t, ex0.Sql, "_changes_t,q,o_idx", "GetAfterAddSeq(0) must not join (t, q, o)")
+
+	ids1, ex1 := collectIds(1)
+	assert.Equal(t, []string{"ch5", "ch3", "ch4"}, ids1)
+	assert.Equal(t, []string{"t,q,o"}, usedIndexNames(ex1))
+	assert.Contains(t, ex1.Sql, "_changes_t,q,o_idx", "GetAfterAddSeq(>0) must select (t, q, o)")
+	assert.NotContains(t, ex1.Sql, "_changes_t,o_idx", "GetAfterAddSeq(>0) must not dual-join (t, o)")
+
+	ids2, ex2 := collectIds(2)
+	assert.Equal(t, []string{"ch5"}, ids2)
+	assert.Equal(t, []string{"t,q,o"}, usedIndexNames(ex2))
+
+	ids3, ex3 := collectIds(3)
+	assert.Empty(t, ids3)
+	assert.Equal(t, []string{"t,q,o"}, usedIndexNames(ex3))
+
+	rec.explains = rec.explains[:0]
+	var orderIds []string
+	err = st.GetAfterOrder(ctx, "", func(_ context.Context, ch StorageChange) (bool, error) {
+		orderIds = append(orderIds, ch.Id)
+		return true, nil
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, orderIds)
+	require.Len(t, rec.explains, 1)
+	assert.Equal(t, []string{"t,o"}, usedIndexNames(rec.explains[0]))
+	assert.Contains(t, rec.explains[0].Sql, "_changes_t,o_idx", "GetAfterOrder must select (t, o)")
+	assert.NotContains(t, rec.explains[0].Sql, "_changes_t,q,o_idx", "GetAfterOrder must not join (t, q, o)")
 }
