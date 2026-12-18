@@ -2157,3 +2157,57 @@ func BenchmarkObjectTree_IterateFrom_Encrypted100(b *testing.B) {
 func BenchmarkObjectTree_IterateFrom_Encrypted1000(b *testing.B) {
 	benchmarkIterateFrom(b, 1000)
 }
+
+type failOnceDeleteStorage struct {
+	Storage
+	err    error
+	failed bool
+}
+
+func (s *failOnceDeleteStorage) Delete(ctx context.Context) error {
+	if !s.failed {
+		s.failed = true
+		return s.err
+	}
+	return s.Storage.Delete(ctx)
+}
+
+func TestObjectTree_DeleteRetryAfterStorageFailure(t *testing.T) {
+	store := createNamedStore(ctx, t, "a")
+	exec := list.NewAclExecutor("spaceId")
+	require.NoError(t, exec.Execute("a.init::a"))
+	aAccount := exec.ActualAccounts()["a"]
+
+	root, err := CreateObjectTreeRoot(ObjectTreeCreatePayload{
+		PrivKey:     aAccount.Keys.SignKey,
+		ChangeType:  "changeType",
+		SpaceId:     "spaceId",
+		IsEncrypted: true,
+	}, aAccount.Acl)
+	require.NoError(t, err)
+
+	hs, err := headstorage.New(ctx, store)
+	require.NoError(t, err)
+	realStore, err := CreateStorage(ctx, root, hs, store)
+	require.NoError(t, err)
+	initTestAddSeq(realStore)
+
+	boom := errors.New("storage delete failed")
+	wrappedStore := &failOnceDeleteStorage{Storage: realStore, err: boom}
+	tree, err := BuildKeyFilterableObjectTree(wrappedStore, aAccount.Acl)
+	require.NoError(t, err)
+
+	err = tree.Delete()
+	require.ErrorIs(t, err, boom)
+	_, err = tree.GetChange(root.Id)
+	require.NoError(t, err)
+	_, err = NewStorage(ctx, root.Id, hs, store)
+	require.NoError(t, err)
+
+	err = tree.Delete()
+	require.NoError(t, err)
+	_, err = tree.GetChange(root.Id)
+	require.ErrorIs(t, err, ErrDeleted)
+	_, err = NewStorage(ctx, root.Id, hs, store)
+	require.ErrorIs(t, err, treestorage.ErrUnknownTreeId)
+}
