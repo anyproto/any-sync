@@ -152,6 +152,20 @@ func (mr *MockClientMockRecorder) Refresh() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Refresh", reflect.TypeOf((*MockClient)(nil).Refresh))
 }
 
+// Refused mocks base method.
+func (m *MockClient) Refused(perm authproto.Permission, spaceId string) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Refused", perm, spaceId)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// Refused indicates an expected call of Refused.
+func (mr *MockClientMockRecorder) Refused(perm, spaceId any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Refused", reflect.TypeOf((*MockClient)(nil).Refused), perm, spaceId)
+}
+
 // Run mocks base method.
 func (m *MockClient) Run(ctx context.Context) error {
 	m.ctrl.T.Helper()

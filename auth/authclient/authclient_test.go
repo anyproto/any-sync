@@ -880,6 +880,7 @@ func TestClient_OpenNetwork(t *testing.T) {
 		assert.Equal(t, 6*time.Hour, fx.stepAfter(0), name)
 		assert.Equal(t, State{Fetched: true}, fx.State(), name)
 		assert.True(t, fx.canSync(testSpace), name)
+		assert.False(t, fx.Refused(authproto.Permission_SyncWrite, testSpace), name)
 		headers, gen := fx.ProtoHeaders(treePeer)
 		assert.Nil(t, headers, name)
 		assert.Zero(t, gen, name)
@@ -1059,6 +1060,262 @@ func TestClient_CanWrite(t *testing.T) {
 		fx.clock.add(time.Hour)
 		assert.False(t, fx.canSync(testSpace))
 	})
+}
+
+// A refusal is the word of the coordinator: a receipt that has ended says what it said
+// while it ran, and a coordinator out of reach says nothing new.
+func TestClient_Refused(t *testing.T) {
+	day := testStart.Add(24 * time.Hour)
+	fileWrite := authproto.Permission_FileWrite
+	syncWrite := authproto.Permission_SyncWrite
+	offline := errors.New("no connection")
+
+	t.Run("no snapshot", func(t *testing.T) {
+		fx := newIdleFixture(t, fixtureParams{})
+		require.NoError(t, fx.client.Init(fx.a))
+		assert.True(t, fx.canSync(testSpace))
+		assert.False(t, fx.Refused(syncWrite, testSpace))
+	})
+	t.Run("before the coordinator answers", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fx.source.answer(nil, offline)
+		fx.stepAfter(0)
+		assert.True(t, fx.canSync(testSpace))
+		assert.False(t, fx.Refused(syncWrite, testSpace))
+	})
+	t.Run("not enforced", func(t *testing.T) {
+		for name, answer := range map[string]func(fx *fixture){
+			"no receipt": func(fx *fixture) {
+				fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{}, nil)
+			},
+			"a receipt without grants":  func(fx *fixture) { fx.grant(t, false) },
+			"a receipt of another kind": func(fx *fixture) { fx.grant(t, false, allSpaces(day, fileWrite)) },
+		} {
+			fx := newFixture(t, fixtureParams{})
+			answer(fx)
+			fx.stepAfter(0)
+			assert.True(t, fx.canSync(testSpace), name)
+			assert.False(t, fx.Refused(syncWrite, testSpace), name)
+			assert.False(t, fx.Refused(authproto.Permission_PermUnspecified, testSpace), name)
+		}
+	})
+	t.Run("the coordinator answers with no receipt", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Enforced: true}, nil)
+		fx.stepAfter(0)
+		for _, w := range []write{{testSpace, syncWrite}, {"", syncWrite}, {testSpace, fileWrite}} {
+			assert.False(t, fx.CanWrite(w.perm, w.spaceId), w)
+			assert.True(t, fx.Refused(w.perm, w.spaceId), w)
+		}
+	})
+	t.Run("a live receipt", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			grants   []*authproto.Grant
+			perm     authproto.Permission
+			spaceId  string
+			expected bool
+		}{
+			"no grants":                    {nil, syncWrite, testSpace, true},
+			"all spaces":                   {[]*authproto.Grant{allSpaces(day, syncWrite)}, syncWrite, testSpace, false},
+			"all spaces, no space":         {[]*authproto.Grant{allSpaces(day, syncWrite)}, syncWrite, "", false},
+			"a file write":                 {[]*authproto.Grant{allSpaces(day, fileWrite)}, fileWrite, testSpace, false},
+			"another permission":           {[]*authproto.Grant{allSpaces(day, fileWrite)}, syncWrite, testSpace, true},
+			"the space":                    {[]*authproto.Grant{inSpaces(day, syncWrite, "other", testSpace)}, syncWrite, testSpace, false},
+			"another space":                {[]*authproto.Grant{inSpaces(day, syncWrite, "other")}, syncWrite, testSpace, true},
+			"a space grant, no space":      {[]*authproto.Grant{inSpaces(day, syncWrite, testSpace)}, syncWrite, "", true},
+			"a grant that ended before it": {[]*authproto.Grant{allSpaces(testStart, syncWrite)}, syncWrite, testSpace, true},
+			"unspecified is no permission": {[]*authproto.Grant{allSpaces(day, authproto.Permission_PermUnspecified)}, authproto.Permission_PermUnspecified, testSpace, true},
+			"nor next to a full grant":     {[]*authproto.Grant{allSpaces(day, syncWrite, fileWrite)}, authproto.Permission_PermUnspecified, testSpace, true},
+			"a permission not known could": {[]*authproto.Grant{allSpaces(day, authproto.Permission(99))}, syncWrite, testSpace, false},
+			"a scope not known could":      {[]*authproto.Grant{{Perms: []authproto.Permission{syncWrite}, ValidUntil: uint64(day.Unix())}}, syncWrite, testSpace, false},
+		} {
+			fx := newFixture(t, fixtureParams{})
+			fx.grant(t, true, tc.grants...)
+			fx.stepAfter(0)
+			assert.Equal(t, tc.expected, fx.Refused(tc.perm, tc.spaceId), name)
+			assert.Equal(t, !tc.expected, fx.CanWrite(tc.perm, tc.spaceId), name)
+		}
+	})
+	t.Run("a covering receipt that ended is no refusal", func(t *testing.T) {
+		for name, grantEnd := range map[string]time.Time{
+			"the grant ends with the receipt": day,
+			"the grant outlives the receipt":  day.Add(30 * 24 * time.Hour),
+		} {
+			fx := newFixture(t, fixtureParams{})
+			fx.grant(t, true, inSpaces(grantEnd, syncWrite, testSpace))
+			fx.stepAfter(0)
+			fx.source.answer(nil, offline)
+			// the last second of the receipt, its end, and long after
+			for _, at := range []time.Duration{24*time.Hour - time.Second, 24 * time.Hour, 90 * 24 * time.Hour} {
+				fx.clock.set(testStart.Add(at))
+				fx.step(ctx)
+				assert.Equal(t, at < 24*time.Hour, fx.canSync(testSpace), name)
+				assert.False(t, fx.Refused(syncWrite, testSpace), name)
+				assert.True(t, fx.Refused(syncWrite, "other"), "what it never covered stays refused")
+				assert.True(t, fx.Refused(syncWrite, ""), name)
+				assert.True(t, fx.Refused(fileWrite, testSpace), name)
+			}
+		}
+	})
+	t.Run("a receipt without grants that ended is one", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		fx.grant(t, true)
+		fx.stepAfter(0)
+		fx.source.answer(nil, offline)
+		for _, at := range []time.Duration{0, 24 * time.Hour, 90 * 24 * time.Hour} {
+			fx.clock.set(testStart.Add(at))
+			fx.step(ctx)
+			assert.False(t, fx.canSync(testSpace), at)
+			assert.True(t, fx.Refused(syncWrite, testSpace), at)
+		}
+	})
+	t.Run("a grant that ends inside its receipt is one from its end", func(t *testing.T) {
+		fx := newFixture(t, fixtureParams{})
+		var seen []bool
+		fx.Observe(func(State) { seen = append(seen, fx.Refused(syncWrite, testSpace)) })
+		end := testStart.Add(time.Hour)
+		fx.grant(t, true, allSpaces(end, syncWrite))
+		fx.stepAfter(0)
+		fx.source.answer(nil, offline)
+		fx.clock.set(end.Add(-time.Second))
+		fx.step(ctx)
+		assert.False(t, fx.Refused(syncWrite, testSpace))
+		assert.Equal(t, []bool{false}, seen)
+
+		fx.clock.set(end)
+		fx.step(ctx)
+		assert.True(t, fx.Refused(syncWrite, testSpace))
+		assert.Equal(t, []bool{false, true}, seen, "the observers learn of it at the end of the grant")
+
+		// the end of the receipt changes nothing
+		fx.clock.set(day.Add(time.Hour))
+		fx.step(ctx)
+		assert.True(t, fx.Refused(syncWrite, testSpace))
+	})
+	t.Run("the ends are judged by the clock of the coordinator", func(t *testing.T) {
+		for name, skew := range map[string]time.Duration{
+			"device ahead":  48 * time.Hour,
+			"device behind": -48 * time.Hour,
+		} {
+			fx := newFixture(t, fixtureParams{now: testStart.Add(skew)})
+			end := testStart.Add(time.Hour)
+			fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{
+				Receipt:  fx.issue(t, testStart, day, allSpaces(end, syncWrite)),
+				Enforced: true,
+			}, nil)
+			fx.stepAfter(0)
+			fx.clock.add(time.Hour - time.Second)
+			assert.False(t, fx.Refused(syncWrite, testSpace), name)
+			fx.clock.add(time.Second)
+			assert.True(t, fx.Refused(syncWrite, testSpace), name)
+		}
+	})
+	t.Run("the next run, with no answer", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			grants []*authproto.Grant
+			// after is the time between the two runs
+			after    time.Duration
+			canWrite bool
+			refused  bool
+		}{
+			"a covering receipt that still runs": {[]*authproto.Grant{allSpaces(day, syncWrite)}, time.Hour, true, false},
+			"a covering receipt that has ended":  {[]*authproto.Grant{allSpaces(day, syncWrite)}, 30 * 24 * time.Hour, false, false},
+			"a receipt that covers another kind": {[]*authproto.Grant{allSpaces(day, fileWrite)}, time.Hour, false, true},
+			"a receipt without grants, ended":    {nil, 30 * 24 * time.Hour, false, true},
+		} {
+			params := fixtureParams{store: &memStore{}}
+			var err error
+			params.account, err = accountdata.NewRandom()
+			require.NoError(t, err)
+			params.networkKey, _, err = crypto.GenerateRandomEd25519KeyPair()
+			require.NoError(t, err)
+			fx := newFixture(t, params)
+			fx.grant(t, true, tc.grants...)
+			fx.stepAfter(0)
+
+			params.now = testStart.Add(tc.after)
+			next := newFixture(t, params)
+			next.source.answer(nil, offline)
+			next.stepAfter(0)
+			require.False(t, next.State().Fetched, name)
+			assert.Equal(t, tc.canWrite, next.canSync(testSpace), name)
+			assert.Equal(t, tc.refused, next.Refused(syncWrite, testSpace), name)
+		}
+	})
+	t.Run("a saved receipt that can't be read is no refusal", func(t *testing.T) {
+		other := newFixture(t, fixtureParams{})
+		for name, raw := range map[string][]byte{
+			"not a receipt":      []byte("not a receipt"),
+			"too long":           make([]byte, auth.MaxReceiptSize+1),
+			"of another account": other.issue(t, testStart, day, allSpaces(day, syncWrite)),
+		} {
+			store := &memStore{}
+			fx := newIdleFixture(t, fixtureParams{store: store, networkKey: other.networkKey})
+			require.NoError(t, fx.client.Init(fx.a))
+			store.saved = map[string]Saved{fx.networkId + "/" + fx.accountId: {Receipt: raw, Enforced: true}}
+			fx.client.load(ctx)
+			var seen []bool
+			fx.Observe(func(State) { seen = append(seen, fx.Refused(syncWrite, testSpace)) })
+			fx.source.answer(nil, offline)
+			fx.stepAfter(0)
+			assert.Equal(t, State{Enforced: true}, fx.State(), name)
+			assert.False(t, fx.canSync(testSpace), name)
+			assert.False(t, fx.Refused(syncWrite, testSpace), "what the coordinator gave is not known")
+			assert.Empty(t, seen, name)
+			assert.Equal(t, Saved{Receipt: raw, Enforced: true}, store.only(t), "an offline step keeps what is saved")
+
+			// the coordinator says what it gives: nothing
+			fx.source.answer(&coordinatorproto.GetSyncReceiptResponse{Enforced: true}, nil)
+			fx.Refresh()
+			fx.stepAfter(0)
+			assert.True(t, fx.Refused(syncWrite, testSpace), name)
+			assert.Equal(t, []bool{true}, seen, name)
+		}
+	})
+	t.Run("the next run after an answer with no receipt", func(t *testing.T) {
+		store := &memStore{}
+		fx := newIdleFixture(t, fixtureParams{store: store})
+		require.NoError(t, fx.client.Init(fx.a))
+		store.saved = map[string]Saved{fx.networkId + "/" + fx.accountId: {Enforced: true}}
+		fx.client.load(ctx)
+		fx.source.answer(nil, offline)
+		fx.stepAfter(0)
+		assert.False(t, fx.canSync(testSpace))
+		assert.True(t, fx.Refused(syncWrite, testSpace), "the last word of the coordinator stands")
+	})
+}
+
+// A receipt that has ended is judged at its last second, one that never ran covers nothing.
+func TestReceipt_CouldCover(t *testing.T) {
+	syncWrite := authproto.Permission_SyncWrite
+	w := write{perm: syncWrite, spaceId: testSpace}
+	end := testStart.Add(time.Hour)
+	rc := &receipt{validUntil: uint64(end.Unix()), grants: []*authproto.Grant{allSpaces(end, syncWrite)}}
+	for _, in := range []time.Duration{0, time.Hour - time.Second, time.Hour, 1000 * time.Hour} {
+		assert.Equal(t, in < time.Hour, rc.mayCover(w, testStart.Add(in)), in)
+		assert.True(t, rc.couldCover(w, testStart.Add(in)), in)
+	}
+	// the grant ends a second before the receipt does
+	rc.grants = []*authproto.Grant{allSpaces(end.Add(-time.Second), syncWrite)}
+	assert.True(t, rc.couldCover(w, end.Add(-2*time.Second)))
+	for _, in := range []time.Duration{-time.Second, 0, time.Hour} {
+		assert.False(t, rc.couldCover(w, end.Add(in)), in)
+	}
+	// the end of the grant is one of the coordinator's clock, whatever the device shows
+	mid := testStart.Add(30 * time.Minute)
+	for _, offset := range []int64{1000, -1000} {
+		rc = &receipt{validUntil: uint64(end.Unix()), grants: []*authproto.Grant{allSpaces(mid, syncWrite)}, offset: offset}
+		local := mid.Add(-time.Duration(offset) * time.Second)
+		assert.True(t, rc.couldCover(w, local.Add(-time.Second)), offset)
+		assert.False(t, rc.couldCover(w, local), offset)
+	}
+
+	for _, local := range []time.Time{time.Unix(0, 0), testStart} {
+		rc = &receipt{grants: []*authproto.Grant{allSpaces(end, syncWrite)}}
+		assert.False(t, rc.couldCover(w, local), "a receipt that ends at zero")
+		rc = &receipt{validUntil: 1, grants: []*authproto.Grant{allSpaces(end, syncWrite)}}
+		assert.True(t, rc.couldCover(w, local), "one that ran for the first second")
+	}
 }
 
 // The end of a receipt is judged by the clock that set it: a wrong device clock pauses nothing.
@@ -1544,6 +1801,7 @@ func TestClient_DoesNothing(t *testing.T) {
 		assert.Nil(t, provider, name)
 		assert.Zero(t, sets, name)
 		assert.True(t, fx.canSync(testSpace), name)
+		assert.False(t, fx.Refused(authproto.Permission_SyncWrite, testSpace), name)
 		headers, gen := fx.ProtoHeaders(treePeer)
 		assert.Nil(t, headers, name)
 		assert.Zero(t, gen, name)

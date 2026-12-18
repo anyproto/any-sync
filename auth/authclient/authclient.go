@@ -91,6 +91,19 @@ type Client interface {
 	// The refusal of one node counts for the network: the write is worth sending to none
 	// of its nodes. Reads and exchanges between devices never depend on it.
 	CanWrite(perm authproto.Permission, spaceId string) bool
+	// Refused reports whether the coordinator enforces grants and the current receipt
+	// could not cover this write: a receipt that runs is judged now, one that has ended
+	// at its last second. A nil receipt covers nothing. The end of a receipt alone never
+	// makes a refusal, nor does a node's denial: where CanWrite is false and Refused is
+	// too, the write is not worth sending and the account is not to be locked. The answer
+	// is for this permission in this space: one for an empty space id is not one for the
+	// account. Callers subscribe with Observe before they first ask, and ask again for
+	// each permission and space at every callback, also when State repeats. It is the
+	// last word of the coordinator, which the Store keeps between runs: a saved receipt
+	// that can't be read is no refusal. After a start the saved receipt is judged by the
+	// clock of the device until the coordinator answers: a clock far off can misjudge a
+	// grant that ends inside its receipt.
+	Refused(perm authproto.Permission, spaceId string) bool
 	// State returns what the client knows now.
 	State() State
 	// Refresh fetches a receipt now, whatever the schedule says. The app calls it when
@@ -107,9 +120,9 @@ type Client interface {
 	// auth.IsGrantDenied knows or by a notice on the sync stream. The client asks the
 	// node, which also presents the receipt again, and CanWrite turns false if it confirms.
 	WriteDenied(peerId string, perm authproto.Permission, spaceId string)
-	// Observe calls fn after every change of what State and CanWrite return, the end of
-	// a grant included, until cancel is called. fn runs on the worker of the client
-	// and must not block. A call on its way when cancel is called may come after
+	// Observe calls fn after every change of what State, CanWrite and Refused return,
+	// the end of a grant included, until cancel is called. fn runs on the worker of the
+	// client and must not block. A call on its way when cancel is called may come after
 	// cancel has returned.
 	Observe(fn func(State)) (cancel func())
 	peer.HeaderProvider
@@ -155,6 +168,9 @@ type snapshot struct {
 	gen      uint64
 	enforced bool
 	fetched  bool
+	// unread tells that the Store holds a receipt the client could not read: what the
+	// coordinator last gave is not known until it answers
+	unread bool
 }
 
 func (s *snapshot) state() (st State) {
@@ -288,6 +304,7 @@ func (c *client) load(ctx context.Context) {
 		// the clock offset of a saved receipt is not known: it is judged by the local clock
 		if snap.receipt, err = c.read(saved.Receipt, time.Time{}); err != nil {
 			log.Warn("the saved sync receipt is not usable", zap.Error(err))
+			snap.unread = true
 		}
 	}
 	if snap.receipt != nil {
@@ -339,6 +356,14 @@ func (c *client) CanWrite(perm authproto.Permission, spaceId string) bool {
 		return true
 	}
 	return snap.receipt != nil && snap.receipt.mayCover(w, c.now())
+}
+
+func (c *client) Refused(perm authproto.Permission, spaceId string) bool {
+	snap := c.snap.Load()
+	if snap == nil || !snap.enforced || snap.unread {
+		return false
+	}
+	return snap.receipt == nil || !snap.receipt.couldCover(write{spaceId: spaceId, perm: perm}, c.now())
 }
 
 func (c *client) State() State {
@@ -502,7 +527,8 @@ func (c *client) step(ctx context.Context) (next time.Time) {
 }
 
 // endDue reports whether a grant or the receipt has ended since the last look: CanWrite
-// may answer differently with no new receipt. It plans the look at the next end.
+// and Refused may answer differently with no new receipt. It plans the look at the next
+// end.
 func (c *client) endDue() bool {
 	now := c.now()
 	c.mu.Lock()
@@ -644,7 +670,7 @@ func (c *client) apply(now time.Time, rc *receipt, resp *coordinatorproto.GetSyn
 	c.plan.fetchAt = now.Add(delay)
 	c.snap.Store(next)
 	return next.receipt != prev.receipt || next.enforced != prev.enforced || next.fetched != prev.fetched ||
-		len(next.denied) != len(prev.denied)
+		next.unread != prev.unread || len(next.denied) != len(prev.denied)
 }
 
 // noteLost keeps the rights an answer has dropped though the receipt held gave them for

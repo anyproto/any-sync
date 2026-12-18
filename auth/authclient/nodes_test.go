@@ -137,6 +137,7 @@ func TestClient_WriteDenied(t *testing.T) {
 		assert.Equal(t, denialRecheck, fx.stepAfter(0), "the node is asked again in a while")
 		assert.False(t, fx.canSync(testSpace))
 		assert.True(t, fx.canSync("otherSpace"), "the answer is for that write")
+		assert.False(t, fx.Refused(syncWrite, testSpace), "the coordinator has refused nothing")
 		assert.True(t, fx.CanWrite(authproto.Permission_FileWrite, testSpace))
 		assert.Equal(t, 1, changes)
 
@@ -256,6 +257,7 @@ func TestClient_WriteDenied(t *testing.T) {
 		fx.WriteDenied(treePeer, syncWrite, testSpace)
 		fx.stepAfter(refetchPause)
 		assert.False(t, fx.canSync(testSpace))
+		assert.False(t, fx.Refused(syncWrite, testSpace), "the receipt covers the write: the node is behind, or wrong")
 		assert.Equal(t, 2, fx.source.called(), "one of the two is behind")
 		// and not on every question
 		fx.stepAfter(denialRecheck)
