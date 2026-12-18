@@ -114,6 +114,9 @@ func nonVerifiableTreeDeps(
 	}
 }
 
+// BuildEmptyDataObjectTree builds an ObjectTree that drops change payload bytes from in-memory nodes,
+// including locally added changes (GetChange(id).Data is nil, and IterateRoot/IterateFrom with a non-nil
+// convert function cannot decode payloads). Decode payloads exclusively via IterateAfterAddSeq.
 func BuildEmptyDataObjectTree(storage Storage, aclList list.AclList) (ObjectTree, error) {
 	rootChange, err := storage.Root(context.Background())
 	if err != nil {
@@ -140,6 +143,9 @@ func BuildTestableTree(storage Storage, aclList list.AclList) (ObjectTree, error
 	return buildObjectTree(deps)
 }
 
+// BuildEmptyDataTestableTree builds a non-verifiable empty-data ObjectTree for tests; like
+// BuildEmptyDataObjectTree, in-memory nodes drop payload bytes (including local writes), so decode payloads
+// exclusively via IterateAfterAddSeq.
 func BuildEmptyDataTestableTree(storage Storage, aclList list.AclList) (ObjectTree, error) {
 	root, _ := storage.Root(context.Background())
 	changeBuilder := &nonVerifiableChangeBuilder{

@@ -66,9 +66,9 @@ type Storage interface {
 	Has(ctx context.Context, id string) (bool, error)
 	Get(ctx context.Context, id string) (StorageChange, error)
 	GetAfterOrder(ctx context.Context, orderId string, iter StorageIterator) error
-	// GetAfterAddSeq iterates changes with AddSeq strictly greater than the given value.
-	// Enables incremental sync: a consumer remembers its last processed seq and
-	// fetches only changes added since then, without rescanning the full tree.
+	// GetAfterAddSeq iterates attached changes (OrderId > root.OrderId) with AddSeq strictly greater than addSeq
+	// in OrderId order. Enables incremental sync: a consumer remembers its last processed seq and fetches only
+	// changes added since then, without rescanning the full tree.
 	GetAfterAddSeq(ctx context.Context, addSeq uint64, iter StorageIterator) error
 	AddAll(ctx context.Context, changes []StorageChange, heads []string, commonSnapshot string) error
 	AddAllNoError(ctx context.Context, changes []StorageChange, heads []string, commonSnapshot string) error
@@ -236,23 +236,19 @@ func (s *storage) Has(ctx context.Context, id string) (bool, error) {
 	return string(doc.Value().GetStringBytes(TreeKey)) == s.id, nil
 }
 
-func (s *storage) GetAfterOrder(ctx context.Context, orderId string, storageIter StorageIterator) error {
-	// this method can be called without having a lock on a tree, so don't reuse any non-thread-safe parts
-	filter := query.And{
-		query.Key{Path: []string{OrderKey}, Filter: query.NewComp(query.CompOpGte, orderId)},
-		query.Key{Path: []string{TreeKey}, Filter: query.NewComp(query.CompOpEq, s.id)},
-	}
-	qry := s.changesColl.Find(filter).Sort(OrderKey)
-	iter, err := qry.Iter(ctx)
+func (s *storage) iterSortedByOrder(ctx context.Context, filter query.Filter, skipZeroAddSeq bool, storageIter StorageIterator) error {
+	iter, err := s.changesColl.Find(filter).Sort(OrderKey).Iter(ctx)
 	if err != nil {
 		return fmt.Errorf("find iter: %w", err)
 	}
 	defer iter.Close()
-
 	for iter.Next() {
 		doc, err := iter.Doc()
 		if err != nil {
 			return fmt.Errorf("doc not found: %w", err)
+		}
+		if skipZeroAddSeq && uint64(doc.Value().GetInt(AddSeqKey)) == 0 {
+			continue
 		}
 		cont, err := storageIter(ctx, s.changeFromDoc(doc))
 		if err != nil || !cont {
@@ -262,28 +258,29 @@ func (s *storage) GetAfterOrder(ctx context.Context, orderId string, storageIter
 	return iter.Err()
 }
 
-func (s *storage) GetAfterAddSeq(ctx context.Context, addSeq uint64, storageIter StorageIterator) error {
+func (s *storage) GetAfterOrder(ctx context.Context, orderId string, storageIter StorageIterator) error {
+	// this method can be called without having a lock on a tree, so don't reuse any non-thread-safe parts
 	filter := query.And{
-		query.Key{Path: []string{AddSeqKey}, Filter: query.NewComp(query.CompOpGt, addSeq)},
+		query.Key{Path: []string{OrderKey}, Filter: query.NewComp(query.CompOpGte, orderId)},
 		query.Key{Path: []string{TreeKey}, Filter: query.NewComp(query.CompOpEq, s.id)},
 	}
-	qry := s.changesColl.Find(filter).Sort(OrderKey)
-	iter, err := qry.Iter(ctx)
-	if err != nil {
-		return fmt.Errorf("find iter: %w", err)
-	}
-	defer iter.Close()
-	for iter.Next() {
-		doc, err := iter.Doc()
-		if err != nil {
-			return fmt.Errorf("doc not found: %w", err)
+	return s.iterSortedByOrder(ctx, filter, false, storageIter)
+}
+
+func (s *storage) GetAfterAddSeq(ctx context.Context, addSeq uint64, storageIter StorageIterator) error {
+	if addSeq == 0 {
+		filter := query.And{
+			query.Key{Path: []string{OrderKey}, Filter: query.NewComp(query.CompOpGt, s.root.OrderId)},
+			query.Key{Path: []string{TreeKey}, Filter: query.NewComp(query.CompOpEq, s.id)},
 		}
-		cont, err := storageIter(ctx, s.changeFromDoc(doc))
-		if err != nil || !cont {
-			return err
-		}
+		return s.iterSortedByOrder(ctx, filter, true, storageIter)
 	}
-	return iter.Err()
+	filter := query.And{
+		query.Key{Path: []string{AddSeqKey}, Filter: query.NewComp(query.CompOpGt, addSeq)},
+		query.Key{Path: []string{OrderKey}, Filter: query.NewComp(query.CompOpGt, s.root.OrderId)},
+		query.Key{Path: []string{TreeKey}, Filter: query.NewComp(query.CompOpEq, s.id)},
+	}
+	return s.iterSortedByOrder(ctx, filter, false, storageIter)
 }
 
 func (s *storage) AddAll(ctx context.Context, changes []StorageChange, heads []string, commonSnapshot string) (err error) {
