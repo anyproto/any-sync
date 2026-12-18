@@ -53,28 +53,57 @@ func (d *deleter) Delete(ctx context.Context) {
 				continue
 			}
 		}
-		err = d.state.Delete(id)
-		if err != nil {
-			log.Error("failed to mark object as deleted", zap.Error(err))
+		queuedChildren, allChildrenQueued := d.queueBoundChildren(ctx, id)
+		if allChildrenQueued {
+			err = d.state.Delete(id)
+			if err != nil {
+				log.Error("failed to mark object as deleted", zap.Error(err))
+			}
+			log.Debug("object successfully deleted", zap.Error(err))
 		}
-		log.Debug("object successfully deleted", zap.Error(err))
 		// Delete bound children alongside parent
-		d.deleteBoundChildren(ctx, spaceId, id)
+		d.deleteBoundChildren(ctx, spaceId, id, queuedChildren)
 	}
 }
 
-func (d *deleter) deleteBoundChildren(ctx context.Context, spaceId, parentId string) {
+func (d *deleter) queueBoundChildren(ctx context.Context, parentId string) (queued []headstorage.HeadsEntry, allQueued bool) {
 	children, err := d.st.HeadStorage().GetEntriesByParentId(ctx, parentId)
 	if err != nil {
 		d.log.Error("failed to get bound children", zap.String("parentId", parentId), zap.Error(err))
-		return
+		return nil, false
 	}
+	var toQueue map[string]struct{}
+	for _, child := range children {
+		if child.DeletedStatus >= headstorage.DeletedStatusDeleted || d.state.Exists(child.Id) {
+			continue
+		}
+		if toQueue == nil {
+			toQueue = make(map[string]struct{}, len(children))
+		}
+		toQueue[child.Id] = struct{}{}
+	}
+	if len(toQueue) > 0 {
+		d.state.Add(toQueue)
+	}
+	allQueued = true
+	for _, child := range children {
+		if child.DeletedStatus >= headstorage.DeletedStatusDeleted {
+			continue
+		}
+		if !d.state.Exists(child.Id) {
+			d.log.Error("failed to queue bound child for deletion", zap.String("treeId", child.Id), zap.String("parentId", parentId))
+			allQueued = false
+			continue
+		}
+		queued = append(queued, child)
+	}
+	return queued, allQueued
+}
+
+func (d *deleter) deleteBoundChildren(ctx context.Context, spaceId, parentId string, children []headstorage.HeadsEntry) {
 	for _, child := range children {
 		if ctx.Err() != nil {
 			return
-		}
-		if child.DeletedStatus >= headstorage.DeletedStatusDeleted {
-			continue
 		}
 		childLog := d.log.With(zap.String("treeId", child.Id), zap.String("parentId", parentId))
 		shouldDelete, err := d.tryMarkDeleted(ctx, spaceId, child.Id)

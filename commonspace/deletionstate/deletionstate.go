@@ -181,8 +181,10 @@ func (st *objectDeletionState) Add(ids map[string]struct{}) {
 	st.Lock()
 	defer func() {
 		st.Unlock()
-		for _, ob := range st.stateUpdateObservers {
-			ob(added)
+		if len(added) > 0 {
+			for _, ob := range st.stateUpdateObservers {
+				ob(added)
+			}
 		}
 	}()
 
