@@ -349,6 +349,57 @@ func (MembershipV2_AnyNameIsValidResponse_Code) EnumDescriptor() ([]byte, []int)
 	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescGZIP(), []int{0, 25, 0}
 }
 
+type MembershipV2_WatchStatusEvent_Kind int32
+
+const (
+	MembershipV2_WatchStatusEvent_KindUnknown MembershipV2_WatchStatusEvent_Kind = 0
+	// first event of every stream: the current versions, read after the server registered the stream
+	MembershipV2_WatchStatusEvent_Snapshot MembershipV2_WatchStatusEvent_Kind = 1
+	// a relevant change was committed after the previous event of this stream; refetch
+	MembershipV2_WatchStatusEvent_Update MembershipV2_WatchStatusEvent_Kind = 2
+)
+
+// Enum value maps for MembershipV2_WatchStatusEvent_Kind.
+var (
+	MembershipV2_WatchStatusEvent_Kind_name = map[int32]string{
+		0: "KindUnknown",
+		1: "Snapshot",
+		2: "Update",
+	}
+	MembershipV2_WatchStatusEvent_Kind_value = map[string]int32{
+		"KindUnknown": 0,
+		"Snapshot":    1,
+		"Update":      2,
+	}
+)
+
+func (x MembershipV2_WatchStatusEvent_Kind) Enum() *MembershipV2_WatchStatusEvent_Kind {
+	p := new(MembershipV2_WatchStatusEvent_Kind)
+	*p = x
+	return p
+}
+
+func (x MembershipV2_WatchStatusEvent_Kind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MembershipV2_WatchStatusEvent_Kind) Descriptor() protoreflect.EnumDescriptor {
+	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_enumTypes[6].Descriptor()
+}
+
+func (MembershipV2_WatchStatusEvent_Kind) Type() protoreflect.EnumType {
+	return &file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_enumTypes[6]
+}
+
+func (x MembershipV2_WatchStatusEvent_Kind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MembershipV2_WatchStatusEvent_Kind.Descriptor instead.
+func (MembershipV2_WatchStatusEvent_Kind) EnumDescriptor() ([]byte, []int) {
+	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescGZIP(), []int{0, 31, 0}
+}
+
 type MembershipV2 struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -2109,11 +2160,129 @@ func (*MembershipV2_SubscribeToUpdatesResponse) Descriptor() ([]byte, []int) {
 	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescGZIP(), []int{0, 29}
 }
 
+type MembershipV2_WatchStatusRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MembershipV2_WatchStatusRequest) Reset() {
+	*x = MembershipV2_WatchStatusRequest{}
+	mi := &file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MembershipV2_WatchStatusRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MembershipV2_WatchStatusRequest) ProtoMessage() {}
+
+func (x *MembershipV2_WatchStatusRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MembershipV2_WatchStatusRequest.ProtoReflect.Descriptor instead.
+func (*MembershipV2_WatchStatusRequest) Descriptor() ([]byte, []int) {
+	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescGZIP(), []int{0, 30}
+}
+
+// The stream sends nothing while nothing changes, and the server ends it (io.EOF on the
+// client) after its lifetime or on shutdown: a client still waiting reconnects.
+type MembershipV2_WatchStatusEvent struct {
+	state protoimpl.MessageState             `protogen:"open.v1"`
+	Kind  MembershipV2_WatchStatusEvent_Kind `protobuf:"varint,1,opt,name=kind,proto3,enum=MembershipV2_WatchStatusEvent_Kind" json:"kind,omitempty"`
+	// opaque hint, for logs; "" = no membership yet. Clients must not skip a refetch on equality.
+	MembershipVersion string `protobuf:"bytes,2,opt,name=membershipVersion,proto3" json:"membershipVersion,omitempty"`
+	// the latest grant revision the coordinator applied; 0 = none
+	GrantRevision uint64 `protobuf:"varint,3,opt,name=grantRevision,proto3" json:"grantRevision,omitempty"`
+	// end (unix s) of the grant of grantRevision; 0 = no grant, or a newer revision is not delivered yet
+	GrantUntil uint64 `protobuf:"varint,4,opt,name=grantUntil,proto3" json:"grantUntil,omitempty"`
+	// the server cannot currently promise prompt events
+	Degraded      bool `protobuf:"varint,6,opt,name=degraded,proto3" json:"degraded,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MembershipV2_WatchStatusEvent) Reset() {
+	*x = MembershipV2_WatchStatusEvent{}
+	mi := &file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MembershipV2_WatchStatusEvent) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MembershipV2_WatchStatusEvent) ProtoMessage() {}
+
+func (x *MembershipV2_WatchStatusEvent) ProtoReflect() protoreflect.Message {
+	mi := &file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MembershipV2_WatchStatusEvent.ProtoReflect.Descriptor instead.
+func (*MembershipV2_WatchStatusEvent) Descriptor() ([]byte, []int) {
+	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescGZIP(), []int{0, 31}
+}
+
+func (x *MembershipV2_WatchStatusEvent) GetKind() MembershipV2_WatchStatusEvent_Kind {
+	if x != nil {
+		return x.Kind
+	}
+	return MembershipV2_WatchStatusEvent_KindUnknown
+}
+
+func (x *MembershipV2_WatchStatusEvent) GetMembershipVersion() string {
+	if x != nil {
+		return x.MembershipVersion
+	}
+	return ""
+}
+
+func (x *MembershipV2_WatchStatusEvent) GetGrantRevision() uint64 {
+	if x != nil {
+		return x.GrantRevision
+	}
+	return 0
+}
+
+func (x *MembershipV2_WatchStatusEvent) GetGrantUntil() uint64 {
+	if x != nil {
+		return x.GrantUntil
+	}
+	return 0
+}
+
+func (x *MembershipV2_WatchStatusEvent) GetDegraded() bool {
+	if x != nil {
+		return x.Degraded
+	}
+	return false
+}
+
 var File_paymentservice_paymentserviceproto_protos_paymentservice2_proto protoreflect.FileDescriptor
 
 const file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDesc = "" +
 	"\n" +
-	"?paymentservice/paymentserviceproto/protos/paymentservice2.proto\"\xb9 \n" +
+	"?paymentservice/paymentserviceproto/protos/paymentservice2.proto\"\xf8\"\n" +
 	"\fMembershipV2\x1aF\n" +
 	"\x06Amount\x12\x1a\n" +
 	"\bcurrency\x18\x01 \x01(\tR\bcurrency\x12 \n" +
@@ -2248,7 +2417,21 @@ const file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDe
 	"\bplatform\x18\x02 \x01(\x0e2\x16.MembershipV2.PlatformR\bplatform\x12\x1c\n" +
 	"\tsubscribe\x18\x03 \x01(\bR\tsubscribe\x12\x18\n" +
 	"\acontext\x18\x04 \x01(\tR\acontext\x1a\x1c\n" +
-	"\x1aSubscribeToUpdatesResponse\"d\n" +
+	"\x1aSubscribeToUpdatesResponse\x1a\x1a\n" +
+	"\x12WatchStatusRequestJ\x04\b\x01\x10\x10\x1a\xa0\x02\n" +
+	"\x10WatchStatusEvent\x127\n" +
+	"\x04kind\x18\x01 \x01(\x0e2#.MembershipV2.WatchStatusEvent.KindR\x04kind\x12,\n" +
+	"\x11membershipVersion\x18\x02 \x01(\tR\x11membershipVersion\x12$\n" +
+	"\rgrantRevision\x18\x03 \x01(\x04R\rgrantRevision\x12\x1e\n" +
+	"\n" +
+	"grantUntil\x18\x04 \x01(\x04R\n" +
+	"grantUntil\x12\x1a\n" +
+	"\bdegraded\x18\x06 \x01(\bR\bdegraded\"=\n" +
+	"\x04Kind\x12\x0f\n" +
+	"\vKindUnknown\x10\x00\x12\f\n" +
+	"\bSnapshot\x10\x01\x12\n" +
+	"\n" +
+	"\x06Update\x10\x02\"\x04\b\x03\x10\x03\"\x04\b\x04\x10\x04J\x04\b\x05\x10\x06\"d\n" +
 	"\x0fPaymentProvider\x12\b\n" +
 	"\x04None\x10\x00\x12\n" +
 	"\n" +
@@ -2272,7 +2455,7 @@ const file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDe
 	"\aDesktop\x10\x01\x12\r\n" +
 	"\tMobileIOS\x10\x02\x12\x11\n" +
 	"\rMobileAndroid\x10\x03\x12\a\n" +
-	"\x03Web\x10\x042\xdf\x05\n" +
+	"\x03Web\x10\x042\xb2\x06\n" +
 	"\x16AnyPaymentProcessingV2\x12g\n" +
 	"\x12SubscribeToUpdates\x12'.MembershipV2.SubscribeToUpdatesRequest\x1a(.MembershipV2.SubscribeToUpdatesResponse\x12R\n" +
 	"\vGetProducts\x12 .MembershipV2.GetProductsRequest\x1a!.MembershipV2.GetProductsResponse\x12L\n" +
@@ -2281,7 +2464,8 @@ const file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDe
 	"\x0eAnyNameIsValid\x12#.MembershipV2.AnyNameIsValidRequest\x1a$.MembershipV2.AnyNameIsValidResponse\x12^\n" +
 	"\x0fAnyNameAllocate\x12$.MembershipV2.AnyNameAllocateRequest\x1a%.MembershipV2.AnyNameAllocateResponse\x12U\n" +
 	"\fStoreCartGet\x12!.MembershipV2.StoreCartGetRequest\x1a\".MembershipV2.StoreCartGetResponse\x12^\n" +
-	"\x0fStoreCartUpdate\x12$.MembershipV2.StoreCartUpdateRequest\x1a%.MembershipV2.StoreCartUpdateResponseB$Z\"paymentservice/paymentserviceprotob\x06proto3"
+	"\x0fStoreCartUpdate\x12$.MembershipV2.StoreCartUpdateRequest\x1a%.MembershipV2.StoreCartUpdateResponse\x12Q\n" +
+	"\vWatchStatus\x12 .MembershipV2.WatchStatusRequest\x1a\x1e.MembershipV2.WatchStatusEvent0\x01B$Z\"paymentservice/paymentserviceprotob\x06proto3"
 
 var (
 	file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescOnce sync.Once
@@ -2295,8 +2479,8 @@ func file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDes
 	return file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDescData
 }
 
-var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
-var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_msgTypes = make([]protoimpl.MessageInfo, 31)
+var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_msgTypes = make([]protoimpl.MessageInfo, 33)
 var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_goTypes = []any{
 	(MembershipV2_PaymentProvider)(0),                   // 0: MembershipV2.PaymentProvider
 	(MembershipV2_Period)(0),                            // 1: MembershipV2.Period
@@ -2304,86 +2488,92 @@ var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_goTypes
 	(MembershipV2_ProductStatus_Status)(0),              // 3: MembershipV2.ProductStatus.Status
 	(MembershipV2_Invoice_Status)(0),                    // 4: MembershipV2.Invoice.Status
 	(MembershipV2_AnyNameIsValidResponse_Code)(0),       // 5: MembershipV2.AnyNameIsValidResponse.Code
-	(*MembershipV2)(nil),                                // 6: MembershipV2
-	(*MembershipV2_Amount)(nil),                         // 7: MembershipV2.Amount
-	(*MembershipV2_Features)(nil),                       // 8: MembershipV2.Features
-	(*MembershipV2_Product)(nil),                        // 9: MembershipV2.Product
-	(*MembershipV2_PurchaseInfo)(nil),                   // 10: MembershipV2.PurchaseInfo
-	(*MembershipV2_ProductStatus)(nil),                  // 11: MembershipV2.ProductStatus
-	(*MembershipV2_PurchasedProduct)(nil),               // 12: MembershipV2.PurchasedProduct
-	(*MembershipV2_CartProduct)(nil),                    // 13: MembershipV2.CartProduct
-	(*MembershipV2_Invoice)(nil),                        // 14: MembershipV2.Invoice
-	(*MembershipV2_Cart)(nil),                           // 15: MembershipV2.Cart
-	(*MembershipV2_CryptoCheckout)(nil),                 // 16: MembershipV2.CryptoCheckout
-	(*MembershipV2_GetProductsRequest)(nil),             // 17: MembershipV2.GetProductsRequest
-	(*MembershipV2_GetProductsResponse)(nil),            // 18: MembershipV2.GetProductsResponse
-	(*MembershipV2_GetStatusRequest)(nil),               // 19: MembershipV2.GetStatusRequest
-	(*MembershipV2_GetStatusResponse)(nil),              // 20: MembershipV2.GetStatusResponse
-	(*MembershipV2_StoreCartGetRequest)(nil),            // 21: MembershipV2.StoreCartGetRequest
-	(*MembershipV2_StoreCartGetResponse)(nil),           // 22: MembershipV2.StoreCartGetResponse
-	(*MembershipV2_StoreCartPromocodeApplyRequest)(nil), // 23: MembershipV2.StoreCartPromocodeApplyRequest
-	(*MembershipV2_StoreCartCheckoutRequest)(nil),       // 24: MembershipV2.StoreCartCheckoutRequest
-	(*MembershipV2_StoreCartCheckoutResponse)(nil),      // 25: MembershipV2.StoreCartCheckoutResponse
-	(*MembershipV2_StoreCartUpdateRequest)(nil),         // 26: MembershipV2.StoreCartUpdateRequest
-	(*MembershipV2_StoreCartUpdateResponse)(nil),        // 27: MembershipV2.StoreCartUpdateResponse
-	(*MembershipV2_StoreCartClearRequest)(nil),          // 28: MembershipV2.StoreCartClearRequest
-	(*MembershipV2_WebAuthRequest)(nil),                 // 29: MembershipV2.WebAuthRequest
-	(*MembershipV2_WebAuthResponse)(nil),                // 30: MembershipV2.WebAuthResponse
-	(*MembershipV2_AnyNameIsValidRequest)(nil),          // 31: MembershipV2.AnyNameIsValidRequest
-	(*MembershipV2_AnyNameIsValidResponse)(nil),         // 32: MembershipV2.AnyNameIsValidResponse
-	(*MembershipV2_AnyNameAllocateRequest)(nil),         // 33: MembershipV2.AnyNameAllocateRequest
-	(*MembershipV2_AnyNameAllocateResponse)(nil),        // 34: MembershipV2.AnyNameAllocateResponse
-	(*MembershipV2_SubscribeToUpdatesRequest)(nil),      // 35: MembershipV2.SubscribeToUpdatesRequest
-	(*MembershipV2_SubscribeToUpdatesResponse)(nil),     // 36: MembershipV2.SubscribeToUpdatesResponse
+	(MembershipV2_WatchStatusEvent_Kind)(0),             // 6: MembershipV2.WatchStatusEvent.Kind
+	(*MembershipV2)(nil),                                // 7: MembershipV2
+	(*MembershipV2_Amount)(nil),                         // 8: MembershipV2.Amount
+	(*MembershipV2_Features)(nil),                       // 9: MembershipV2.Features
+	(*MembershipV2_Product)(nil),                        // 10: MembershipV2.Product
+	(*MembershipV2_PurchaseInfo)(nil),                   // 11: MembershipV2.PurchaseInfo
+	(*MembershipV2_ProductStatus)(nil),                  // 12: MembershipV2.ProductStatus
+	(*MembershipV2_PurchasedProduct)(nil),               // 13: MembershipV2.PurchasedProduct
+	(*MembershipV2_CartProduct)(nil),                    // 14: MembershipV2.CartProduct
+	(*MembershipV2_Invoice)(nil),                        // 15: MembershipV2.Invoice
+	(*MembershipV2_Cart)(nil),                           // 16: MembershipV2.Cart
+	(*MembershipV2_CryptoCheckout)(nil),                 // 17: MembershipV2.CryptoCheckout
+	(*MembershipV2_GetProductsRequest)(nil),             // 18: MembershipV2.GetProductsRequest
+	(*MembershipV2_GetProductsResponse)(nil),            // 19: MembershipV2.GetProductsResponse
+	(*MembershipV2_GetStatusRequest)(nil),               // 20: MembershipV2.GetStatusRequest
+	(*MembershipV2_GetStatusResponse)(nil),              // 21: MembershipV2.GetStatusResponse
+	(*MembershipV2_StoreCartGetRequest)(nil),            // 22: MembershipV2.StoreCartGetRequest
+	(*MembershipV2_StoreCartGetResponse)(nil),           // 23: MembershipV2.StoreCartGetResponse
+	(*MembershipV2_StoreCartPromocodeApplyRequest)(nil), // 24: MembershipV2.StoreCartPromocodeApplyRequest
+	(*MembershipV2_StoreCartCheckoutRequest)(nil),       // 25: MembershipV2.StoreCartCheckoutRequest
+	(*MembershipV2_StoreCartCheckoutResponse)(nil),      // 26: MembershipV2.StoreCartCheckoutResponse
+	(*MembershipV2_StoreCartUpdateRequest)(nil),         // 27: MembershipV2.StoreCartUpdateRequest
+	(*MembershipV2_StoreCartUpdateResponse)(nil),        // 28: MembershipV2.StoreCartUpdateResponse
+	(*MembershipV2_StoreCartClearRequest)(nil),          // 29: MembershipV2.StoreCartClearRequest
+	(*MembershipV2_WebAuthRequest)(nil),                 // 30: MembershipV2.WebAuthRequest
+	(*MembershipV2_WebAuthResponse)(nil),                // 31: MembershipV2.WebAuthResponse
+	(*MembershipV2_AnyNameIsValidRequest)(nil),          // 32: MembershipV2.AnyNameIsValidRequest
+	(*MembershipV2_AnyNameIsValidResponse)(nil),         // 33: MembershipV2.AnyNameIsValidResponse
+	(*MembershipV2_AnyNameAllocateRequest)(nil),         // 34: MembershipV2.AnyNameAllocateRequest
+	(*MembershipV2_AnyNameAllocateResponse)(nil),        // 35: MembershipV2.AnyNameAllocateResponse
+	(*MembershipV2_SubscribeToUpdatesRequest)(nil),      // 36: MembershipV2.SubscribeToUpdatesRequest
+	(*MembershipV2_SubscribeToUpdatesResponse)(nil),     // 37: MembershipV2.SubscribeToUpdatesResponse
+	(*MembershipV2_WatchStatusRequest)(nil),             // 38: MembershipV2.WatchStatusRequest
+	(*MembershipV2_WatchStatusEvent)(nil),               // 39: MembershipV2.WatchStatusEvent
 }
 var file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_depIdxs = []int32{
-	7,  // 0: MembershipV2.Product.pricesYearly:type_name -> MembershipV2.Amount
-	7,  // 1: MembershipV2.Product.pricesMonthly:type_name -> MembershipV2.Amount
-	8,  // 2: MembershipV2.Product.features:type_name -> MembershipV2.Features
-	7,  // 3: MembershipV2.Product.pricesLifetime:type_name -> MembershipV2.Amount
+	8,  // 0: MembershipV2.Product.pricesYearly:type_name -> MembershipV2.Amount
+	8,  // 1: MembershipV2.Product.pricesMonthly:type_name -> MembershipV2.Amount
+	9,  // 2: MembershipV2.Product.features:type_name -> MembershipV2.Features
+	8,  // 3: MembershipV2.Product.pricesLifetime:type_name -> MembershipV2.Amount
 	1,  // 4: MembershipV2.PurchaseInfo.period:type_name -> MembershipV2.Period
 	3,  // 5: MembershipV2.ProductStatus.status:type_name -> MembershipV2.ProductStatus.Status
-	9,  // 6: MembershipV2.PurchasedProduct.product:type_name -> MembershipV2.Product
-	10, // 7: MembershipV2.PurchasedProduct.purchaseInfo:type_name -> MembershipV2.PurchaseInfo
-	11, // 8: MembershipV2.PurchasedProduct.productStatus:type_name -> MembershipV2.ProductStatus
-	9,  // 9: MembershipV2.CartProduct.product:type_name -> MembershipV2.Product
-	7,  // 10: MembershipV2.Invoice.total:type_name -> MembershipV2.Amount
+	10, // 6: MembershipV2.PurchasedProduct.product:type_name -> MembershipV2.Product
+	11, // 7: MembershipV2.PurchasedProduct.purchaseInfo:type_name -> MembershipV2.PurchaseInfo
+	12, // 8: MembershipV2.PurchasedProduct.productStatus:type_name -> MembershipV2.ProductStatus
+	10, // 9: MembershipV2.CartProduct.product:type_name -> MembershipV2.Product
+	8,  // 10: MembershipV2.Invoice.total:type_name -> MembershipV2.Amount
 	4,  // 11: MembershipV2.Invoice.status:type_name -> MembershipV2.Invoice.Status
-	13, // 12: MembershipV2.Cart.products:type_name -> MembershipV2.CartProduct
-	7,  // 13: MembershipV2.Cart.total:type_name -> MembershipV2.Amount
-	7,  // 14: MembershipV2.Cart.totalNextInvoice:type_name -> MembershipV2.Amount
-	7,  // 15: MembershipV2.CryptoCheckout.total:type_name -> MembershipV2.Amount
-	9,  // 16: MembershipV2.GetProductsResponse.products:type_name -> MembershipV2.Product
-	12, // 17: MembershipV2.GetStatusResponse.products:type_name -> MembershipV2.PurchasedProduct
-	14, // 18: MembershipV2.GetStatusResponse.nextInvoice:type_name -> MembershipV2.Invoice
+	14, // 12: MembershipV2.Cart.products:type_name -> MembershipV2.CartProduct
+	8,  // 13: MembershipV2.Cart.total:type_name -> MembershipV2.Amount
+	8,  // 14: MembershipV2.Cart.totalNextInvoice:type_name -> MembershipV2.Amount
+	8,  // 15: MembershipV2.CryptoCheckout.total:type_name -> MembershipV2.Amount
+	10, // 16: MembershipV2.GetProductsResponse.products:type_name -> MembershipV2.Product
+	13, // 17: MembershipV2.GetStatusResponse.products:type_name -> MembershipV2.PurchasedProduct
+	15, // 18: MembershipV2.GetStatusResponse.nextInvoice:type_name -> MembershipV2.Invoice
 	0,  // 19: MembershipV2.GetStatusResponse.paymentProvider:type_name -> MembershipV2.PaymentProvider
-	16, // 20: MembershipV2.GetStatusResponse.cryptoCheckout:type_name -> MembershipV2.CryptoCheckout
-	15, // 21: MembershipV2.StoreCartGetResponse.cart:type_name -> MembershipV2.Cart
-	13, // 22: MembershipV2.StoreCartUpdateRequest.products:type_name -> MembershipV2.CartProduct
-	15, // 23: MembershipV2.StoreCartUpdateResponse.cart:type_name -> MembershipV2.Cart
+	17, // 20: MembershipV2.GetStatusResponse.cryptoCheckout:type_name -> MembershipV2.CryptoCheckout
+	16, // 21: MembershipV2.StoreCartGetResponse.cart:type_name -> MembershipV2.Cart
+	14, // 22: MembershipV2.StoreCartUpdateRequest.products:type_name -> MembershipV2.CartProduct
+	16, // 23: MembershipV2.StoreCartUpdateResponse.cart:type_name -> MembershipV2.Cart
 	5,  // 24: MembershipV2.AnyNameIsValidResponse.code:type_name -> MembershipV2.AnyNameIsValidResponse.Code
 	2,  // 25: MembershipV2.SubscribeToUpdatesRequest.platform:type_name -> MembershipV2.Platform
-	35, // 26: AnyPaymentProcessingV2.SubscribeToUpdates:input_type -> MembershipV2.SubscribeToUpdatesRequest
-	17, // 27: AnyPaymentProcessingV2.GetProducts:input_type -> MembershipV2.GetProductsRequest
-	19, // 28: AnyPaymentProcessingV2.GetStatus:input_type -> MembershipV2.GetStatusRequest
-	29, // 29: AnyPaymentProcessingV2.WebAuth:input_type -> MembershipV2.WebAuthRequest
-	31, // 30: AnyPaymentProcessingV2.AnyNameIsValid:input_type -> MembershipV2.AnyNameIsValidRequest
-	33, // 31: AnyPaymentProcessingV2.AnyNameAllocate:input_type -> MembershipV2.AnyNameAllocateRequest
-	21, // 32: AnyPaymentProcessingV2.StoreCartGet:input_type -> MembershipV2.StoreCartGetRequest
-	26, // 33: AnyPaymentProcessingV2.StoreCartUpdate:input_type -> MembershipV2.StoreCartUpdateRequest
-	36, // 34: AnyPaymentProcessingV2.SubscribeToUpdates:output_type -> MembershipV2.SubscribeToUpdatesResponse
-	18, // 35: AnyPaymentProcessingV2.GetProducts:output_type -> MembershipV2.GetProductsResponse
-	20, // 36: AnyPaymentProcessingV2.GetStatus:output_type -> MembershipV2.GetStatusResponse
-	30, // 37: AnyPaymentProcessingV2.WebAuth:output_type -> MembershipV2.WebAuthResponse
-	32, // 38: AnyPaymentProcessingV2.AnyNameIsValid:output_type -> MembershipV2.AnyNameIsValidResponse
-	34, // 39: AnyPaymentProcessingV2.AnyNameAllocate:output_type -> MembershipV2.AnyNameAllocateResponse
-	22, // 40: AnyPaymentProcessingV2.StoreCartGet:output_type -> MembershipV2.StoreCartGetResponse
-	27, // 41: AnyPaymentProcessingV2.StoreCartUpdate:output_type -> MembershipV2.StoreCartUpdateResponse
-	34, // [34:42] is the sub-list for method output_type
-	26, // [26:34] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	6,  // 26: MembershipV2.WatchStatusEvent.kind:type_name -> MembershipV2.WatchStatusEvent.Kind
+	36, // 27: AnyPaymentProcessingV2.SubscribeToUpdates:input_type -> MembershipV2.SubscribeToUpdatesRequest
+	18, // 28: AnyPaymentProcessingV2.GetProducts:input_type -> MembershipV2.GetProductsRequest
+	20, // 29: AnyPaymentProcessingV2.GetStatus:input_type -> MembershipV2.GetStatusRequest
+	30, // 30: AnyPaymentProcessingV2.WebAuth:input_type -> MembershipV2.WebAuthRequest
+	32, // 31: AnyPaymentProcessingV2.AnyNameIsValid:input_type -> MembershipV2.AnyNameIsValidRequest
+	34, // 32: AnyPaymentProcessingV2.AnyNameAllocate:input_type -> MembershipV2.AnyNameAllocateRequest
+	22, // 33: AnyPaymentProcessingV2.StoreCartGet:input_type -> MembershipV2.StoreCartGetRequest
+	27, // 34: AnyPaymentProcessingV2.StoreCartUpdate:input_type -> MembershipV2.StoreCartUpdateRequest
+	38, // 35: AnyPaymentProcessingV2.WatchStatus:input_type -> MembershipV2.WatchStatusRequest
+	37, // 36: AnyPaymentProcessingV2.SubscribeToUpdates:output_type -> MembershipV2.SubscribeToUpdatesResponse
+	19, // 37: AnyPaymentProcessingV2.GetProducts:output_type -> MembershipV2.GetProductsResponse
+	21, // 38: AnyPaymentProcessingV2.GetStatus:output_type -> MembershipV2.GetStatusResponse
+	31, // 39: AnyPaymentProcessingV2.WebAuth:output_type -> MembershipV2.WebAuthResponse
+	33, // 40: AnyPaymentProcessingV2.AnyNameIsValid:output_type -> MembershipV2.AnyNameIsValidResponse
+	35, // 41: AnyPaymentProcessingV2.AnyNameAllocate:output_type -> MembershipV2.AnyNameAllocateResponse
+	23, // 42: AnyPaymentProcessingV2.StoreCartGet:output_type -> MembershipV2.StoreCartGetResponse
+	28, // 43: AnyPaymentProcessingV2.StoreCartUpdate:output_type -> MembershipV2.StoreCartUpdateResponse
+	39, // 44: AnyPaymentProcessingV2.WatchStatus:output_type -> MembershipV2.WatchStatusEvent
+	36, // [36:45] is the sub-list for method output_type
+	27, // [27:36] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_init() }
@@ -2396,8 +2586,8 @@ func file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_init()
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDesc), len(file_paymentservice_paymentserviceproto_protos_paymentservice2_proto_rawDesc)),
-			NumEnums:      6,
-			NumMessages:   31,
+			NumEnums:      7,
+			NumMessages:   33,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

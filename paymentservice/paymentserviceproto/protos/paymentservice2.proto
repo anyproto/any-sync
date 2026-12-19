@@ -280,6 +280,34 @@ message MembershipV2 {
   message SubscribeToUpdatesResponse {
 
   }
+
+  message WatchStatusRequest {
+    // Empty: every stream starts with a Snapshot.
+    reserved 1 to 15;
+  }
+
+  // The stream sends nothing while nothing changes, and the server ends it (io.EOF on the
+  // client) after its lifetime or on shutdown: a client still waiting reconnects.
+  message WatchStatusEvent {
+    enum Kind {
+      KindUnknown = 0;
+      // first event of every stream: the current versions, read after the server registered the stream
+      Snapshot = 1;
+      // a relevant change was committed after the previous event of this stream; refetch
+      Update = 2;
+      reserved 3, 4;
+    }
+    Kind kind = 1;
+    // opaque hint, for logs; "" = no membership yet. Clients must not skip a refetch on equality.
+    string membershipVersion = 2;
+    // the latest grant revision the coordinator applied; 0 = none
+    uint64 grantRevision = 3;
+    // end (unix s) of the grant of grantRevision; 0 = no grant, or a newer revision is not delivered yet
+    uint64 grantUntil = 4;
+    reserved 5;
+    // the server cannot currently promise prompt events
+    bool degraded = 6;
+  }
 }
 
 service AnyPaymentProcessingV2 {
@@ -294,4 +322,10 @@ service AnyPaymentProcessingV2 {
 
   rpc StoreCartGet(MembershipV2.StoreCartGetRequest) returns (MembershipV2.StoreCartGetResponse);
   rpc StoreCartUpdate(MembershipV2.StoreCartUpdateRequest) returns (MembershipV2.StoreCartUpdateResponse);
+
+  // WatchStatus streams hints about the caller's membership and sync grant: a Snapshot first,
+  // then an Update after each relevant change. Clients open it only while they wait for a change
+  // and refetch GetStatus / the sync receipt on a hint. The stream can stay silent for minutes:
+  // a client keeps its connection from the idle GC (paymentserviceclient2 does it).
+  rpc WatchStatus(MembershipV2.WatchStatusRequest) returns (stream MembershipV2.WatchStatusEvent);
 }

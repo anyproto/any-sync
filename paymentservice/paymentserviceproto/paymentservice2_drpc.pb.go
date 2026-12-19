@@ -41,6 +41,7 @@ type DRPCAnyPaymentProcessingV2Client interface {
 	AnyNameAllocate(ctx context.Context, in *MembershipV2_AnyNameAllocateRequest) (*MembershipV2_AnyNameAllocateResponse, error)
 	StoreCartGet(ctx context.Context, in *MembershipV2_StoreCartGetRequest) (*MembershipV2_StoreCartGetResponse, error)
 	StoreCartUpdate(ctx context.Context, in *MembershipV2_StoreCartUpdateRequest) (*MembershipV2_StoreCartUpdateResponse, error)
+	WatchStatus(ctx context.Context, in *MembershipV2_WatchStatusRequest) (DRPCAnyPaymentProcessingV2_WatchStatusClient, error)
 }
 
 type drpcAnyPaymentProcessingV2Client struct {
@@ -125,6 +126,46 @@ func (c *drpcAnyPaymentProcessingV2Client) StoreCartUpdate(ctx context.Context, 
 	return out, nil
 }
 
+func (c *drpcAnyPaymentProcessingV2Client) WatchStatus(ctx context.Context, in *MembershipV2_WatchStatusRequest) (DRPCAnyPaymentProcessingV2_WatchStatusClient, error) {
+	stream, err := c.cc.NewStream(ctx, "/AnyPaymentProcessingV2/WatchStatus", drpcEncoding_File_paymentservice_paymentserviceproto_protos_paymentservice2_proto{})
+	if err != nil {
+		return nil, err
+	}
+	x := &drpcAnyPaymentProcessingV2_WatchStatusClient{stream}
+	if err := x.MsgSend(in, drpcEncoding_File_paymentservice_paymentserviceproto_protos_paymentservice2_proto{}); err != nil {
+		return nil, err
+	}
+	if err := x.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type DRPCAnyPaymentProcessingV2_WatchStatusClient interface {
+	drpc.Stream
+	Recv() (*MembershipV2_WatchStatusEvent, error)
+}
+
+type drpcAnyPaymentProcessingV2_WatchStatusClient struct {
+	drpc.Stream
+}
+
+func (x *drpcAnyPaymentProcessingV2_WatchStatusClient) GetStream() drpc.Stream {
+	return x.Stream
+}
+
+func (x *drpcAnyPaymentProcessingV2_WatchStatusClient) Recv() (*MembershipV2_WatchStatusEvent, error) {
+	m := new(MembershipV2_WatchStatusEvent)
+	if err := x.MsgRecv(m, drpcEncoding_File_paymentservice_paymentserviceproto_protos_paymentservice2_proto{}); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (x *drpcAnyPaymentProcessingV2_WatchStatusClient) RecvMsg(m *MembershipV2_WatchStatusEvent) error {
+	return x.MsgRecv(m, drpcEncoding_File_paymentservice_paymentserviceproto_protos_paymentservice2_proto{})
+}
+
 type DRPCAnyPaymentProcessingV2Server interface {
 	SubscribeToUpdates(context.Context, *MembershipV2_SubscribeToUpdatesRequest) (*MembershipV2_SubscribeToUpdatesResponse, error)
 	GetProducts(context.Context, *MembershipV2_GetProductsRequest) (*MembershipV2_GetProductsResponse, error)
@@ -134,6 +175,7 @@ type DRPCAnyPaymentProcessingV2Server interface {
 	AnyNameAllocate(context.Context, *MembershipV2_AnyNameAllocateRequest) (*MembershipV2_AnyNameAllocateResponse, error)
 	StoreCartGet(context.Context, *MembershipV2_StoreCartGetRequest) (*MembershipV2_StoreCartGetResponse, error)
 	StoreCartUpdate(context.Context, *MembershipV2_StoreCartUpdateRequest) (*MembershipV2_StoreCartUpdateResponse, error)
+	WatchStatus(*MembershipV2_WatchStatusRequest, DRPCAnyPaymentProcessingV2_WatchStatusStream) error
 }
 
 type DRPCAnyPaymentProcessingV2UnimplementedServer struct{}
@@ -170,9 +212,13 @@ func (s *DRPCAnyPaymentProcessingV2UnimplementedServer) StoreCartUpdate(context.
 	return nil, drpcerr.WithCode(errors.New("Unimplemented"), drpcerr.Unimplemented)
 }
 
+func (s *DRPCAnyPaymentProcessingV2UnimplementedServer) WatchStatus(*MembershipV2_WatchStatusRequest, DRPCAnyPaymentProcessingV2_WatchStatusStream) error {
+	return drpcerr.WithCode(errors.New("Unimplemented"), drpcerr.Unimplemented)
+}
+
 type DRPCAnyPaymentProcessingV2Description struct{}
 
-func (DRPCAnyPaymentProcessingV2Description) NumMethods() int { return 8 }
+func (DRPCAnyPaymentProcessingV2Description) NumMethods() int { return 9 }
 
 func (DRPCAnyPaymentProcessingV2Description) Method(n int) (string, drpc.Encoding, drpc.Receiver, interface{}, bool) {
 	switch n {
@@ -248,6 +294,15 @@ func (DRPCAnyPaymentProcessingV2Description) Method(n int) (string, drpc.Encodin
 						in1.(*MembershipV2_StoreCartUpdateRequest),
 					)
 			}, DRPCAnyPaymentProcessingV2Server.StoreCartUpdate, true
+	case 8:
+		return "/AnyPaymentProcessingV2/WatchStatus", drpcEncoding_File_paymentservice_paymentserviceproto_protos_paymentservice2_proto{},
+			func(srv interface{}, ctx context.Context, in1, in2 interface{}) (drpc.Message, error) {
+				return nil, srv.(DRPCAnyPaymentProcessingV2Server).
+					WatchStatus(
+						in1.(*MembershipV2_WatchStatusRequest),
+						&drpcAnyPaymentProcessingV2_WatchStatusStream{in2.(drpc.Stream)},
+					)
+			}, DRPCAnyPaymentProcessingV2Server.WatchStatus, true
 	default:
 		return "", nil, nil, nil, false
 	}
@@ -383,4 +438,17 @@ func (x *drpcAnyPaymentProcessingV2_StoreCartUpdateStream) SendAndClose(m *Membe
 		return err
 	}
 	return x.CloseSend()
+}
+
+type DRPCAnyPaymentProcessingV2_WatchStatusStream interface {
+	drpc.Stream
+	Send(*MembershipV2_WatchStatusEvent) error
+}
+
+type drpcAnyPaymentProcessingV2_WatchStatusStream struct {
+	drpc.Stream
+}
+
+func (x *drpcAnyPaymentProcessingV2_WatchStatusStream) Send(m *MembershipV2_WatchStatusEvent) error {
+	return x.MsgSend(m, drpcEncoding_File_paymentservice_paymentserviceproto_protos_paymentservice2_proto{})
 }

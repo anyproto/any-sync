@@ -316,6 +316,9 @@ enum ErrorCodes {
   CodeNotFound = 21;
   CodeAlreadyUsed = 22;
 
+  StatusWatchLimit = 23;
+  StatusWatchDisabled = 24;
+
   ErrorOffset = 600;
 }
 

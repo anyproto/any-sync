@@ -4,20 +4,52 @@ package paymentserviceclient2
 import (
 	"context"
 	"errors"
+	"io"
+	"slices"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/nodeconf"
 	"go.uber.org/zap"
+	"storj.io/drpc"
+	"storj.io/drpc/drpcerr"
 
 	pp "github.com/anyproto/any-sync/paymentservice/paymentserviceproto"
 )
 
 const CName = "any-pp.drpcclient2"
 
+// unsupportedFor is how long a payment node without WatchStatus is skipped
+const unsupportedFor = 5 * time.Minute
+
+// watchPeerTTL is the peer TTL while a status stream is open on it. A stream stays
+// silent until something changes (minutes), and the pool closes an acquired conn idle
+// for longer than the peer TTL (1 min by default), so the TTL goes up for as long as a
+// stream is open, like the coordinator and consensus streams do, and back to the
+// default with the last one.
+const watchPeerTTL = time.Hour
+
 var log = logger.NewNamed(CName)
+
+// ErrStatusWatchUnsupported: no payment node available to this client has WatchStatus.
+var ErrStatusWatchUnsupported = errors.New("payment node does not support WatchStatus")
+
+// StatusStream is an open WatchStatus stream on one payment node.
+type StatusStream interface {
+	// Recv returns io.EOF once the node ended the stream (its lifetime, or shutdown);
+	// a client still waiting opens a new one.
+	Recv() (*pp.MembershipV2_WatchStatusEvent, error)
+	PeerId() string
+	// Close ends the stream and releases its connection exactly once; safe from any goroutine
+	// and after an error.
+	Close() error
+}
 
 type AnyPpClientServiceV2 interface {
 	GetProducts(ctx context.Context, in *pp.MembershipV2_GetProductsRequest) (out *pp.MembershipV2_GetProductsResponse, err error)
@@ -35,12 +67,22 @@ type AnyPpClientServiceV2 interface {
 
 	SubscribeToUpdates(ctx context.Context, in *pp.MembershipV2_SubscribeToUpdatesRequest) (out *pp.MembershipV2_SubscribeToUpdatesResponse, err error)
 
+	// WatchStatus opens the status stream of the account on one payment node.
+	WatchStatus(ctx context.Context) (StatusStream, error)
+
 	app.Component
 }
 
 type service struct {
 	pool     pool.Pool
 	nodeconf nodeconf.Service
+
+	mu sync.Mutex
+	// unsupported: peer id -> when it answered that it has no WatchStatus
+	unsupported map[string]time.Time
+	// watching: peer -> its open status streams (watchPeerTTL). Keyed by the
+	// peer, not its id: the TTL is the peer's, and a redial makes a new one.
+	watching map[peer.Peer]int
 }
 
 func (s *service) Init(a *app.App) (err error) {
@@ -161,4 +203,125 @@ func (s *service) SubscribeToUpdates(ctx context.Context, in *pp.MembershipV2_Su
 		return nil
 	})
 	return
+}
+
+func (s *service) WatchStatus(ctx context.Context) (StatusStream, error) {
+	candidates := s.watchCandidates()
+	if len(candidates) == 0 {
+		return nil, ErrStatusWatchUnsupported
+	}
+	p, err := s.pool.GetOneOf(ctx, candidates)
+	if err != nil {
+		return nil, err
+	}
+	// before the conn is acquired, so that no GC pass sees it idle under the default TTL
+	s.watchStarted(p)
+	dc, err := p.AcquireDrpcConn(ctx)
+	if err != nil {
+		s.watchEnded(p)
+		return nil, err
+	}
+	rs, err := pp.NewDRPCAnyPaymentProcessingV2Client(dc).WatchStatus(ctx, &pp.MembershipV2_WatchStatusRequest{})
+	if err != nil {
+		p.ReleaseDrpcConn(context.Background(), dc)
+		s.watchEnded(p)
+		return nil, s.watchErr(p.Id(), err)
+	}
+	return &statusStream{s: s, peer: p, dc: dc, rs: rs}, nil
+}
+
+// watchStarted raises the peer TTL with its first open stream
+func (s *service) watchStarted(p peer.Peer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.watching == nil {
+		s.watching = map[peer.Peer]int{}
+	}
+	s.watching[p]++
+	if s.watching[p] == 1 {
+		p.SetTTL(watchPeerTTL)
+	}
+}
+
+// watchEnded puts the default TTL back with the peer's last open stream
+func (s *service) watchEnded(p peer.Peer) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.watching[p]--
+	if s.watching[p] <= 0 {
+		delete(s.watching, p)
+		p.SetTTL(0)
+	}
+}
+
+// watchCandidates are the payment nodes not known to lack WatchStatus
+func (s *service) watchCandidates() []string {
+	peers := s.nodeconf.PaymentProcessingNodePeers()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	return slices.DeleteFunc(slices.Clone(peers), func(id string) bool {
+		at, ok := s.unsupported[id]
+		if ok && now.Sub(at) >= unsupportedFor {
+			delete(s.unsupported, id)
+			return false
+		}
+		return ok
+	})
+}
+
+// watchErr marks a peer without the call and unwraps the rest
+func (s *service) watchErr(peerId string, err error) error {
+	if errors.Is(err, io.EOF) {
+		return io.EOF
+	}
+	if !isUnknownRPC(err) {
+		return rpcerr.Unwrap(err)
+	}
+	log.Info("payment node has no WatchStatus", zap.String("peerId", peerId))
+	s.mu.Lock()
+	if s.unsupported == nil {
+		s.unsupported = map[string]time.Time{}
+	}
+	s.unsupported[peerId] = time.Now()
+	s.mu.Unlock()
+	return ErrStatusWatchUnsupported
+}
+
+// isUnknownRPC reports whether the remote does not have the call. A server built with
+// the call and no handler answers with the code; one built without it answers with a
+// protocol error that carries none.
+func isUnknownRPC(err error) bool {
+	return err != nil && (drpcerr.Code(err) == drpcerr.Unimplemented || strings.Contains(err.Error(), "unknown rpc"))
+}
+
+type statusStream struct {
+	s         *service
+	peer      peer.Peer
+	dc        drpc.Conn
+	rs        pp.DRPCAnyPaymentProcessingV2_WatchStatusClient
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (st *statusStream) Recv() (*pp.MembershipV2_WatchStatusEvent, error) {
+	ev, err := st.rs.Recv()
+	if err != nil {
+		// an old node answers "unknown rpc" here, not on the call; io.EOF is the node's end
+		return nil, st.s.watchErr(st.peer.Id(), err)
+	}
+	return ev, nil
+}
+
+func (st *statusStream) PeerId() string {
+	return st.peer.Id()
+}
+
+func (st *statusStream) Close() error {
+	st.closeOnce.Do(func() {
+		st.closeErr = st.rs.Close()
+		st.peer.ReleaseDrpcConn(context.Background(), st.dc)
+		st.s.watchEnded(st.peer)
+	})
+	return st.closeErr
 }

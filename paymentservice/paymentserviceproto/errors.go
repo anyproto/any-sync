@@ -31,4 +31,6 @@ var (
 	ErrAppleSubscriptionRenew    = errGroup.Register(errors.New("error on subscription renew"), uint64(ErrorCodes_AppleSubscriptionRenew))
 	ErrCodeNotFound              = errGroup.Register(errors.New("code not found"), uint64(ErrorCodes_CodeNotFound))
 	ErrCodeAlreadyUsed           = errGroup.Register(errors.New("code already used"), uint64(ErrorCodes_CodeAlreadyUsed))
+	ErrStatusWatchLimit          = errGroup.Register(errors.New("too many status watches"), uint64(ErrorCodes_StatusWatchLimit))
+	ErrStatusWatchDisabled       = errGroup.Register(errors.New("status watch is disabled"), uint64(ErrorCodes_StatusWatchDisabled))
 )
