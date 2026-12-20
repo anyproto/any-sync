@@ -15,13 +15,15 @@ import (
 // DoLockedIfNotExists return ErrExists for it. fn gets ctx, cancelled as
 // well when the cache closes, and must not call Close, which waits for the
 // section up to its close timeout, nor Get, Remove, RemoveSame, WaitClosing
-// or a section on the same id: they wait for the section. A nil fn holds the id for no time. The error is fn's, joined
-// with the Close error of a value the section closed.
+// or a section on the same id: they wait for the section. A nil fn holds
+// the id for no time. The error is fn's, joined with the Close error of a
+// value the section closed.
 //
 // A section whose ctx ends before it takes the id returns the context's
 // error and leaves a loaded value alone; a load it cancelled stays
 // cancelled. A section returns ErrClosed on a closed cache, once what it
-// waits for has ended.
+// waits for has ended: its fn does not start, and a value it took is
+// closed.
 //
 // A Get that waits on a load a section cancels loads again after the
 // section; without WithCacheOwnedLoad it does so a few times and then
@@ -76,6 +78,9 @@ func (c *oCache) section(ctx context.Context, id string, mode sectionMode, fn fu
 	var closeErr error
 	if loaded {
 		closeErr = e.value.Close()
+	}
+	if c.ctx.Err() != nil {
+		return errors.Join(closeErr, ErrClosed)
 	}
 	if fn == nil {
 		return closeErr
@@ -143,9 +148,7 @@ func (c *oCache) hold(ctx context.Context, id string, mode sectionMode) (e *entr
 				return nil, false, err
 			}
 			if curState == entryStateClosing {
-				if err := ctx.Err(); err != nil {
-					// the ctx ended as the wait did: the value stays
-					e.setActive(true)
+				if err := c.confirmTaken(ctx, e); err != nil {
 					return nil, false, err
 				}
 				return e, true, nil
@@ -157,6 +160,30 @@ func (c *oCache) hold(ctx context.Context, id string, mode sectionMode) (e *entr
 			}
 		}
 	}
+}
+
+// confirmTaken gives up a value hold has just taken when ctx ended as the
+// wait did or the cache closed meanwhile. The value goes back to active
+// under the c.mu hold that reads c.closed, so Close's pass either precedes
+// the check or finds the entry active. On a closed cache nothing is left to
+// close a restored value: it is closed here.
+func (c *oCache) confirmTaken(ctx context.Context, e *entry) error {
+	err := ctx.Err()
+	c.mu.Lock()
+	closed := c.closed
+	if err != nil && !closed {
+		e.setActive(true)
+	}
+	c.mu.Unlock()
+	if !closed {
+		return err
+	}
+	if err == nil {
+		err = ErrClosed
+	}
+	err = errors.Join(err, e.value.Close())
+	c.closeAndDelete(e)
+	return err
 }
 
 // awaitPreempted waits for a cancelled load to end. taken reports that the

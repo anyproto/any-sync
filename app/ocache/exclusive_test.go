@@ -1029,6 +1029,43 @@ func TestExclusive_PreemptionAndOtherCallers(t *testing.T) {
 	}
 }
 
+// TestExclusive_RemoveOnFailedPreemptedLoad: a Remove on an id a section
+// holds through a load that failed with its own error returns the error of
+// Remove's ctx, whether that ctx ended before the call or during the wait.
+func TestExclusive_RemoveOnFailedPreemptedLoad(t *testing.T) {
+	errOwn := errors.New("load failed")
+	eachMode(t, func(t *testing.T, mode Option) {
+		l := newStepLoader(false)
+		c, ex := newTestCache(t, l.load, mode)
+		g := goGet(c, ctx, "id")
+		call := recv(t, l.calls)
+		s := goSection(ex, Exclusive.Exclusive, ctx, "id")
+		recv(t, call.ctx.Done())
+		call.ret(nil, errOwn)
+		recv(t, s.entered)
+
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		ok, err := c.Remove(done, "id")
+		assert.False(t, ok)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, errOwn)
+
+		bounded, cancelBounded := context.WithTimeout(ctx, time.Second)
+		defer cancelBounded()
+		ok, err = c.Remove(bounded, "id")
+		assert.False(t, ok)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+
+		close(s.release)
+		require.NoError(t, recv(t, s.done))
+		obj := newProbe("id")
+		recv(t, l.calls).ret(obj, nil)
+		requireGot(t, g, obj)
+		require.NoError(t, c.Close())
+	})
+}
+
 // TestExclusive_CloseAndHeldIDs: Close spends its timeout on a section whose
 // fn ignores its ctx, whether the section holds an absent id, a value it
 // took or a load it cancelled, and ends neither that section nor one
@@ -1581,7 +1618,7 @@ func awaitOrDump(t *testing.T, done <-chan struct{}, limit time.Duration, what s
 	case <-time.After(limit):
 		buf := make([]byte, 8<<20)
 		n := runtime.Stack(buf, true)
-		t.Fatalf("%s hung:\n%s", what, buf[:n])
+		require.FailNowf(t, "hung", "%s:\n%s", what, buf[:n])
 	}
 }
 

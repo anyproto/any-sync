@@ -87,8 +87,10 @@ var WithCloseTimeout = func(d time.Duration) Option {
 // reaches the loadFunc, and a caller that leaves ends the load only when no
 // other Get waits for it. An exclusive section and Close cancel a load too.
 // A Get that joined a load a leaving caller or a section cancelled loads
-// again, for as long as its context lives; after Close it gets ErrClosed. Pick does not keep a load alive. A panic of the
-// loadFunc is logged and its waiters get ErrLoadPanic.
+// again, for as long as its context lives; after Close it gets ErrClosed.
+// A Get whose context has ended starts no load. Pick does not keep a load
+// alive. A panic of the loadFunc is logged and its waiters get
+// ErrLoadPanic.
 func WithCacheOwnedLoad() Option {
 	return func(cache *oCache) {
 		cache.ownedLoad = true
@@ -214,6 +216,11 @@ func (c *oCache) Get(ctx context.Context, id string) (value Object, err error) {
 		if !ok {
 			owner := ctx
 			if c.ownedLoad {
+				// a caller that has left starts no load
+				if err := ctx.Err(); err != nil {
+					c.mu.Unlock()
+					return nil, err
+				}
 				owner = c.ctx
 			}
 			e, loadCtx = newLoadingEntry(id, owner)
@@ -475,8 +482,14 @@ func (c *oCache) closeAndDelete(e *entry) {
 // transition. An entry an exclusive section holds is waited out like any
 // other closer, whatever error the load it preempted left.
 func (c *oCache) removeCtx(ctx context.Context, e *entry) (ok bool, err error) {
-	if _, err = e.waitLoad(ctx, e.id); err != nil && (ctx.Err() != nil || !e.isHeld()) {
-		return false, err
+	if _, err = e.waitLoad(ctx, e.id); err != nil {
+		held := e.isHeld()
+		if ctxErr := ctx.Err(); held && ctxErr != nil {
+			return false, ctxErr
+		}
+		if !held {
+			return false, err
+		}
 	}
 	_, curState, err := e.setClosing(ctx, true)
 	if err != nil {

@@ -56,6 +56,54 @@ func TestOwnedLoad_CallerContext(t *testing.T) {
 	})
 }
 
+// TestOwnedLoad_DoneCtx: a Get whose ctx has ended starts no load and gets
+// the ctx's error; on an id that has an entry it is served like any Get.
+func TestOwnedLoad_DoneCtx(t *testing.T) {
+	bubble(t, "absent id", func(t *testing.T) {
+		l := newStepLoader(true)
+		c, _ := newTestCache(t, l.load, WithCacheOwnedLoad())
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		v, err := c.Get(done, "id")
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, v)
+		synctest.Wait()
+		assert.Zero(t, l.count.Load(), "no load starts")
+		assert.Equal(t, 0, c.Len())
+		require.NoError(t, c.Close())
+	})
+	bubble(t, "loaded id", func(t *testing.T) {
+		l := newStepLoader(true)
+		c, _ := newTestCache(t, l.load, WithCacheOwnedLoad())
+		obj := newProbe("id")
+		require.NoError(t, c.Add("id", obj))
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		v, err := c.Get(done, "id")
+		require.NoError(t, err)
+		assert.Same(t, obj, v)
+		assert.Zero(t, l.count.Load())
+		require.NoError(t, c.Close())
+	})
+	bubble(t, "loading id", func(t *testing.T) {
+		l := newStepLoader(true)
+		c, _ := newTestCache(t, l.load, WithCacheOwnedLoad())
+		g := goGet(c, ctx, "id")
+		call := recv(t, l.calls)
+		done, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := c.Get(done, "id")
+		require.ErrorIs(t, err, context.Canceled)
+		synctest.Wait()
+		assert.NoError(t, call.ctx.Err(), "the load goes on for the live Get")
+		obj := newProbe("id")
+		call.ret(obj, nil)
+		requireGot(t, g, obj)
+		assert.Equal(t, int32(1), l.count.Load())
+		require.NoError(t, c.Close())
+	})
+}
+
 // TestOwnedLoad_LastWaiterLeaves: the load's ctx ends when its last waiting
 // Get leaves; a Get arriving afterwards gets a value of a fresh load, unless
 // the cancelled loadFunc returned a value anyway.
