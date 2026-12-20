@@ -1066,6 +1066,43 @@ func TestExclusive_RemoveOnFailedPreemptedLoad(t *testing.T) {
 	})
 }
 
+// TestExclusive_RemoveSpentCtxAfterHeldSection: a remove whose ctx is spent,
+// as Close's is when an earlier entry used up its deadline, reaching the
+// entry of a section that took over a failed load and has ended, removes
+// nothing and returns no error.
+func TestExclusive_RemoveSpentCtxAfterHeldSection(t *testing.T) {
+	errOwn := errors.New("load failed")
+	eachMode(t, func(t *testing.T, mode Option) {
+		l := newStepLoader(false)
+		c, ex := newTestCache(t, l.load, mode)
+		g := goGet(c, ctx, "id")
+		call := recv(t, l.calls)
+		s := goSection(ex, Exclusive.Exclusive, ctx, "id")
+		recv(t, call.ctx.Done())
+		call.ret(nil, errOwn)
+		recv(t, s.entered)
+		c.mu.Lock()
+		e := c.data["id"]
+		c.mu.Unlock()
+		require.True(t, e.isHeld(), "the section holds the failed load's entry")
+		close(s.release)
+		require.NoError(t, recv(t, s.done))
+		require.Equal(t, entryStateClosed, e.getState(), "the section released the entry")
+
+		spent, cancel := context.WithDeadline(ctx, time.Now())
+		defer cancel()
+		require.ErrorIs(t, spent.Err(), context.DeadlineExceeded)
+		ok, err := c.removeCtx(spent, e)
+		assert.False(t, ok)
+		assert.NoError(t, err)
+
+		obj := newProbe("id")
+		recv(t, l.calls).ret(obj, nil)
+		requireGot(t, g, obj)
+		require.NoError(t, c.Close())
+	})
+}
+
 // TestExclusive_CloseAndHeldIDs: Close spends its timeout on a section whose
 // fn ignores its ctx, whether the section holds an absent id, a value it
 // took or a load it cancelled, and ends neither that section nor one

@@ -482,14 +482,9 @@ func (c *oCache) closeAndDelete(e *entry) {
 // transition. An entry an exclusive section holds is waited out like any
 // other closer, whatever error the load it preempted left.
 func (c *oCache) removeCtx(ctx context.Context, e *entry) (ok bool, err error) {
-	if _, err = e.waitLoad(ctx, e.id); err != nil {
-		held := e.isHeld()
-		if ctxErr := ctx.Err(); held && ctxErr != nil {
-			return false, ctxErr
-		}
-		if !held {
-			return false, err
-		}
+	// A held entry goes on: setClosing waits for its section under ctx.
+	if _, err = e.waitLoad(ctx, e.id); err != nil && !e.isHeld() {
+		return false, err
 	}
 	_, curState, err := e.setClosing(ctx, true)
 	if err != nil {

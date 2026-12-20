@@ -80,7 +80,7 @@ func (c *oCache) section(ctx context.Context, id string, mode sectionMode, fn fu
 		closeErr = e.value.Close()
 	}
 	if c.ctx.Err() != nil {
-		return errors.Join(closeErr, ErrClosed)
+		return joinErrs(closeErr, ErrClosed)
 	}
 	if fn == nil {
 		return closeErr
@@ -88,14 +88,7 @@ func (c *oCache) section(ctx context.Context, id string, mode sectionMode, fn fu
 	fnCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer context.AfterFunc(c.ctx, cancel)()
-	fnErr := fn(fnCtx)
-	switch {
-	case closeErr == nil:
-		return fnErr
-	case fnErr == nil:
-		return closeErr
-	}
-	return errors.Join(closeErr, fnErr)
+	return joinErrs(closeErr, fn(fnCtx))
 }
 
 // hold returns the entry of id in the closing state, owned by the caller,
@@ -181,9 +174,8 @@ func (c *oCache) confirmTaken(ctx context.Context, e *entry) error {
 	if err == nil {
 		err = ErrClosed
 	}
-	err = errors.Join(err, e.value.Close())
-	c.closeAndDelete(e)
-	return err
+	defer c.closeAndDelete(e)
+	return joinErrs(err, e.value.Close())
 }
 
 // awaitPreempted waits for a cancelled load to end. taken reports that the
@@ -220,4 +212,15 @@ func (c *oCache) awaitPreempted(ctx context.Context, e *entry, owner bool) (take
 		return false, err
 	}
 	return true, nil
+}
+
+// joinErrs joins a and b; one of them alone is returned as it is.
+func joinErrs(a, b error) error {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	}
+	return errors.Join(a, b)
 }
