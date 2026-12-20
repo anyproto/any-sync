@@ -276,6 +276,38 @@ func TestSyncService_Close(t *testing.T) {
 	})
 }
 
+// TestSyncService_HandleMessage_NotQueued: a head update the receive queue
+// does not take goes back to the pool.
+func TestSyncService_HandleMessage_NotQueued(t *testing.T) {
+	bubble(t, "after close", func(t *testing.T) {
+		f := newCloseFixture(t)
+		require.NoError(t, f.space.Close(context.Background()))
+		update := pooledHeadUpdate(t, "objectId")
+		assert.ErrorIs(t, f.HandleMessage(closePeerCtx, update), multiqueue.ErrClosed)
+		assert.Nil(t, update.Bytes)
+	})
+	bubble(t, "on a full queue", func(t *testing.T) {
+		// the queue of an object holds this many updates behind the one in the handler
+		const queueSize = 100
+		f := newCloseFixture(t)
+		require.NoError(t, f.HandleMessage(closePeerCtx, &testMessage{objectId: "objectId"}))
+		c := recv(t, f.handler.calls)
+		for range queueSize {
+			require.NoError(t, f.HandleMessage(closePeerCtx, &testMessage{objectId: "objectId"}))
+		}
+		update := pooledHeadUpdate(t, "objectId")
+		require.NoError(t, f.HandleMessage(closePeerCtx, update), "a dropped update is no error")
+		assert.Nil(t, update.Bytes)
+
+		close(c.release)
+		for range queueSize {
+			close(recv(t, f.handler.calls).release)
+		}
+		synctest.Wait()
+		requireNoCall(t, f.handler)
+	})
+}
+
 // closeFixture is a sync service in a space app whose parent holds the sync
 // queues, as a space of a running node or client has them.
 type closeFixture struct {

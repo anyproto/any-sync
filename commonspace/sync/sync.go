@@ -177,6 +177,12 @@ func (s *syncService) HandleMessage(ctx context.Context, msg drpc.Message) error
 		ctx:      ctx,
 		Sizeable: idMsg,
 	})
+	if err != nil {
+		// the handlers free the update they are given; one that was not queued is freed here
+		if update, ok := msg.(*objectmessages.HeadUpdate); ok {
+			objectmessages.FreeHeadUpdate(update)
+		}
+	}
 	if errors.Is(err, mb.ErrOverflowed) {
 		return nil
 	}
