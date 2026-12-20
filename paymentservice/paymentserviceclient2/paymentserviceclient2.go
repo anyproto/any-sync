@@ -4,7 +4,6 @@ package paymentserviceclient2
 import (
 	"context"
 	"errors"
-	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -32,12 +31,14 @@ const unsupportedFor = 5 * time.Minute
 // silent until something changes (minutes), and the pool closes an acquired conn idle
 // for longer than the peer TTL (1 min by default), so the TTL goes up for as long as a
 // stream is open, like the coordinator and consensus streams do, and back to the
-// default with the last one.
+// peer's own TTL with the last one.
 const watchPeerTTL = time.Hour
 
 var log = logger.NewNamed(CName)
 
-// ErrStatusWatchUnsupported: no payment node available to this client has WatchStatus.
+// ErrStatusWatchUnsupported: from WatchStatus, no payment node left to try has
+// WatchStatus; from Recv, the stream's node does not have it. The next opens skip that
+// node for a while.
 var ErrStatusWatchUnsupported = errors.New("payment node does not support WatchStatus")
 
 // StatusStream is an open WatchStatus stream on one payment node.
@@ -223,7 +224,7 @@ func (s *service) WatchStatus(ctx context.Context) (StatusStream, error) {
 	}
 	rs, err := pp.NewDRPCAnyPaymentProcessingV2Client(dc).WatchStatus(ctx, &pp.MembershipV2_WatchStatusRequest{})
 	if err != nil {
-		p.ReleaseDrpcConn(context.Background(), dc)
+		p.ReleaseDrpcConn(ctx, dc)
 		s.watchEnded(p)
 		return nil, s.watchErr(p.Id(), err)
 	}
@@ -239,19 +240,27 @@ func (s *service) watchStarted(p peer.Peer) {
 	}
 	s.watching[p]++
 	if s.watching[p] == 1 {
-		p.SetTTL(watchPeerTTL)
+		p.SetTTL(max(watchPeerTTL, ownTTL(p)))
 	}
 }
 
-// watchEnded puts the default TTL back with the peer's last open stream
+// watchEnded puts the peer's own TTL back with its last open stream
 func (s *service) watchEnded(p peer.Peer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.watching[p]--
 	if s.watching[p] <= 0 {
 		delete(s.watching, p)
-		p.SetTTL(0)
+		p.SetTTL(ownTTL(p))
 	}
+}
+
+// ownTTL is the TTL the transport set for the peer, 0 for the pool default
+func ownTTL(p peer.Peer) time.Duration {
+	if ctx := p.Context(); ctx != nil {
+		return peer.CtxTTL(ctx)
+	}
+	return 0
 }
 
 // watchCandidates are the payment nodes not known to lack WatchStatus
@@ -270,11 +279,9 @@ func (s *service) watchCandidates() []string {
 	})
 }
 
-// watchErr marks a peer without the call and unwraps the rest
+// watchErr marks a peer without the call and unwraps the rest. A plain io.EOF (the
+// node's end) passes as is; a lost conn stays transport.ErrConnClosed.
 func (s *service) watchErr(peerId string, err error) error {
-	if errors.Is(err, io.EOF) {
-		return io.EOF
-	}
 	if !isUnknownRPC(err) {
 		return rpcerr.Unwrap(err)
 	}

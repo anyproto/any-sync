@@ -3,6 +3,7 @@ package paymentserviceclient2
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -17,6 +18,7 @@ import (
 	"github.com/anyproto/any-sync/net"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
+	"github.com/anyproto/any-sync/net/transport"
 	"github.com/anyproto/any-sync/nodeconf/mock_nodeconf"
 	pp "github.com/anyproto/any-sync/paymentservice/paymentserviceproto"
 )
@@ -141,6 +143,21 @@ func TestWatchStatus_PeerTTLAcrossRedial(t *testing.T) {
 	_ = old.Close()
 }
 
+func TestWatchStatus_PeerTTLKeepsTransportTTL(t *testing.T) {
+	for _, own := range []time.Duration{5 * time.Minute, 2 * time.Hour} {
+		t.Run(own.String(), func(t *testing.T) {
+			fx := newFixture(t, map[string]*rpctest.TestServer{"p1": watchServer(t, &testWatchServer{})})
+			fx.pool.ctxTTL = own
+			st, err := fx.WatchStatus(ctx(t))
+			require.NoError(t, err)
+			p := fx.peer("p1")
+			assert.Equal(t, max(watchPeerTTL, own), p.ttl())
+			require.NoError(t, st.Close())
+			assert.Equal(t, own, p.ttl())
+		})
+	}
+}
+
 func TestWatchStatus_Unsupported(t *testing.T) {
 	cases := map[string]func(t *testing.T) *rpctest.TestServer{
 		// a node built without the call
@@ -194,6 +211,18 @@ func TestWatchStatus_Unsupported(t *testing.T) {
 	}
 }
 
+func TestWatchStatus_LostConnIsNotEOF(t *testing.T) {
+	fx := newFixture(t, map[string]*rpctest.TestServer{"p1": watchServer(t, &testWatchServer{})})
+	// how a sub conn reports its transport closing: drpc's "manager closed" wraps io.EOF
+	lost := transport.NewConnClosedError(fmt.Errorf("manager closed: %w", io.EOF))
+	err := fx.watchErr("p1", lost)
+	assert.NotEqual(t, io.EOF, err)
+	assert.ErrorIs(t, err, transport.ErrConnClosed)
+	// the node's own end passes as is
+	assert.Equal(t, io.EOF, fx.watchErr("p1", io.EOF))
+	assert.Equal(t, []string{"p1"}, fx.watchCandidates())
+}
+
 func TestWatchStatus_NoPeers(t *testing.T) {
 	fx := newFixture(t, map[string]*rpctest.TestServer{})
 	_, err := fx.WatchStatus(ctx(t))
@@ -220,9 +249,11 @@ func TestWatchStatus_ServerErrors(t *testing.T) {
 func TestWatchStatus_FailedOpenReleases(t *testing.T) {
 	fx := newFixture(t, map[string]*rpctest.TestServer{"p1": watchServer(t, &testWatchServer{})})
 	fx.pool.failOpen = true
-	_, err := fx.WatchStatus(ctx(t))
+	c := ctx(t)
+	_, err := fx.WatchStatus(c)
 	require.ErrorIs(t, err, errOpenFailed)
 	p := fx.peer("p1")
+	assert.Equal(t, c, *p.releaseCtx.Load(), "released with the acquire ctx")
 	assert.Equal(t, int32(1), p.acquired.Load())
 	assert.Equal(t, int32(1), p.released.Load())
 	assert.Equal(t, int32(0), p.active.Load())
@@ -336,6 +367,8 @@ type testPool struct {
 	peers    map[string]*countingPeer
 	dials    atomic.Int32
 	failOpen bool
+	// ctxTTL is the TTL a transport sets on new peers
+	ctxTTL time.Duration
 }
 
 func (tp *testPool) GetOneOf(_ context.Context, peerIds []string) (peer.Peer, error) {
@@ -358,6 +391,9 @@ func (tp *testPool) GetOneOf(_ context.Context, peerIds []string) (peer.Peer, er
 		return nil, err
 	}
 	cp := &countingPeer{Peer: p, failOpen: tp.failOpen}
+	if tp.ctxTTL > 0 {
+		cp.ctx = peer.CtxWithTTL(p.Context(), tp.ctxTTL)
+	}
 	tp.peers[id] = cp
 	return cp, nil
 }
@@ -376,7 +412,16 @@ type countingPeer struct {
 	acquired, released, active atomic.Int32
 	ttlSets                    atomic.Int32
 	ttlNanos                   atomic.Int64
+	releaseCtx                 atomic.Pointer[context.Context]
 	failOpen                   bool
+	ctx                        context.Context
+}
+
+func (p *countingPeer) Context() context.Context {
+	if p.ctx != nil {
+		return p.ctx
+	}
+	return p.Peer.Context()
 }
 
 func (p *countingPeer) SetTTL(ttl time.Duration) {
@@ -404,6 +449,7 @@ func (p *countingPeer) AcquireDrpcConn(ctx context.Context) (drpc.Conn, error) {
 func (p *countingPeer) ReleaseDrpcConn(ctx context.Context, dc drpc.Conn) {
 	p.released.Add(1)
 	p.active.Add(-1)
+	p.releaseCtx.Store(&ctx)
 	if fc, ok := dc.(failingConn); ok {
 		dc = fc.Conn
 	}
