@@ -258,7 +258,7 @@ func newFixtureGated(t *testing.T, gated bool) *fixture {
 	anymock.ExpectComp(f.nodeConf.EXPECT(), nodeconf.CName)
 	f.nodeConf.EXPECT().Configuration().Return(nodeconf.Configuration{})
 	f.syncQueues = syncqueues.New()
-	f.syncService = &syncService{}
+	f.syncService = NewSyncService().(*syncService)
 	f.a.Register(accService).
 		Register(f.peerManager).
 		Register(f.spaceState).

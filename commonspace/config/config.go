@@ -14,4 +14,7 @@ type Config struct {
 	// means ten sync periods.
 	ReadOnlySyncPeriod   int  `yaml:"readOnlySyncPeriod"`
 	KeepTreeDataInMemory bool `yaml:"keepTreeDataInMemory"`
+	// HandlersCloseTimeout is the time, in seconds, a closing space waits for the sync
+	// handler calls it cancelled. Zero cancels them without waiting.
+	HandlersCloseTimeout int `yaml:"handlersCloseTimeout"`
 }

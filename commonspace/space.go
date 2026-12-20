@@ -248,6 +248,10 @@ func (s *space) Close() error {
 	log := log.With(zap.String("spaceId", s.state.SpaceId))
 	log.Debug("space is closing")
 
+	// handlers stop first: they use the components the app closes
+	if syncService, ok := s.app.Component(syncservice.CName).(syncservice.SyncService); ok {
+		syncService.StopHandlers(context.Background())
+	}
 	err := s.app.Close(context.Background())
 	log.Debug("space closed")
 	return err
