@@ -1,0 +1,90 @@
+package ocache2
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestKeyLocks_FIFOAndCompaction(t *testing.T) {
+	locks := make(keyLocks[string, int])
+	assert.Nil(t, locks.front("k"))
+
+	var tickets []*ticket[int]
+	for i := range 25 {
+		self, pred := locks.reserve("k")
+		if i == 0 {
+			assert.Nil(t, pred)
+		} else {
+			assert.Equal(t, tickets[i-1], pred)
+		}
+		tickets = append(tickets, self)
+	}
+	require.Equal(t, tickets[0], locks.front("k"))
+	assert.Nil(t, locks.predecessorDone("k", tickets[0]))
+
+	for i, tk := range tickets {
+		assert.Equal(t, tk, locks.front("k"))
+		locks.leave("k", tk)
+		select {
+		case <-tk.done:
+		default:
+			require.Fail(t, "ticket done channel must close on leave", "index=%d", i)
+		}
+		if i == 20 {
+			assert.LessOrEqual(t, cap(locks["k"]), 16)
+		}
+	}
+	// Leaving an absent ticket is a safe no-op.
+	locks.leave("k", tickets[0])
+	assert.Nil(t, locks.front("k"))
+	assert.Empty(t, locks)
+}
+
+func TestKeyLocks_MiddleWithdrawalWakesSuccessor(t *testing.T) {
+	locks := make(keyLocks[string, int])
+	t1, p1 := locks.reserve("k")
+	require.Nil(t, p1)
+	t2, p2 := locks.reserve("k")
+	require.Equal(t, t1, p2)
+	t3, p3 := locks.reserve("k")
+	require.Equal(t, t2, p3)
+
+	locks.leave("k", t2)
+	select {
+	case <-t2.done:
+	default:
+		require.Fail(t, "middle ticket done channel must close")
+	}
+	assert.Equal(t, (<-chan struct{})(t1.done), locks.predecessorDone("k", t3))
+	assert.Equal(t, t1, locks.front("k"))
+
+	locks.leave("k", t1)
+	assert.Equal(t, t3, locks.front("k"))
+	assert.Nil(t, locks.predecessorDone("k", t3))
+
+	locks.leave("k", t3)
+	assert.Empty(t, locks)
+}
+
+func TestKeyLocks_TryShareRevoke(t *testing.T) {
+	locks := make(keyLocks[string, int])
+	payload := 42
+
+	tShared := locks.share("k", &payload)
+	require.Equal(t, tShared, locks.front("k"))
+	assert.Nil(t, locks.try("k"))
+
+	revoked := locks.revoke("k")
+	require.Equal(t, &payload, revoked)
+	assert.Nil(t, locks.revoke("k"))
+	assert.Equal(t, tShared, locks.front("k"))
+
+	locks.leave("k", tShared)
+	tTry := locks.try("k")
+	require.NotNil(t, tTry)
+	assert.Equal(t, tTry, locks.front("k"))
+	locks.leave("k", tTry)
+	assert.Empty(t, locks)
+}

@@ -1,0 +1,597 @@
+// Package ocache2 provides a concurrent closable cache built on per-key FIFO ticket locks.
+package ocache2
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"time"
+)
+
+var (
+	// ErrClosed reports an operation against a closed cache.
+	ErrClosed = errors.New("cache closed")
+	// ErrMissing reports an absent value on Pick, TryRemove, or a nil-loader Get.
+	ErrMissing = errors.New("value absent")
+	// ErrBusy reports contention on a non-waiting section.
+	ErrBusy = errors.New("key busy")
+	// ErrNilValue reports a nil or typed-nil value returned without an error.
+	ErrNilValue = errors.New("nil cache value")
+	// ErrLoadPanic reports a panic or abnormal goroutine exit in a loader.
+	ErrLoadPanic = errors.New("load panicked")
+	// ErrCallbackPanic reports a panic in a value's Close or TryClose method.
+	ErrCallbackPanic = errors.New("cache callback panicked")
+	// ErrReentrant reports a direct recursive wait on a key held via the supplied context.
+	ErrReentrant = errors.New("recursive key acquisition")
+	// ErrIncomplete reports that a Close call's wait ended before background drain finished.
+	ErrIncomplete = errors.New("cache shutdown incomplete")
+
+	errNilSectionFn = errors.New("nil section callback requires Exclusive mode")
+	errUnknownMode  = errors.New("unknown section mode")
+)
+
+const (
+	metricNone uint8 = iota
+	metricHit
+	metricMiss
+)
+
+// State describes the instantaneous visibility of a key returned by Peek.
+type State uint8
+
+const (
+	// Miss indicates no available entry and no active key holder.
+	Miss State = iota
+	// Busy indicates no available entry while a load, section, or eviction holds the key.
+	Busy
+	// Hit indicates an available entry.
+	Hit
+	// Closed indicates the cache is sealed.
+	Closed
+)
+
+// Mode selects the acquisition policy for Cache.Section.
+type Mode uint8
+
+const (
+	// TryIfIdle returns an available value, fails with ErrBusy on contention, or runs immediately.
+	TryIfIdle Mode = iota
+	// IfIdle waits without cancelling an ordinary load, returns an available value, or runs.
+	IfIdle
+	// IfAbsent revokes an ordinary load, returns an available value, or runs.
+	IfAbsent
+	// Exclusive revokes an ordinary load, takes and closes any available value, then runs.
+	Exclusive
+)
+
+// Options configures idle eviction, shutdown concurrency, and metrics for a Cache.
+type Options struct {
+	Metrics      *PrometheusCollectors
+	TTL          time.Duration
+	GCPeriod     time.Duration
+	CloseWorkers int
+}
+
+type entry[V any] struct {
+	used  time.Time
+	value V
+}
+
+type flight[V any] struct {
+	err     error
+	cancel  context.CancelFunc
+	result  *entry[V]
+	waiters int
+}
+
+type loadJob[K comparable, A any, V any] struct {
+	workCtx context.Context
+	ticket  *ticket[flight[V]]
+	flight  *flight[V]
+	key     K
+	input   A
+}
+
+type loadOutcome[V any] struct {
+	err       error
+	val       V
+	ctxLive   bool
+	completed bool
+	panicked  bool
+}
+
+type waitFlightReq[K comparable, V any] struct {
+	callerDone <-chan struct{}
+	ticket     *ticket[flight[V]]
+	flight     *flight[V]
+	key        K
+	metricKind uint8
+}
+
+type reentrantKey struct{}
+
+type reentrantTag struct {
+	stop chan struct{}
+	done chan struct{}
+}
+
+// Cache is a concurrent closable cache built on per-key FIFO ticket locks.
+type Cache[K comparable, A any, V any] struct {
+	root         context.Context
+	closeErr     error
+	metrics      PrometheusCollectors
+	ready        map[K]*entry[V]
+	locks        keyLocks[K, flight[V]]
+	load         func(context.Context, K, A) (V, error)
+	cancel       context.CancelFunc
+	stop         chan struct{}
+	drained      chan struct{}
+	closeErrors  []error
+	ttl          time.Duration
+	gcPeriod     time.Duration
+	closeWorkers int
+	work         sync.WaitGroup
+	mu           sync.Mutex
+	hasMetrics   bool
+	hasTicker    bool
+	vIsIface     bool
+}
+
+// Get returns or loads a value and refreshes its idle deadline.
+func (c *Cache[K, A, V]) Get(ctx context.Context, key K, input A) (V, error) {
+	var zero V
+	c.mu.Lock()
+	if c.ready == nil {
+		c.mu.Unlock()
+		return zero, ErrClosed
+	}
+	if e := c.ready[key]; e != nil {
+		e.used = time.Now()
+		v := e.value
+		c.mu.Unlock()
+		c.countHit()
+		return v, nil
+	}
+	c.mu.Unlock()
+	return c.getSlow(normalizeCtx(ctx), key, input)
+}
+
+// Peek inspects a key without loading or waiting. When touch is true, a hit
+// refreshes the entry's idle deadline.
+func (c *Cache[K, A, V]) Peek(key K, touch bool) (V, State) {
+	var zero V
+	c.mu.Lock()
+	if c.ready == nil {
+		c.mu.Unlock()
+		return zero, Closed
+	}
+	if e := c.ready[key]; e != nil {
+		if touch {
+			e.used = time.Now()
+		}
+		v := e.value
+		c.mu.Unlock()
+		return v, Hit
+	}
+	if c.locks.front(key) != nil {
+		c.mu.Unlock()
+		return zero, Busy
+	}
+	c.mu.Unlock()
+	return zero, Miss
+}
+
+// Pick waits for a key to settle without starting or sustaining a load.
+func (c *Cache[K, A, V]) Pick(ctx context.Context, key K) (val V, err error) {
+	ctx = normalizeCtx(ctx)
+	var (
+		callerDone    <-chan struct{}
+		reentrantDone chan struct{}
+		slowInit      bool
+	)
+	for {
+		c.mu.Lock()
+		if c.ready == nil {
+			c.mu.Unlock()
+			return val, ErrClosed
+		}
+		if e := c.ready[key]; e != nil {
+			v := e.value
+			c.mu.Unlock()
+			c.countHit()
+			return v, nil
+		}
+		head := c.locks.front(key)
+		if head == nil {
+			c.mu.Unlock()
+			return val, ErrMissing
+		}
+		if !slowInit {
+			slowInit = true
+			c.mu.Unlock()
+			callerDone = ctx.Done()
+			reentrantDone = c.reentrantTicket(ctx)
+			continue
+		}
+		if reentrantDone != nil && head.done == reentrantDone {
+			c.mu.Unlock()
+			return val, ErrReentrant
+		}
+		if isCanceled(callerDone) {
+			c.mu.Unlock()
+			return val, ctx.Err()
+		}
+		waitCh := head.done
+		c.mu.Unlock()
+
+		select {
+		case <-waitCh:
+		case <-callerDone:
+		case <-c.stop:
+		}
+	}
+}
+
+// Snapshot copies all currently available entries into a fresh map.
+func (c *Cache[K, A, V]) Snapshot() map[K]V {
+	c.mu.Lock()
+	out := make(map[K]V, len(c.ready))
+	for k, e := range c.ready {
+		out[k] = e.value
+	}
+	c.mu.Unlock()
+	return out
+}
+
+// Len returns the number of currently available entries.
+func (c *Cache[K, A, V]) Len() int {
+	c.mu.Lock()
+	n := len(c.ready)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *Cache[K, A, V]) getSlow(ctx context.Context, key K, input A) (val V, err error) {
+	callerDone := ctx.Done()
+	reentrantDone := c.reentrantTicket(ctx)
+	counted := false
+
+	for {
+		c.mu.Lock()
+		if c.ready == nil {
+			c.mu.Unlock()
+			return val, ErrClosed
+		}
+		if e := c.ready[key]; e != nil {
+			e.used = time.Now()
+			v := e.value
+			c.mu.Unlock()
+			if !counted {
+				c.countHit()
+			}
+			return v, nil
+		}
+		head := c.locks.front(key)
+		if head != nil && reentrantDone != nil && head.done == reentrantDone {
+			c.mu.Unlock()
+			return val, ErrReentrant
+		}
+		if isCanceled(callerDone) {
+			c.mu.Unlock()
+			return val, ctx.Err()
+		}
+
+		var (
+			t  *ticket[flight[V]]
+			f  *flight[V]
+			mk uint8
+		)
+		if head == nil {
+			if c.load == nil {
+				c.mu.Unlock()
+				if !counted {
+					c.countMiss()
+				}
+				return val, ErrMissing
+			}
+			workCtx, workCancel := context.WithCancel(c.root)
+			f = &flight[V]{cancel: workCancel, waiters: 1}
+			t = c.locks.share(key, f)
+			c.work.Add(1)
+			c.mu.Unlock()
+
+			workCtx = c.withReentrantTicket(workCtx, t.done)
+			go c.runLoad(loadJob[K, A, V]{
+				workCtx: workCtx,
+				ticket:  t,
+				flight:  f,
+				key:     key,
+				input:   input,
+			})
+			if !counted {
+				counted = true
+				mk = metricMiss
+			}
+		} else if head.shared != nil {
+			f = head.shared
+			f.waiters++
+			t = head
+			c.mu.Unlock()
+			if !counted {
+				counted = true
+				mk = metricHit
+			}
+		} else {
+			waitCh := head.done
+			c.mu.Unlock()
+			select {
+			case <-waitCh:
+			case <-callerDone:
+			case <-c.stop:
+			}
+			continue
+		}
+
+		res, done, wErr := c.waitFlight(ctx, waitFlightReq[K, V]{
+			callerDone: callerDone,
+			ticket:     t,
+			flight:     f,
+			key:        key,
+			metricKind: mk,
+		})
+		if done {
+			return res, wErr
+		}
+	}
+}
+
+func (c *Cache[K, A, V]) waitFlight(ctx context.Context, req waitFlightReq[K, V]) (val V, done bool, err error) {
+	settled := false
+	defer func() {
+		if !settled {
+			c.abandonWaiter(req.ticket, req.flight)
+		}
+	}()
+
+	switch req.metricKind {
+	case metricHit:
+		c.countHit()
+	case metricMiss:
+		c.countMiss()
+	}
+
+	select {
+	case <-req.ticket.done:
+	case <-req.callerDone:
+	case <-c.stop:
+	}
+
+	c.mu.Lock()
+	settled = true
+	req.flight.waiters--
+	var revokeCancel context.CancelFunc
+	if req.flight.waiters == 0 && req.ticket.shared != nil {
+		req.ticket.shared = nil
+		revokeCancel = req.flight.cancel
+	}
+	if isCanceled(req.callerDone) {
+		c.mu.Unlock()
+		if revokeCancel != nil {
+			revokeCancel()
+		}
+		return val, true, ctx.Err()
+	}
+	if c.ready == nil {
+		c.mu.Unlock()
+		if revokeCancel != nil {
+			revokeCancel()
+		}
+		return val, true, ErrClosed
+	}
+	if req.flight.err != nil {
+		err = req.flight.err
+		c.mu.Unlock()
+		return val, true, err
+	}
+	if req.flight.result != nil && c.ready[req.key] == req.flight.result {
+		val = req.flight.result.value
+		c.mu.Unlock()
+		return val, true, nil
+	}
+	c.mu.Unlock()
+	return val, false, nil
+}
+
+func (c *Cache[K, A, V]) abandonWaiter(t *ticket[flight[V]], f *flight[V]) {
+	var revokeCancel context.CancelFunc
+	c.mu.Lock()
+	f.waiters--
+	if f.waiters == 0 && t.shared != nil {
+		t.shared = nil
+		revokeCancel = f.cancel
+	}
+	c.mu.Unlock()
+	if revokeCancel != nil {
+		revokeCancel()
+	}
+}
+
+func (c *Cache[K, A, V]) runLoad(job loadJob[K, A, V]) {
+	var out loadOutcome[V]
+	defer func() {
+		if r := recover(); r != nil {
+			out.panicked = true
+			out.err = &panicError{sentinel: ErrLoadPanic, value: r}
+		}
+		c.finishLoad(job, out)
+	}()
+
+	out.val, out.err = c.load(job.workCtx, job.key, job.input)
+	out.ctxLive = job.workCtx.Err() == nil
+	out.completed = true
+}
+
+func (c *Cache[K, A, V]) finishLoad(job loadJob[K, A, V], out loadOutcome[V]) {
+	var (
+		ent        *entry[V]
+		verdictErr error
+		hasResult  bool
+	)
+	switch {
+	case out.panicked:
+		verdictErr = out.err
+	case !out.completed:
+		verdictErr = ErrLoadPanic
+	case out.err != nil:
+		if out.ctxLive {
+			verdictErr = out.err
+		}
+	default:
+		if err := validateLoaded(out.val); err != nil {
+			verdictErr = err
+		} else {
+			ent = &entry[V]{used: time.Now(), value: out.val}
+			hasResult = true
+		}
+	}
+
+	cancelWork := job.flight.cancel
+	c.mu.Lock()
+	stillJoinable := job.ticket.shared != nil
+	// Clear joinability under mu before cancelling workCtx so no caller can join a cancelled flight.
+	job.ticket.shared = nil
+	if !hasResult {
+		job.flight.err = verdictErr
+		c.locks.leave(job.key, job.ticket)
+		c.work.Done()
+		c.mu.Unlock()
+		cancelWork()
+		return
+	}
+	if c.ready != nil && stillJoinable {
+		c.ready[job.key] = ent
+		job.flight.result = ent
+		c.locks.leave(job.key, job.ticket)
+		c.work.Done()
+		c.mu.Unlock()
+		cancelWork()
+		return
+	}
+	// Late or sealed success: keep the head ticket while closing out.val outside mu.
+	c.mu.Unlock()
+	cancelWork()
+
+	var (
+		closeErr error
+		released bool
+	)
+	defer func() {
+		if !released {
+			c.releaseTicketWithErr(job.key, job.ticket, closeErr)
+		}
+	}()
+	closeErr = closeValue(out.val)
+	released = true
+	c.releaseTicketWithErr(job.key, job.ticket, closeErr)
+}
+
+func (c *Cache[K, A, V]) releaseTicket(key K, t *ticket[flight[V]]) {
+	c.mu.Lock()
+	c.locks.leave(key, t)
+	c.work.Done()
+	c.mu.Unlock()
+}
+
+func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], closeErr error) {
+	c.mu.Lock()
+	if c.ready == nil && closeErr != nil {
+		c.closeErrors = append(c.closeErrors, closeErr)
+	}
+	c.locks.leave(key, t)
+	c.work.Done()
+	c.mu.Unlock()
+}
+
+func (c *Cache[K, A, V]) withReentrantTicket(ctx context.Context, done chan struct{}) context.Context {
+	return context.WithValue(ctx, reentrantKey{}, reentrantTag{
+		stop: c.stop,
+		done: done,
+	})
+}
+
+func (c *Cache[K, A, V]) reentrantTicket(ctx context.Context) chan struct{} {
+	tag, ok := ctx.Value(reentrantKey{}).(reentrantTag)
+	if !ok || tag.stop != c.stop {
+		return nil
+	}
+	return tag.done
+}
+
+func (c *Cache[K, A, V]) countHit() {
+	if c.hasMetrics && c.metrics.Hit != nil {
+		c.metrics.Hit.Inc()
+	}
+}
+
+func (c *Cache[K, A, V]) countMiss() {
+	if c.hasMetrics && c.metrics.Miss != nil {
+		c.metrics.Miss.Inc()
+	}
+}
+
+func (c *Cache[K, A, V]) countGC(n int) {
+	if c.hasMetrics && c.metrics.GC != nil && n > 0 {
+		c.metrics.GC.Add(float64(n))
+	}
+}
+
+// New constructs a Cache. A nil load function creates an insertion-only cache.
+func New[K comparable, A any, V any](load func(context.Context, K, A) (V, error), opts Options) *Cache[K, A, V] {
+	root, cancel := context.WithCancel(context.Background())
+	closeWorkers := opts.CloseWorkers
+	if closeWorkers <= 0 {
+		closeWorkers = defaultCloseWorkers
+	}
+	c := &Cache[K, A, V]{
+		root:         root,
+		cancel:       cancel,
+		ready:        make(map[K]*entry[V]),
+		locks:        make(keyLocks[K, flight[V]]),
+		load:         load,
+		stop:         make(chan struct{}),
+		drained:      make(chan struct{}),
+		ttl:          opts.TTL,
+		gcPeriod:     opts.GCPeriod,
+		closeWorkers: closeWorkers,
+		vIsIface:     isInterfaceType[V](),
+	}
+	if opts.Metrics != nil {
+		c.metrics = *opts.Metrics
+		c.hasMetrics = true
+	}
+	if c.ttl > 0 && c.gcPeriod > 0 {
+		c.hasTicker = true
+		c.work.Add(1)
+		go c.runGC()
+	}
+	return c
+}
+
+func normalizeCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+func isCanceled(done <-chan struct{}) bool {
+	if done == nil {
+		return false
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
