@@ -12,8 +12,9 @@ import (
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 )
 
-// ErrClosed is returned by a call that reaches the sync service after
-// StopHandlers.
+// ErrClosed is returned by a handler call that starts after StopHandlers.
+// HandleMessage and QueueRequest do not return it: what they queue is
+// refused when it runs.
 var ErrClosed = errors.New("sync service closed")
 
 // callGate holds the handler calls of one space. Each call runs under a

@@ -38,11 +38,11 @@ type SyncService interface {
 	SendRequest(ctx context.Context, rq syncdeps.Request, collector syncdeps.ResponseCollector) error
 	QueueRequest(ctx context.Context, rq syncdeps.Request) error
 	CloseReceiveQueue(id string) error
-	// StopHandlers refuses new handler calls and broadcasts and cancels
-	// the ones in flight. The first call then waits for them, for the
-	// space config's HandlersCloseTimeout and until ctx ends; a call that
-	// ignores its context outlives the wait. The space calls it before
-	// its components close.
+	// StopHandlers refuses new handler calls and cancels the ones in
+	// flight. The first call then waits for them, for the space config's
+	// HandlersCloseTimeout and until ctx ends; a call that ignores its
+	// context outlives the wait. Broadcasts are not stopped. The space
+	// calls it before its components close.
 	StopHandlers(ctx context.Context)
 }
 
@@ -57,7 +57,7 @@ type syncService struct {
 	spaceId      string
 	metric       *syncMetric
 	commonMetric metric.Metric
-	// gate holds the handler calls and broadcasts in flight
+	// gate holds the handler calls in flight
 	gate *callGate
 	// closeTimeout is the handlers close timeout, in nanoseconds
 	closeTimeout atomic.Int64
@@ -126,12 +126,6 @@ func (s *syncService) Close(ctx context.Context) (err error) {
 }
 
 func (s *syncService) BroadcastMessage(ctx context.Context, msg drpc.Message) error {
-	ctx, leave, err := s.gate.enter(ctx)
-	if err != nil {
-		return err
-	}
-	defer leave()
-	// ctx ends on return: a send the peer manager queues runs under its own
 	return s.peerManager.BroadcastMessage(ctx, msg)
 }
 

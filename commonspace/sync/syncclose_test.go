@@ -131,30 +131,15 @@ func TestSyncService_StopHandlers(t *testing.T) {
 	}
 }
 
+// TestSyncService_StopHandlers_Broadcast checks that the stop leaves
+// broadcasts alone and that a head update queued after it reaches no handler.
 func TestSyncService_StopHandlers_Broadcast(t *testing.T) {
-	bubble(t, "a broadcast in flight is cancelled and awaited", func(t *testing.T) {
-		f := newCloseFixture(t)
-		entered := make(chan context.Context, 1)
-		f.peerManager.EXPECT().BroadcastMessage(gomock.Any(), gomock.Any()).DoAndReturn(
-			func(ctx context.Context, _ drpc.Message) error {
-				entered <- ctx
-				<-ctx.Done()
-				time.Sleep(time.Second)
-				return ctx.Err()
-			})
-		res := goErr(func() error { return f.BroadcastMessage(context.Background(), &testMessage{objectId: "objectId"}) })
-		ctx := recv(t, entered)
-
-		start := time.Now()
-		f.StopHandlers(context.Background())
-		assert.Equal(t, time.Second, time.Since(start))
-		assert.ErrorIs(t, ctx.Err(), context.Canceled)
-		assert.ErrorIs(t, recv(t, res), context.Canceled)
-	})
-	bubble(t, "a broadcast after the stop is refused; a head update is still queued", func(t *testing.T) {
+	bubble(t, "a broadcast after the stop goes out; a head update is queued and dropped", func(t *testing.T) {
 		f := newCloseFixture(t)
 		f.StopHandlers(context.Background())
-		assert.ErrorIs(t, f.BroadcastMessage(context.Background(), &testMessage{objectId: "objectId"}), ErrClosed)
+		msg := &testMessage{objectId: "objectId"}
+		f.peerManager.EXPECT().BroadcastMessage(gomock.Any(), msg).Return(nil)
+		assert.NoError(t, f.BroadcastMessage(context.Background(), msg))
 		assert.NoError(t, f.HandleMessage(closePeerCtx, &testMessage{objectId: "objectId"}))
 		synctest.Wait()
 		select {
