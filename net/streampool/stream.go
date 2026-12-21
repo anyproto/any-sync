@@ -14,6 +14,7 @@ import (
 type stream struct {
 	peerId   string
 	peerCtx  context.Context
+	cancel   context.CancelFunc
 	stream   drpc.Stream
 	pool     *streamPool
 	streamId uint32
@@ -85,6 +86,7 @@ func (sr *stream) streamClose() {
 	if !sr.closed.Swap(true) {
 		_ = sr.queue.Close()
 		_ = sr.stream.Close()
+		sr.cancel()
 		sr.pool.removeStream(sr.streamId)
 	}
 }
