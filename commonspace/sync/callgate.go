@@ -100,8 +100,9 @@ func (g *callGate) close(ctx context.Context, timeout time.Duration) bool {
 	return false
 }
 
-// gatedHandler passes every call of the space's sync handler through the
-// service's gate.
+// gatedHandler passes the calls of the space's sync handler through the
+// service's gate. The request manager admits a send together with its
+// response collector.
 type gatedHandler struct {
 	syncdeps.SyncHandler
 	gate *callGate
@@ -132,13 +133,4 @@ func (h gatedHandler) ApplyRequest(ctx context.Context, rq syncdeps.Request, req
 	}
 	defer leave()
 	return h.SyncHandler.ApplyRequest(ctx, rq, requestSender)
-}
-
-func (h gatedHandler) SendStreamRequest(ctx context.Context, rq syncdeps.Request, receive func(stream drpc.Stream) error) error {
-	ctx, leave, err := h.gate.enter(ctx)
-	if err != nil {
-		return err
-	}
-	defer leave()
-	return h.SyncHandler.SendStreamRequest(ctx, rq, receive)
 }

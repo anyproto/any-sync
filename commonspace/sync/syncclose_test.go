@@ -75,6 +75,16 @@ var entryPoints = []entryPoint{
 			})
 		},
 	},
+	{
+		name:   "response collector",
+		method: "CollectResponse",
+		start: func(t *testing.T, f *closeFixture) <-chan error {
+			f.handler.respond = true
+			return goErr(func() error {
+				return f.SendRequest(context.Background(), closeRequest(), blockingCollector{h: f.handler})
+			})
+		},
+	},
 }
 
 func TestSyncService_StopHandlers(t *testing.T) {
@@ -93,7 +103,9 @@ func TestSyncService_StopHandlers(t *testing.T) {
 			if res != nil {
 				assert.ErrorIs(t, recv(t, res), context.Canceled)
 			}
+			f.handler.respond = true
 			assert.ErrorIs(t, f.SendRequest(context.Background(), closeRequest(), f.handler.collector), ErrClosed)
+			assert.Empty(t, f.handler.collector.responses, "the refused send collected a response")
 		})
 		bubble(t, ep.name+": close does not wait again for a call that ignored the stop", func(t *testing.T) {
 			f := newCloseFixture(t)
@@ -148,6 +160,17 @@ func TestSyncService_StopHandlers_Broadcast(t *testing.T) {
 		default:
 		}
 	})
+}
+
+// TestRequestManager_SendRequest checks that a request manager made by
+// NewRequestManager sends and collects the response.
+func TestRequestManager_SendRequest(t *testing.T) {
+	h := newBlockingHandler()
+	h.respond = true
+	manager := NewRequestManager(h, &syncMetric{}, nil, nil)
+	require.NoError(t, manager.SendRequest(context.Background(), closeRequest(), h.collector))
+	require.Len(t, h.collector.responses, 1)
+	assert.Equal(t, "response", h.collector.responses[0].resp.(*testResponse).msg)
 }
 
 func TestSyncService_Close(t *testing.T) {
@@ -368,6 +391,9 @@ type blockingHandler struct {
 	cleanup      time.Duration
 	nested       nestedMode
 	ignoreCancel bool
+	// respond makes SendStreamRequest hand receive a stream with one
+	// response instead of blocking
+	respond bool
 }
 
 func newBlockingHandler() *blockingHandler {
@@ -405,6 +431,9 @@ func (h *blockingHandler) ApplyRequest(ctx context.Context, rq syncdeps.Request,
 }
 
 func (h *blockingHandler) SendStreamRequest(ctx context.Context, rq syncdeps.Request, receive func(stream drpc.Stream) error) error {
+	if h.respond {
+		return receive(&testStream{ctx: ctx, toSend: []*testResponse{{msg: "response"}}})
+	}
 	return h.block(ctx, "SendStreamRequest")
 }
 
@@ -435,6 +464,20 @@ type handlerCall struct {
 	// done is closed when the call returns
 	done   chan struct{}
 	method string
+}
+
+// blockingCollector is a response collector whose CollectResponse is a
+// blocking call of h.
+type blockingCollector struct {
+	h *blockingHandler
+}
+
+func (c blockingCollector) NewResponse() syncdeps.Response {
+	return &testResponse{}
+}
+
+func (c blockingCollector) CollectResponse(ctx context.Context, peerId, objectId string, resp syncdeps.Response) error {
+	return c.h.block(ctx, "CollectResponse")
 }
 
 func closeRequest() *testRequest {

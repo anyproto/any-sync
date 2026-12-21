@@ -95,7 +95,9 @@ func (s *syncService) Init(a *app.App) (err error) {
 	s.peerManager = a.MustComponent(peermanager.CName).(peermanager.PeerManager)
 	s.commonMetric, _ = a.Component(metric.CName).(metric.Metric)
 	syncQueues := a.MustComponent(syncqueues.CName).(syncqueues.SyncQueues)
-	s.manager = NewRequestManager(s.handler, s.metric, syncQueues.ActionPool(s.spaceId), syncQueues.Limit(s.spaceId))
+	manager := newRequestManager(s.handler, s.metric, syncQueues.ActionPool(s.spaceId), syncQueues.Limit(s.spaceId))
+	manager.gate = s.gate
+	s.manager = manager
 	return nil
 }
 

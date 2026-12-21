@@ -33,19 +33,33 @@ type requestManager struct {
 	limit         *syncqueues.Limit
 	handler       syncdeps.SyncHandler
 	metric        syncdeps.QueueSizeUpdater
+	// gate admits a send; the sync service sets its own
+	gate *callGate
 }
 
 func NewRequestManager(handler syncdeps.SyncHandler, metric syncdeps.QueueSizeUpdater, requestPool syncqueues.ActionPool, limit *syncqueues.Limit) RequestManager {
+	return newRequestManager(handler, metric, requestPool, limit)
+}
+
+func newRequestManager(handler syncdeps.SyncHandler, metric syncdeps.QueueSizeUpdater, requestPool syncqueues.ActionPool, limit *syncqueues.Limit) *requestManager {
 	return &requestManager{
 		requestPool:   requestPool,
 		limit:         limit,
 		handler:       handler,
 		incomingGuard: syncqueues.NewGuard(),
 		metric:        metric,
+		gate:          newCallGate(),
 	}
 }
 
+// SendRequest sends rq and collects the responses. The send and its
+// collector run under one context of the gate.
 func (r *requestManager) SendRequest(ctx context.Context, rq syncdeps.Request, collector syncdeps.ResponseCollector) error {
+	ctx, leave, err := r.gate.enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	return r.handler.SendStreamRequest(ctx, rq, func(stream drpc.Stream) error {
 		calledOnce := false
 		for {
