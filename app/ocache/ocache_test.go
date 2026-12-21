@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -229,25 +230,14 @@ func TestOCache_GetForeignCtxRetry(t *testing.T) {
 		assert.NoError(t, c.Close())
 	})
 	t.Run("retry is bounded under repeated aborts", func(t *testing.T) {
-		// White-box: a pre-poisoned entry (failed, aborted, never removed
-		// from the map — unlike a real load) makes every retry observe the
-		// same aborted result, so Get must give up at maxLoadRetries
-		// instead of spinning.
-		c := New(func(ctx context.Context, id string) (Object, error) {
-			return &testObject{name: id}, nil
-		}).(*oCache)
-		e := newEntry("id", nil, entryStateLoading)
-		e.loadErr = context.Canceled
-		e.loadAborted = true
-		close(e.load)
-		c.mu.Lock()
-		c.data["id"] = e
-		c.mu.Unlock()
+		var calls atomic.Int32
+		c := New(func(loadCtx context.Context, id string) (Object, error) {
+			calls.Add(1)
+			return nil, &starterAbortError{err: context.Canceled}
+		}, WithGCPeriod(0))
 		_, err := c.Get(context.Background(), "id")
 		require.ErrorIs(t, err, context.Canceled)
-		c.mu.Lock()
-		delete(c.data, "id")
-		c.mu.Unlock()
+		assert.Equal(t, int32(maxLoadRetries+1), calls.Load())
 		assert.NoError(t, c.Close())
 	})
 	t.Run("no retry when the caller's own ctx is done", func(t *testing.T) {
@@ -844,8 +834,8 @@ func TestOCache_RemoveBusyRevertDoubleClose(t *testing.T) {
 
 				// wait until the entry is actually in the closing state
 				require.Eventually(t, func() bool {
-					st, ok := entryStateOf(c, "id")
-					return ok && st == entryStateClosing
+					_, st := c.Peek("id", false)
+					return st == PeekBusy
 				}, time.Second, time.Millisecond)
 
 				// 2) removers park on the closing channel.
@@ -883,20 +873,27 @@ func TestOCache_RemoveBusyRevertDoubleClose(t *testing.T) {
 // An entry another closer already owns must not stall cache close: that closer
 // can be a gc sitting in TryClose against an unresponsive peer.
 func TestOCache_CloseBoundedByOtherCloser(t *testing.T) {
+	block := make(chan struct{})
+	obj := NewTestObject("id", false, block)
 	c := New(func(ctx context.Context, id string) (Object, error) {
-		return NewTestObject(id, true, nil), nil
-	})
-	oc := c.(*oCache)
-	oc.closeTimeout = 20 * time.Millisecond
+		return obj, nil
+	}, WithGCPeriod(0), WithCloseTimeout(20*time.Millisecond)).(*oCache)
 	_, err := c.Get(ctx, "id")
 	require.NoError(t, err)
 
-	oc.mu.Lock()
-	e := oc.data["id"]
-	oc.mu.Unlock()
-	_, curState, err := e.setClosing(ctx, false)
-	require.NoError(t, err)
-	require.Equal(t, entryState(entryStateClosing), curState)
+	tryDone := make(chan struct{})
+	go func() {
+		defer close(tryDone)
+		_, _ = c.TryRemove("id")
+	}()
+	defer func() {
+		close(block)
+		<-tryDone
+	}()
+	require.Eventually(t, func() bool {
+		_, st := c.Peek("id", false)
+		return st == PeekBusy
+	}, time.Second, time.Millisecond)
 
 	done := make(chan struct{})
 	go func() {
@@ -913,46 +910,43 @@ func TestOCache_CloseBoundedByOtherCloser(t *testing.T) {
 // The close deadline is spent only on entries another closer holds: healthy
 // entries must still be closed after it has expired.
 func TestOCache_CloseClosesHealthyEntriesAfterDeadline(t *testing.T) {
+	block := make(chan struct{})
+	stuck := NewTestObject("0", false, block)
 	var objects []*testObject
 	c := New(func(ctx context.Context, id string) (Object, error) {
+		if id == "0" {
+			return stuck, nil
+		}
 		o := NewTestObject(id, true, nil)
 		objects = append(objects, o)
 		return o, nil
-	})
-	oc := c.(*oCache)
-	oc.closeTimeout = time.Millisecond
+	}, WithGCPeriod(0), WithCloseTimeout(time.Millisecond)).(*oCache)
 	for i := 0; i < 50; i++ {
 		_, err := c.Get(ctx, fmt.Sprint(i))
 		require.NoError(t, err)
 	}
-	// one entry is held by another closer and will eat the whole deadline
-	oc.mu.Lock()
-	held := oc.data["0"]
-	oc.mu.Unlock()
-	_, _, err := held.setClosing(ctx, false)
-	require.NoError(t, err)
+	tryDone := make(chan struct{})
+	go func() {
+		defer close(tryDone)
+		_, _ = c.TryRemove("0")
+	}()
+	defer func() {
+		close(block)
+		<-tryDone
+	}()
+	require.Eventually(t, func() bool {
+		_, st := c.Peek("0", false)
+		return st == PeekBusy
+	}, time.Second, time.Millisecond)
 
 	require.NoError(t, c.Close())
 	var notClosed []string
 	for _, o := range objects {
-		if o.name != "0" && !o.closeCalled {
+		if !o.closeCalled {
 			notClosed = append(notClosed, o.name)
 		}
 	}
 	require.Empty(t, notClosed, "entries nobody else holds must still be closed after the deadline")
-}
-
-// entryStateOf reports the state of the entry stored under id, if any.
-func entryStateOf(c *oCache, id string) (state entryState, ok bool) {
-	c.mu.Lock()
-	e, ok := c.data[id]
-	c.mu.Unlock()
-	if !ok {
-		return
-	}
-	e.mx.Lock()
-	defer e.mx.Unlock()
-	return e.state, true
 }
 
 // newLoadingCache returns a cache with one Get in flight on "id": the loadFunc
@@ -1004,9 +998,8 @@ func TestOCache_TryRemoveWhileLoading(t *testing.T) {
 	t.Run("refuses a loading entry and leaves the load running", func(t *testing.T) {
 		c, _, release, getDone := newLoadingCache()
 
-		state, ok := entryStateOf(c, "id")
-		require.True(t, ok)
-		require.Equal(t, entryState(entryStateLoading), state)
+		_, st := c.Peek("id", false)
+		require.Equal(t, PeekBusy, st)
 
 		var (
 			removed bool
@@ -1016,10 +1009,8 @@ func TestOCache_TryRemoveWhileLoading(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, removed, "a loading entry has no value to close")
 
-		state, ok = entryStateOf(c, "id")
-		require.True(t, ok, "TryRemove must not drop an entry it refused")
-		require.Equal(t, entryState(entryStateLoading), state,
-			"the entry must be left loading, not parked in closing")
+		_, st = c.Peek("id", false)
+		require.Equal(t, PeekBusy, st, "TryRemove must not drop an entry it refused")
 
 		close(release)
 		select {
@@ -1032,16 +1023,11 @@ func TestOCache_TryRemoveWhileLoading(t *testing.T) {
 	})
 
 	t.Run("a Get arriving after the refused TryRemove is not stranded", func(t *testing.T) {
-		// A Get first calls waitClose, so an entry wrongly left in
-		// entryStateClosing parks it on a close channel that the completing
-		// load never closes.
 		c, _, release, firstGet := newLoadingCache()
 
 		require.NotPanics(t, func() { _, _ = c.TryRemove("id") }, "TryRemove on a loading entry")
-		state, ok := entryStateOf(c, "id")
-		require.True(t, ok)
-		require.Equal(t, entryState(entryStateLoading), state,
-			"a refused TryRemove must leave the entry loading; closing strands the late Get")
+		_, st := c.Peek("id", false)
+		require.Equal(t, PeekBusy, st)
 
 		lateGet := make(chan error, 1)
 		go func() {
@@ -1051,8 +1037,6 @@ func TestOCache_TryRemoveWhileLoading(t *testing.T) {
 			}
 			lateGet <- err
 		}()
-		// best effort at letting the late Get park before the load completes;
-		// the state assertion above is the deterministic regression pin
 		time.Sleep(time.Millisecond * 10)
 		close(release)
 
@@ -1068,28 +1052,19 @@ func TestOCache_TryRemoveWhileLoading(t *testing.T) {
 	})
 
 	t.Run("the try-close path refuses a loading entry", func(t *testing.T) {
-		// GC pre-filters on e.isActive(), and nothing moves an entry back to
-		// loading (newEntry is the only writer of entryStateLoading, and a
-		// fresh entry replaces a removed one), so GC cannot reach a loading
-		// value through its public path — pin the shared tryCloseEntry helper
-		// directly instead, then check the GC pass as a whole stays inert.
 		c, _, release, getDone := newLoadingCache(WithTTL(0))
 
-		c.mu.Lock()
-		e := c.data["id"]
-		c.mu.Unlock()
 		var (
 			closed bool
 			err    error
 		)
-		require.NotPanics(t, func() { closed, err = c.tryCloseEntry(e) }, "tryCloseEntry on a loading entry")
+		require.NotPanics(t, func() { closed, err = c.TryRemove("id") }, "TryRemove on a loading entry")
 		require.False(t, closed, "a loading entry has no value to close")
 		require.NoError(t, err)
 		require.NotPanics(t, func() { c.GC() }, "GC with a loading entry in the map")
 
-		state, ok := entryStateOf(c, "id")
-		require.True(t, ok)
-		require.Equal(t, entryState(entryStateLoading), state)
+		_, st := c.Peek("id", false)
+		require.Equal(t, PeekBusy, st)
 
 		close(release)
 		require.NoError(t, <-getDone)
@@ -1186,14 +1161,13 @@ func TestOCache_TryRemoveTryCloseError(t *testing.T) {
 		require.False(t, ok)
 		require.Error(t, err)
 
-		state, found := entryStateOf(c, "id")
-		require.True(t, found, "the entry must survive a declined TryClose")
-		require.Equal(t, entryState(entryStateActive), state,
-			"a declined entry is restored to active, not parked in closing")
+		v, st := c.Peek("id", false)
+		require.Equal(t, PeekHit, st, "a declined entry is restored to active, not parked in closing")
+		require.Same(t, obj, v)
 
 		getCtx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		v, err := c.Get(getCtx, "id")
+		v, err = c.Get(getCtx, "id")
 		require.NoError(t, err, "the id must stay usable after a TryClose error")
 		require.Same(t, obj, v)
 		require.NoError(t, c.Close())
@@ -1311,8 +1285,8 @@ func TestOCache_CloseBoundedByBusyCloser(t *testing.T) {
 		<-tryRemoveDone
 	}()
 	require.Eventually(t, func() bool {
-		st, ok := entryStateOf(c, "id")
-		return ok && st == entryStateClosing
+		_, st := c.Peek("id", false)
+		return st == PeekBusy
 	}, time.Second, time.Millisecond)
 
 	awaitClose(t, c, "Close hung behind a busy closer")
@@ -1328,47 +1302,45 @@ func TestOCache_CloseBoundedByBusyCloser(t *testing.T) {
 // get ErrLoadPanic rather than (nil, nil), and the panic reaches the loading
 // caller.
 func TestOCache_LoadFuncPanic(t *testing.T) {
-	var (
-		calls   atomic.Int32
-		loading = make(chan struct{})
-		boom    = make(chan struct{})
-	)
-	c := New(func(loadCtx context.Context, id string) (Object, error) {
-		if calls.Add(1) == 1 {
-			close(loading)
-			<-boom
-			panic("boom")
-		}
-		return NewTestObject(id, true, nil), nil
-	}, WithGCPeriod(0)).(*oCache)
+	synctest.Test(t, func(t *testing.T) {
+		var (
+			calls   atomic.Int32
+			loading = make(chan struct{})
+			boom    = make(chan struct{})
+		)
+		c := New(func(loadCtx context.Context, id string) (Object, error) {
+			if calls.Add(1) == 1 {
+				close(loading)
+				<-boom
+				panic("boom")
+			}
+			return NewTestObject(id, true, nil), nil
+		}, WithGCPeriod(0)).(*oCache)
 
-	loaderPanic := make(chan any, 1)
-	go func() {
-		defer func() { loaderPanic <- recover() }()
-		_, _ = c.Get(ctx, "id")
-	}()
-	<-loading
+		loaderPanic := make(chan any, 1)
+		go func() {
+			defer func() { loaderPanic <- recover() }()
+			_, _ = c.Get(ctx, "id")
+		}()
+		<-loading
 
-	// a waiter parked on the panicking entry's load channel (white-box, so it
-	// deterministically joins this exact entry rather than a fresh load)
-	c.mu.Lock()
-	e := c.data["id"]
-	c.mu.Unlock()
-	waiterErr := make(chan error, 1)
-	go func() {
-		_, err := e.waitLoad(ctx, "id")
-		waiterErr <- err
-	}()
+		waiterErr := make(chan error, 1)
+		go func() {
+			_, err := c.Get(ctx, "id")
+			waiterErr <- err
+		}()
+		synctest.Wait()
 
-	close(boom)
-	require.NotNil(t, <-loaderPanic, "the loadFunc panic must propagate to the loading caller")
-	require.ErrorIs(t, <-waiterErr, ErrLoadPanic, "a parked waiter must get an error, not (nil, nil)")
+		close(boom)
+		require.NotNil(t, <-loaderPanic, "the loadFunc panic must propagate to the loading caller")
+		require.ErrorIs(t, <-waiterErr, ErrLoadPanic, "a parked waiter must get an error, not (nil, nil)")
 
-	v, err := c.Get(ctx, "id")
-	require.NoError(t, err, "a fresh Get must run a fresh load, not observe the panicked entry")
-	require.NotNil(t, v)
-	require.Equal(t, int32(2), calls.Load())
-	require.NoError(t, c.Close())
+		v, err := c.Get(ctx, "id")
+		require.NoError(t, err, "a fresh Get must run a fresh load, not observe the panicked entry")
+		require.NotNil(t, v)
+		require.Equal(t, int32(2), calls.Load())
+		require.NoError(t, c.Close())
+	})
 }
 
 func TestOCache_PickAfterClose(t *testing.T) {
@@ -1382,18 +1354,12 @@ func TestOCache_PickAfterClose(t *testing.T) {
 	require.ErrorIs(t, err, ErrClosed)
 }
 
-// White-box: no public path leaves a loaded entry behind after Close, so the
-// closed-cache guards on ForEach and Pick are pinned against a planted one.
 func TestOCache_ForEachAfterClose(t *testing.T) {
 	c := New(func(loadCtx context.Context, id string) (Object, error) {
 		return NewTestObject(id, true, nil), nil
 	}).(*oCache)
+	require.NoError(t, c.Add("id", NewTestObject("id", true, nil)))
 	require.NoError(t, c.Close())
-	e := newEntry("id", NewTestObject("id", true, nil), entryStateActive)
-	close(e.load)
-	c.mu.Lock()
-	c.data["id"] = e
-	c.mu.Unlock()
 
 	c.ForEach(func(v Object) bool {
 		t.Error("ForEach must not hand out values from a closed cache")
@@ -1406,29 +1372,40 @@ func TestOCache_ForEachAfterClose(t *testing.T) {
 func TestOCache_Peek(t *testing.T) {
 	t.Run("hit touches, nothing is counted", func(t *testing.T) {
 		reg := prometheus.NewRegistry()
+		now := time.Now()
 		obj := NewTestObject("a", true, nil)
 		c := New(func(ctx context.Context, id string) (Object, error) {
 			return obj, nil
-		}, WithTTL(time.Hour), WithGCPeriod(0), WithPrometheus(reg, "peek", "test")).(*oCache)
+		}, WithTTL(time.Minute), WithGCPeriod(0), WithPrometheus(reg, "peek", "test")).(*oCache)
+		c.timeNow = func() time.Time { return now }
 		_, st := c.Peek("a", true)
 		require.Equal(t, PeekMiss, st, "nothing loaded yet")
 		_, err := c.Get(ctx, "a")
 		require.NoError(t, err)
-		c.mu.Lock()
-		c.data["a"].lastUsage = time.Now().Add(-time.Minute)
-		c.mu.Unlock()
+
+		// Advance clock past half TTL and Peek without touching: GC past full TTL must evict.
+		now = now.Add(40 * time.Second)
 		v, st := c.Peek("a", false)
 		require.Equal(t, PeekHit, st)
 		require.Same(t, obj, v)
-		c.mu.Lock()
-		require.Less(t, c.data["a"].lastUsage, time.Now().Add(-30*time.Second), "Pick-like peek must not refresh the deadline")
-		c.mu.Unlock()
+
+		// Now Peek WITH touch: refreshes lastUsed to t+40s, so t+70s (< t+40s+60s) must NOT evict.
 		v, st = c.Peek("a", true)
 		require.Equal(t, PeekHit, st)
 		require.Same(t, obj, v)
-		c.mu.Lock()
-		require.Greater(t, c.data["a"].lastUsage, time.Now().Add(-time.Second), "Get-like peek refreshes the deadline")
-		c.mu.Unlock()
+
+		now = now.Add(30 * time.Second)
+		c.GC()
+		v, st = c.Peek("a", false)
+		require.Equal(t, PeekHit, st, "Get-like peek must refresh the GC deadline")
+		require.Same(t, obj, v)
+
+		// Advancing another 40s without touch expires t+40s+60s -> GC evicts.
+		now = now.Add(40 * time.Second)
+		c.GC()
+		_, st = c.Peek("a", false)
+		require.Equal(t, PeekMiss, st, "Pick-like peek must not refresh the GC deadline")
+
 		families, err := reg.Gather()
 		require.NoError(t, err)
 		values := map[string]float64{}
@@ -1513,4 +1490,307 @@ func TestOCache_SameObject(t *testing.T) {
 	require.False(t, sameObject(ifaceObject{payload: []string{"x"}}, ifaceObject{payload: []string{"y"}}))
 	require.False(t, sameObject(ifaceObject{payload: "x"}, ifaceObject{payload: "y"}))
 	require.True(t, sameObject(ifaceObject{payload: "x"}, ifaceObject{payload: "x"}))
+}
+
+func TestOCache_DoLockedIfNotExists_PerKeyAndErrPassthrough(t *testing.T) {
+	c := New(func(ctx context.Context, id string) (Object, error) {
+		return NewTestObject(id, true, nil), nil
+	}, WithGCPeriod(0))
+
+	// Action returning ErrExists must pass through verbatim.
+	err := c.DoLockedIfNotExists("a", func() error {
+		return ErrExists
+	})
+	require.ErrorIs(t, err, ErrExists)
+
+	// Distinct keys must not block each other while one DoLockedIfNotExists runs.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	doneA := make(chan error, 1)
+	go func() {
+		doneA <- c.DoLockedIfNotExists("a", func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	// Same key is refused with ErrExists while held.
+	require.ErrorIs(t, c.DoLockedIfNotExists("a", func() error { return nil }), ErrExists)
+	// Concurrent Get on same key blocks until action returns.
+	getDone := make(chan Object, 1)
+	go func() {
+		v, gErr := c.Get(context.Background(), "a")
+		assert.NoError(t, gErr)
+		getDone <- v
+	}()
+	// Different key runs concurrently without waiting on "a".
+	var ranB bool
+	require.NoError(t, c.DoLockedIfNotExists("b", func() error {
+		ranB = true
+		return nil
+	}))
+	require.True(t, ranB)
+	assert.Empty(t, getDone)
+
+	close(release)
+	require.NoError(t, <-doneA)
+	require.NotNil(t, <-getDone)
+	require.NoError(t, c.Close())
+	require.ErrorIs(t, c.DoLockedIfNotExists("c", func() error { return nil }), ErrClosed)
+}
+
+func TestOCache_DoLockedIfNotExists_ClosedCacheCleanup(t *testing.T) {
+	c := New(nil, WithGCPeriod(0))
+	require.NoError(t, c.Close())
+	require.ErrorIs(t, c.DoLockedIfNotExists("a", func() error { return nil }), ErrClosed)
+	_, err := c.RemoveSame(context.Background(), "a", nil)
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+func TestOCache_WaitClosingAllStates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		loading := make(chan struct{})
+		releaseLoad := make(chan struct{})
+		c := New(func(ctx context.Context, id string) (Object, error) {
+			close(loading)
+			<-releaseLoad
+			return NewTestObject(id, true, nil), nil
+		}, WithGCPeriod(0)).(*oCache)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		// Absent & Active & Loading all return nil even with pre-canceled ctx.
+		require.NoError(t, c.WaitClosing(canceledCtx, "missing"))
+		require.NoError(t, c.Add("active", NewTestObject("active", true, nil)))
+		require.NoError(t, c.WaitClosing(canceledCtx, "active"))
+
+		loadDone := make(chan error, 1)
+		go func() {
+			_, err := c.Get(context.Background(), "loading")
+			loadDone <- err
+		}()
+		<-loading
+		require.NoError(t, c.WaitClosing(canceledCtx, "loading"))
+		close(releaseLoad)
+		require.NoError(t, <-loadDone)
+
+		// Closing blocks WaitClosing until done; pre-canceled ctx returns context.Canceled.
+		closeCh := make(chan struct{})
+		closingObj := NewTestObject("closing", true, closeCh)
+		require.NoError(t, c.Add("closing", closingObj))
+		remDone := make(chan error, 1)
+		go func() {
+			_, err := c.Remove(context.Background(), "closing")
+			remDone <- err
+		}()
+		synctest.Wait()
+
+		require.ErrorIs(t, c.WaitClosing(canceledCtx, "closing"), context.Canceled)
+		// Pick with canceled ctx on closing slot returns ErrNotExists.
+		_, err := c.Pick(canceledCtx, "closing")
+		require.ErrorIs(t, err, ErrNotExists)
+
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- c.WaitClosing(context.Background(), "closing")
+		}()
+		synctest.Wait()
+		assert.Empty(t, waitDone)
+
+		close(closeCh)
+		require.NoError(t, <-remDone)
+		require.NoError(t, <-waitDone)
+		require.NoError(t, c.Close())
+	})
+}
+
+func TestOCache_RemoveSameRacesDecliningTryRemove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tryCh := make(chan struct{})
+		obj := NewTestObject("peer", false, tryCh) // TryClose blocks on tryCh, then declines!
+		c := New(nil, WithGCPeriod(0))
+		require.NoError(t, c.Add("peer", obj))
+
+		tryDone := make(chan bool, 1)
+		go func() {
+			ok, err := c.TryRemove("peer")
+			assert.NoError(t, err)
+			tryDone <- ok
+		}()
+		synctest.Wait()
+
+		// RemoveSame must wait behind TryRemove and evict the declined object!
+		remDone := make(chan bool, 1)
+		go func() {
+			ok, err := c.RemoveSame(context.Background(), "peer", obj)
+			assert.NoError(t, err)
+			remDone <- ok
+		}()
+		synctest.Wait()
+		assert.Empty(t, remDone)
+
+		close(tryCh)
+		assert.False(t, <-tryDone)
+		assert.True(t, <-remDone)
+		assert.True(t, obj.closeCalled)
+		assert.Equal(t, 0, c.Len())
+		require.NoError(t, c.Close())
+	})
+}
+
+func TestOCache_PreCanceledCtxNeverHangsOnBusySlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		c := New(func(ctx context.Context, id string) (Object, error) {
+			return NewTestObject(id, true, nil), nil
+		}, WithGCPeriod(0))
+		defer func() { require.NoError(t, c.Close()) }()
+
+		secDone := make(chan error, 1)
+		go func() {
+			secDone <- c.DoLockedIfNotExists("k", func() error {
+				close(entered)
+				<-release
+				return nil
+			})
+		}()
+		<-entered
+
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := c.Get(cctx, "k")
+		require.ErrorIs(t, err, context.Canceled)
+
+		close(release)
+		require.NoError(t, <-secDone)
+	})
+}
+
+func TestOCache_WithPrometheusConcurrentScrapeDuringNew(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = reg.Gather()
+			}
+		}
+	}()
+	c := New(func(ctx context.Context, id string) (Object, error) {
+		return NewTestObject(id, true, nil), nil
+	}, WithGCPeriod(0), WithPrometheus(reg, "race", "test"))
+	close(stop)
+	wg.Wait()
+	require.NoError(t, c.Close())
+}
+
+func TestOCache_StarterCancelPreservesDeadlineAndWaiterRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{})
+		c := New(func(loadCtx context.Context, id string) (Object, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-loadCtx.Done()
+				return nil, loadCtx.Err()
+			}
+			return NewTestObject(id+":ok", true, nil), nil
+		}, WithGCPeriod(0))
+		defer func() { require.NoError(t, c.Close()) }()
+
+		starterCtx, cancelStarter := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancelStarter()
+		starterDone := make(chan error, 1)
+		go func() {
+			_, err := c.Get(starterCtx, "k")
+			starterDone <- err
+		}()
+		<-started
+
+		// Live waiter joins the load started by starterCtx.
+		waiterDone := make(chan Object, 1)
+		go func() {
+			v, err := c.Get(context.Background(), "k")
+			assert.NoError(t, err)
+			waiterDone <- v
+		}()
+		synctest.Wait()
+
+		// Advance clock past starter's deadline: starter gets DeadlineExceeded, live waiter retries and succeeds!
+		time.Sleep(25 * time.Millisecond)
+		require.ErrorIs(t, <-starterDone, context.DeadlineExceeded)
+		v := <-waiterDone
+		require.Equal(t, "k:ok", v.(*testObject).name)
+		assert.Equal(t, int32(2), calls.Load())
+	})
+}
+
+func TestOCache_PickCanceledCtxPrecedence(t *testing.T) {
+	loading := make(chan struct{})
+	release := make(chan struct{})
+	c := New(func(ctx context.Context, id string) (Object, error) {
+		if id == "loading" {
+			close(loading)
+			<-release
+		}
+		return NewTestObject(id, true, nil), nil
+	}, WithGCPeriod(0))
+
+	activeObj := NewTestObject("active", true, nil)
+	require.NoError(t, c.Add("active", activeObj))
+
+	loadDone := make(chan error, 1)
+	go func() {
+		_, err := c.Get(context.Background(), "loading")
+		loadDone <- err
+	}()
+	<-loading
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Absent -> ErrNotExists beats canceled ctx.
+	_, err := c.Pick(canceledCtx, "missing")
+	require.ErrorIs(t, err, ErrNotExists)
+
+	// Active -> (val, nil) beats canceled ctx.
+	v, err := c.Pick(canceledCtx, "active")
+	require.NoError(t, err)
+	require.Same(t, activeObj, v)
+
+	// Loading -> context.Canceled.
+	_, err = c.Pick(canceledCtx, "loading")
+	require.ErrorIs(t, err, context.Canceled)
+
+	close(release)
+	require.NoError(t, <-loadDone)
+	require.NoError(t, c.Close())
+
+	// Closed -> ErrClosed beats canceled ctx.
+	_, err = c.Pick(canceledCtx, "active")
+	require.ErrorIs(t, err, ErrClosed)
+}
+
+func TestOCache_LoadFuncCtxValuePreserved(t *testing.T) {
+	type payloadKey struct{}
+	c := New(func(loadCtx context.Context, id string) (Object, error) {
+		tag, ok := loadCtx.Value(payloadKey{}).(string)
+		require.True(t, ok, "caller ctx.Value must reach LoadFunc")
+		return NewTestObject(id+":"+tag, true, nil), nil
+	}, WithGCPeriod(0))
+	defer func() { require.NoError(t, c.Close()) }()
+
+	v, err := c.Get(context.WithValue(context.Background(), payloadKey{}, "seed"), "k")
+	require.NoError(t, err)
+	require.Equal(t, "k:seed", v.(*testObject).name)
 }

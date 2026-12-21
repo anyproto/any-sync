@@ -6,53 +6,55 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-func WithPrometheus(reg *prometheus.Registry, namespace, subsystem string) Option {
-	if reg == nil {
-		return nil
-	}
-	return func(cache *oCache) {
-		c := NewPrometheusCollectors(namespace, subsystem, cache.Len)
-		c.MustRegister(reg)
-		cache.metrics = &metrics{
-			hit:  c.Hit,
-			miss: c.Miss,
-			gc:   c.GC,
-			size: c.Size,
-		}
-	}
-}
-
-func WithPrometheusMetrics(hit, miss, gc prometheus.Counter, size prometheus.GaugeFunc) Option {
-	return func(cache *oCache) {
-		cache.metrics = &metrics{
-			hit:  hit,
-			miss: miss,
-			gc:   gc,
-			size: size,
-		}
-	}
-}
-
-// PrometheusCollectors are the collectors a cache reports through: the ones
-// WithPrometheus builds and registers, exposed for a caller that recreates
-// its cache and so must register them once and hand them to every instance.
+// PrometheusCollectors holds cache collectors that can be registered once and reused
+// across recreated OCache instances.
 type PrometheusCollectors struct {
 	Hit, Miss, GC prometheus.Counter
 	Size          prometheus.GaugeFunc
 }
 
-// NewPrometheusCollectors builds unregistered collectors with the names
-// WithPrometheus would register (<namespace>_<subsystem>_{hit,miss,gc,size},
-// dots turned into underscores, subsystem defaulting to "cache"). size is
-// read through sizeFn, so it can resolve whichever cache is current.
+// MustRegister registers all collectors with reg.
+func (c PrometheusCollectors) MustRegister(reg prometheus.Registerer) {
+	reg.MustRegister(c.Hit, c.Miss, c.GC, c.Size)
+}
+
+// Option returns an Option wiring these collectors to an OCache without registering them.
+func (c PrometheusCollectors) Option() Option {
+	return WithPrometheusMetrics(c.Hit, c.Miss, c.GC, c.Size)
+}
+
+type metrics struct {
+	hit  prometheus.Counter
+	miss prometheus.Counter
+	gc   prometheus.Counter
+	size prometheus.GaugeFunc
+}
+
+func (m *metrics) OnHit() {
+	if m.hit != nil {
+		m.hit.Inc()
+	}
+}
+
+func (m *metrics) OnMiss() {
+	if m.miss != nil {
+		m.miss.Inc()
+	}
+}
+
+func (m *metrics) OnGC(evicted int) {
+	if m.gc != nil && evicted > 0 {
+		m.gc.Add(float64(evicted))
+	}
+}
+
+// NewPrometheusCollectors builds unregistered Prometheus collectors for a cache.
 func NewPrometheusCollectors(namespace, subsystem string, sizeFn func() int) PrometheusCollectors {
 	if subsystem == "" {
 		subsystem = "cache"
 	}
-	nameSplit := strings.Split(namespace, ".")
-	subSplit := strings.Split(subsystem, ".")
-	namespace = strings.Join(nameSplit, "_")
-	subsystem = strings.Join(subSplit, "_")
+	namespace = strings.ReplaceAll(namespace, ".", "_")
+	subsystem = strings.ReplaceAll(subsystem, ".", "_")
 	return PrometheusCollectors{
 		Hit: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: namespace,
@@ -78,26 +80,41 @@ func NewPrometheusCollectors(namespace, subsystem string, sizeFn func() int) Pro
 			Name:      "size",
 			Help:      "cache size",
 		}, func() float64 {
+			if sizeFn == nil {
+				return 0
+			}
 			return float64(sizeFn())
 		}),
 	}
 }
 
-// MustRegister registers the collectors with reg; like prometheus it panics
-// on a second registration of the same names.
-func (c PrometheusCollectors) MustRegister(reg prometheus.Registerer) {
-	reg.MustRegister(c.Hit, c.Miss, c.GC, c.Size)
+// WithPrometheus registers Prometheus collectors for a single OCache instance.
+func WithPrometheus(reg *prometheus.Registry, namespace, subsystem string) Option {
+	if reg == nil {
+		return nil
+	}
+	return func(cache *oCache) {
+		c := NewPrometheusCollectors(namespace, subsystem, cache.Len)
+		cache.promReg = reg
+		cache.promColl = c
+		cache.metrics = &metrics{
+			hit:  c.Hit,
+			miss: c.Miss,
+			gc:   c.GC,
+			size: c.Size,
+		}
+	}
 }
 
-// Option makes a cache report through these collectors without registering
-// anything.
-func (c PrometheusCollectors) Option() Option {
-	return WithPrometheusMetrics(c.Hit, c.Miss, c.GC, c.Size)
-}
-
-type metrics struct {
-	hit  prometheus.Counter
-	miss prometheus.Counter
-	gc   prometheus.Counter
-	size prometheus.GaugeFunc
+// WithPrometheusMetrics attaches pre-built Prometheus collectors to a cache.
+func WithPrometheusMetrics(hit, miss, gc prometheus.Counter, size prometheus.GaugeFunc) Option {
+	return func(cache *oCache) {
+		cache.promReg = nil
+		cache.metrics = &metrics{
+			hit:  hit,
+			miss: miss,
+			gc:   gc,
+			size: size,
+		}
+	}
 }
