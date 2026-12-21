@@ -20,7 +20,8 @@ type PeerManager interface {
 	GetResponsiblePeers(ctx context.Context) (peers []peer.Peer, err error)
 	// GetNodePeers dials or gets from cache node peers
 	GetNodePeers(ctx context.Context) (peers []peer.Peer, err error)
-	// BroadcastMessage sends message to all peers
+	// BroadcastMessage sends message to all peers. It must not block: the
+	// send is queued and runs under the manager's own context.
 	BroadcastMessage(ctx context.Context, msg drpc.Message) error
 	// SendMessage sends message to peer
 	SendMessage(ctx context.Context, peerId string, msg drpc.Message) error
