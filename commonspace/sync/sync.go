@@ -3,6 +3,9 @@ package sync
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/cheggaaa/mb/v3"
 	"go.uber.org/zap"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
+	"github.com/anyproto/any-sync/commonspace/config"
 	"github.com/anyproto/any-sync/commonspace/peermanager"
 	"github.com/anyproto/any-sync/commonspace/spacestate"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
@@ -34,6 +38,12 @@ type SyncService interface {
 	SendRequest(ctx context.Context, rq syncdeps.Request, collector syncdeps.ResponseCollector) error
 	QueueRequest(ctx context.Context, rq syncdeps.Request) error
 	CloseReceiveQueue(id string) error
+	// StopHandlers refuses new handler calls and cancels the ones in
+	// flight. The first call then waits for them, for the space config's
+	// HandlersCloseTimeout and until ctx ends; a call that ignores its
+	// context outlives the wait. Broadcasts are not stopped. The space
+	// calls it before its components close.
+	StopHandlers(ctx context.Context)
 }
 
 type syncService struct {
@@ -47,8 +57,11 @@ type syncService struct {
 	spaceId      string
 	metric       *syncMetric
 	commonMetric metric.Metric
-	ctx          context.Context
-	cancel       context.CancelFunc
+	// gate holds the handler calls in flight
+	gate *callGate
+	// closeTimeout is the handlers close timeout, in nanoseconds
+	closeTimeout atomic.Int64
+	stopOnce     sync.Once
 }
 
 type msgCtx struct {
@@ -61,7 +74,7 @@ func (m msgCtx) MsgSize() uint64 {
 }
 
 func NewSyncService() SyncService {
-	return &syncService{}
+	return &syncService{gate: newCallGate()}
 }
 
 func (s *syncService) Name() (name string) {
@@ -71,7 +84,10 @@ func (s *syncService) Name() (name string) {
 func (s *syncService) Init(a *app.App) (err error) {
 	s.metric = &syncMetric{}
 	s.spaceId = a.MustComponent(spacestate.CName).(*spacestate.SpaceState).SpaceId
-	s.handler = a.MustComponent(syncdeps.CName).(syncdeps.SyncHandler)
+	if cfg, ok := a.Component("config").(config.ConfigGetter); ok {
+		s.closeTimeout.Store(int64(time.Duration(cfg.GetSpace().HandlersCloseTimeout) * time.Second))
+	}
+	s.handler = gatedHandler{SyncHandler: a.MustComponent(syncdeps.CName).(syncdeps.SyncHandler), gate: s.gate}
 	if s.writeGate, err = syncdeps.WriteGateOf(a); err != nil {
 		return err
 	}
@@ -79,8 +95,9 @@ func (s *syncService) Init(a *app.App) (err error) {
 	s.peerManager = a.MustComponent(peermanager.CName).(peermanager.PeerManager)
 	s.commonMetric, _ = a.Component(metric.CName).(metric.Metric)
 	syncQueues := a.MustComponent(syncqueues.CName).(syncqueues.SyncQueues)
-	s.manager = NewRequestManager(s.handler, s.metric, syncQueues.ActionPool(s.spaceId), syncQueues.Limit(s.spaceId))
-	s.ctx, s.cancel = context.WithCancel(context.Background())
+	manager := newRequestManager(s.handler, s.metric, syncQueues.ActionPool(s.spaceId), syncQueues.Limit(s.spaceId))
+	manager.gate = s.gate
+	s.manager = manager
 	return nil
 }
 
@@ -91,8 +108,18 @@ func (s *syncService) Run(ctx context.Context) (err error) {
 	return nil
 }
 
+func (s *syncService) StopHandlers(ctx context.Context) {
+	s.stopOnce.Do(func() {
+		timeout := time.Duration(s.closeTimeout.Load())
+		if !s.gate.close(ctx, timeout) && timeout > 0 {
+			log.Warn("sync handlers still running after the close wait", zap.String("spaceId", s.spaceId))
+		}
+	})
+}
+
 func (s *syncService) Close(ctx context.Context) (err error) {
 	err = s.receiveQueue.Close()
+	s.StopHandlers(ctx)
 	if s.commonMetric != nil {
 		s.commonMetric.UnregisterSyncMetric(s.spaceId)
 	}
@@ -106,8 +133,19 @@ func (s *syncService) BroadcastMessage(ctx context.Context, msg drpc.Message) er
 
 func (s *syncService) handleIncomingMessage(msg msgCtx) {
 	req, err := s.handler.HandleHeadUpdate(msg.ctx, msg.Sizeable)
+	if errors.Is(err, ErrClosed) {
+		// the handlers free the update they are given; a refused one is freed here
+		if update, ok := msg.Sizeable.(*objectmessages.HeadUpdate); ok {
+			objectmessages.FreeHeadUpdate(update)
+		}
+		return
+	}
 	if err != nil {
-		log.Error("failed to handle head update", zap.Error(err))
+		if s.gate.isClosed() {
+			log.Debug("head update dropped by the closing space", zap.Error(err))
+		} else {
+			log.Error("failed to handle head update", zap.Error(err))
+		}
 	}
 	if req == nil {
 		return
@@ -136,6 +174,12 @@ func (s *syncService) HandleMessage(ctx context.Context, msg drpc.Message) error
 		ctx:      ctx,
 		Sizeable: idMsg,
 	})
+	if err != nil {
+		// the handlers free the update they are given; one that was not queued is freed here
+		if update, ok := msg.(*objectmessages.HeadUpdate); ok {
+			objectmessages.FreeHeadUpdate(update)
+		}
+	}
 	if errors.Is(err, mb.ErrOverflowed) {
 		return nil
 	}

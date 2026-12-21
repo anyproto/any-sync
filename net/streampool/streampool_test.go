@@ -2,6 +2,8 @@ package streampool
 
 import (
 	"fmt"
+	"io"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -206,6 +208,45 @@ func TestStreamPool_Tags(t *testing.T) {
 
 }
 
+// TestStreamPool_MessageCtx: on a stream whose context has a Done channel of
+// its own, neither a child of a message's ctx nor a message starts a
+// goroutine, and the ctx ends when the stream closes.
+func TestStreamPool_MessageCtx(t *testing.T) {
+	const messages = 200
+	h := &ctxHandler{testHandler: &testHandler{}, ctxs: make(chan context.Context, 1)}
+	s := NewStreamPool(h, StreamConfig{SendQueueSize: 10, DialQueueWorkers: 1, DialQueueSize: 10})
+	require.NoError(t, s.Run(ctx))
+	defer func() { require.NoError(t, s.Close(ctx)) }()
+	start := runtime.NumGoroutine()
+	st := newFakeStream("p1")
+	require.NoError(t, s.AddStream(st, 10))
+	msgCtx := nextMessageCtx(t, st, h)
+
+	before := runtime.NumGoroutine()
+	cancels := make([]context.CancelFunc, 100)
+	for i := range cancels {
+		_, cancels[i] = context.WithCancel(msgCtx)
+	}
+	grown := runtime.NumGoroutine() - before
+	for _, cancel := range cancels {
+		cancel()
+	}
+	assert.Less(t, grown, 50, "goroutines started for 100 children")
+
+	for range messages {
+		nextMessageCtx(t, st, h)
+	}
+	assert.Less(t, runtime.NumGoroutine()-before, messages/2, "goroutines started for %d messages", messages)
+
+	require.NoError(t, st.Close())
+	select {
+	case <-msgCtx.Done():
+	case <-time.After(time.Second):
+		require.FailNow(t, "the message ctx did not end with the stream")
+	}
+	assert.LessOrEqual(t, goroutinesDownTo(start), start, "the goroutines of the stream end with it")
+}
+
 func newFixture(t *testing.T) *fixture {
 	fx := &fixture{}
 	fx.ts = rpctest.NewTestServer()
@@ -302,4 +343,100 @@ func (t *testServerHandler) TestStream(st testservice.DRPCTest_TestStreamStream)
 
 func (t *testServerHandler) TestStream2(msg *testservice.StreamMessage, st testservice.DRPCTest_TestStream2Stream) error {
 	return fmt.Errorf("not implemented")
+}
+
+// ctxHandler is a testHandler that hands the ctx of each message to the test.
+type ctxHandler struct {
+	*testHandler
+	ctxs chan context.Context
+}
+
+func (h *ctxHandler) HandleMessage(ctx context.Context, peerId string, msg drpc.Message) error {
+	h.ctxs <- ctx
+	return nil
+}
+
+// ownDoneCtx has a Done channel of its own, as the drpc stream context has:
+// a context.WithCancel child needs a goroutine to follow it.
+type ownDoneCtx struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *ownDoneCtx) Done() <-chan struct{} { return c.done }
+
+func (c *ownDoneCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+// fakeStream is a drpc.Stream that receives a message for each value on recv
+// and fails its reads once closed. Its context stays live after Close.
+type fakeStream struct {
+	ctx       *ownDoneCtx
+	recv      chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (s *fakeStream) Context() context.Context { return s.ctx }
+
+func (s *fakeStream) MsgSend(drpc.Message, drpc.Encoding) error { return nil }
+
+func (s *fakeStream) MsgRecv(drpc.Message, drpc.Encoding) error {
+	select {
+	case <-s.recv:
+		return nil
+	case <-s.closed:
+		return io.EOF
+	}
+}
+
+func (s *fakeStream) CloseSend() error { return nil }
+
+func (s *fakeStream) Close() error {
+	s.closeOnce.Do(func() { close(s.closed) })
+	return nil
+}
+
+func newFakeStream(peerId string) *fakeStream {
+	return &fakeStream{
+		ctx:    &ownDoneCtx{Context: peer.CtxWithPeerId(context.Background(), peerId), done: make(chan struct{})},
+		recv:   make(chan struct{}),
+		closed: make(chan struct{}),
+	}
+}
+
+// nextMessageCtx makes st receive a message and returns the ctx h gets with it.
+func nextMessageCtx(t *testing.T, st *fakeStream, h *ctxHandler) context.Context {
+	t.Helper()
+	select {
+	case st.recv <- struct{}{}:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the stream does not read")
+	}
+	select {
+	case msgCtx := <-h.ctxs:
+		return msgCtx
+	case <-time.After(time.Second):
+		require.FailNow(t, "HandleMessage was not called")
+	}
+	return nil
+}
+
+// goroutinesDownTo waits up to a second for the goroutine count to fall to n
+// and returns the count.
+func goroutinesDownTo(n int) int {
+	deadline := time.Now().Add(time.Second)
+	for {
+		count := runtime.NumGoroutine()
+		if count <= n || time.Now().After(deadline) {
+			return count
+		}
+		time.Sleep(time.Millisecond)
+	}
 }

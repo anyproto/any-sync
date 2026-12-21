@@ -260,9 +260,13 @@ func (s *streamPool) addStream(drpcStream drpc.Stream, queueSize int, tags ...st
 	if queueSize <= 0 {
 		queueSize = 100
 	}
+	// a standard cancel context: the contexts derived from it attach
+	// without a goroutine each
+	peerCtx, cancel := context.WithCancel(ctx)
 	st := &stream{
 		peerId:   peerId,
-		peerCtx:  ctx,
+		peerCtx:  peerCtx,
+		cancel:   cancel,
 		stream:   drpcStream,
 		pool:     s,
 		streamId: streamId,
