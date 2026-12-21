@@ -14,6 +14,7 @@ import (
 	reflect "reflect"
 
 	app "github.com/anyproto/any-sync/app"
+	paymentserviceclient2 "github.com/anyproto/any-sync/paymentservice/paymentserviceclient2"
 	paymentserviceproto "github.com/anyproto/any-sync/paymentservice/paymentserviceproto"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -173,6 +174,21 @@ func (m *MockAnyPpClientServiceV2) SubscribeToUpdates(ctx context.Context, in *p
 func (mr *MockAnyPpClientServiceV2MockRecorder) SubscribeToUpdates(ctx, in any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SubscribeToUpdates", reflect.TypeOf((*MockAnyPpClientServiceV2)(nil).SubscribeToUpdates), ctx, in)
+}
+
+// WatchStatus mocks base method.
+func (m *MockAnyPpClientServiceV2) WatchStatus(ctx context.Context) (paymentserviceclient2.StatusStream, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WatchStatus", ctx)
+	ret0, _ := ret[0].(paymentserviceclient2.StatusStream)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// WatchStatus indicates an expected call of WatchStatus.
+func (mr *MockAnyPpClientServiceV2MockRecorder) WatchStatus(ctx any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WatchStatus", reflect.TypeOf((*MockAnyPpClientServiceV2)(nil).WatchStatus), ctx)
 }
 
 // WebAuth mocks base method.
