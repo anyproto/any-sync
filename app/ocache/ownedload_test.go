@@ -317,6 +317,7 @@ func TestOwnedLoad_ManyIDs(t *testing.T) {
 				if err != nil {
 					// the loadFunc never fails: the only error is gctx's
 					assert.ErrorIs(t, err, context.DeadlineExceeded, "Get %s", id)
+					assert.ErrorIs(t, gctx.Err(), context.DeadlineExceeded, "Get %s failed before gctx ended", id)
 					return
 				}
 				if assert.NotNil(t, v, "Get %s", id) {

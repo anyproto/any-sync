@@ -87,9 +87,11 @@ var WithCloseTimeout = func(d time.Duration) Option {
 // reaches the loadFunc, and a caller that leaves ends the load only when no
 // other Get waits for it. An exclusive section and Close cancel a load too.
 // A Get that joined a load a leaving caller or a section cancelled loads
-// again, for as long as its context lives; after Close it gets ErrClosed.
-// A Get whose context has ended starts no load. Pick does not keep a load
-// alive. A panic of the loadFunc is logged and its waiters get
+// again when that load fails, for as long as its context lives; after Close
+// it gets ErrClosed. A Get whose context has ended starts no load. Pick
+// does not keep a load alive. A leaving caller takes the cache lock to
+// cancel its load: a DoLockedIfNotExists action must not wait for a
+// loadFunc. A panic of the loadFunc is logged and its waiters get
 // ErrLoadPanic.
 func WithCacheOwnedLoad() Option {
 	return func(cache *oCache) {
