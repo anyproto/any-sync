@@ -278,3 +278,42 @@ func TestExclusive_CtxEndsWhilePreempting(t *testing.T) {
 		})
 	})
 }
+
+// TestExclusive_CtxEndsBehindCacheLock: a section on an absent id whose ctx
+// ends while it waits for the cache lock, held by DoLockedIfNotExists,
+// returns the ctx's error, runs no fn and leaves the id absent. It runs
+// outside a bubble: a goroutine waiting on a mutex is not durably blocked.
+func TestExclusive_CtxEndsBehindCacheLock(t *testing.T) {
+	for _, m := range loadModes {
+		for _, k := range sectionKinds {
+			t.Run(m.name+"/"+k.name, func(t *testing.T) {
+				c, ex := newTestCache(t, newStepLoader(true).load, m.opt)
+				locked, unlock := make(chan struct{}), make(chan struct{})
+				doLocked := async(func() error {
+					return c.DoLockedIfNotExists("other", func() error {
+						close(locked)
+						<-unlock
+						return nil
+					})
+				})
+				recvWithin(t, locked, 5*time.Second)
+				sctx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				var ran atomic.Bool
+				s := async(func() error {
+					return k.run(ex, sctx, "id", func(context.Context) error { ran.Store(true); return nil })
+				})
+				requireSleepsOnLock(t, "ocache.(*oCache).hold(")
+				cancel()
+				close(unlock)
+				require.NoError(t, recvWithin(t, doLocked, 5*time.Second))
+				require.ErrorIs(t, recvWithin(t, s, 5*time.Second), context.Canceled)
+				assert.False(t, ran.Load(), "fn does not run")
+				assert.Equal(t, 0, c.Len())
+				_, err := c.Pick(ctx, "id")
+				assert.ErrorIs(t, err, ErrNotExists)
+				require.NoError(t, c.Close())
+			})
+		}
+	}
+}

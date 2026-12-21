@@ -268,7 +268,8 @@ func TestOwnedLoad_Verdict(t *testing.T) {
 }
 
 // TestOwnedLoad_ManyIDs: concurrent Gets on many ids load each id once, and a
-// second round with random cancellation returns only values or ctx errors.
+// second round with random deadlines and Removes returns the asked id's value
+// or the deadline error.
 func TestOwnedLoad_ManyIDs(t *testing.T) {
 	const ids, getters = 64, 8
 	var (
@@ -312,9 +313,14 @@ func TestOwnedLoad_ManyIDs(t *testing.T) {
 				gctx, cancel := context.WithTimeout(ctx, time.Duration(rand.IntN(50))*time.Microsecond)
 				defer cancel()
 				_, _ = c.Remove(gctx, fmt.Sprint("id", i))
-				_, err := c.Get(gctx, id)
-				if gctx.Err() == nil {
-					assert.NoError(t, err, "Get %s with a live ctx", id)
+				v, err := c.Get(gctx, id)
+				if err != nil {
+					// the loadFunc never fails: the only error is gctx's
+					assert.ErrorIs(t, err, context.DeadlineExceeded, "Get %s", id)
+					return
+				}
+				if assert.NotNil(t, v, "Get %s", id) {
+					assert.Equal(t, id, v.(*probeObject).name)
 				}
 			})
 		}

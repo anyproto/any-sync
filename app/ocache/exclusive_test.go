@@ -328,6 +328,7 @@ func TestExclusive_LoadingHonoursCancel(t *testing.T) {
 			recv(t, call1.done)
 			recv(t, s.entered)
 			requireBlocked(t, g, "Get during the section")
+			assert.Equal(t, int32(1), l.count.Load(), "no load starts during the section")
 			close(s.release)
 			require.NoError(t, recv(t, s.done))
 			recv(t, l.calls).ret(obj, nil)
@@ -974,6 +975,7 @@ func TestExclusive_PreemptedWaiters(t *testing.T) {
 				for _, g := range gs {
 					requireBlocked(t, g, "Get during the section")
 				}
+				assert.Equal(t, int32(1), l.count.Load(), "no load starts during the section")
 				close(s.release)
 				require.NoError(t, recv(t, s.done))
 				obj := newProbe("id")

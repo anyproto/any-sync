@@ -15,9 +15,10 @@ import (
 // DoLockedIfNotExists return ErrExists for it. fn gets ctx, cancelled as
 // well when the cache closes, and must not call Close, which waits for the
 // section up to its close timeout, nor Get, Remove, RemoveSame, WaitClosing
-// or a section on the same id: they wait for the section. A nil fn holds
-// the id for no time. The error is fn's, joined with the Close error of a
-// value the section closed.
+// or a section on the same id: they wait for the section. A loadFunc must
+// not open a section on its own id: the section cancels the load and waits
+// for it. A nil fn holds the id for no time. The error is fn's, joined with
+// the Close error of a value the section closed.
 //
 // A section whose ctx ends before it takes the id returns the context's
 // error and leaves a loaded value alone; a load it cancelled stays
@@ -27,7 +28,8 @@ import (
 //
 // A Get that waits on a load a section cancels loads again after the
 // section; without WithCacheOwnedLoad it does so a few times and then
-// returns the load's error. A Pick that waits on such a load returns the
+// returns the load's error. A Get that meets a section after joining a
+// load loads again after it. A Pick that waits on such a load returns the
 // load's error.
 type Exclusive interface {
 	// Exclusive takes id whatever its state: a load in flight is cancelled
@@ -97,10 +99,11 @@ func (c *oCache) section(ctx context.Context, id string, mode sectionMode, fn fu
 // takes nothing.
 func (c *oCache) hold(ctx context.Context, id string, mode sectionMode) (e *entry, loaded bool, err error) {
 	for {
+		c.mu.Lock()
 		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
 			return nil, false, err
 		}
-		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
 			return nil, false, ErrClosed
