@@ -131,6 +131,7 @@ func (s *syncService) BroadcastMessage(ctx context.Context, msg drpc.Message) er
 		return err
 	}
 	defer leave()
+	// ctx ends on return: a send the peer manager queues runs under its own
 	return s.peerManager.BroadcastMessage(ctx, msg)
 }
 
