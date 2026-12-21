@@ -209,22 +209,18 @@ func TestStreamPool_Tags(t *testing.T) {
 }
 
 // TestStreamPool_MessageCtx: on a stream whose context has a Done channel of
-// its own, the ctx HandleMessage gets yields context.WithCancel children
-// without a goroutine each, and it ends when the stream closes.
+// its own, neither a child of a message's ctx nor a message starts a
+// goroutine, and the ctx ends when the stream closes.
 func TestStreamPool_MessageCtx(t *testing.T) {
+	const messages = 200
 	h := &ctxHandler{testHandler: &testHandler{}, ctxs: make(chan context.Context, 1)}
 	s := NewStreamPool(h, StreamConfig{SendQueueSize: 10, DialQueueWorkers: 1, DialQueueSize: 10})
 	require.NoError(t, s.Run(ctx))
 	defer func() { require.NoError(t, s.Close(ctx)) }()
+	start := runtime.NumGoroutine()
 	st := newFakeStream("p1")
 	require.NoError(t, s.AddStream(st, 10))
-	st.recv <- struct{}{}
-	var msgCtx context.Context
-	select {
-	case msgCtx = <-h.ctxs:
-	case <-time.After(time.Second):
-		require.FailNow(t, "HandleMessage was not called")
-	}
+	msgCtx := nextMessageCtx(t, st, h)
 
 	before := runtime.NumGoroutine()
 	cancels := make([]context.CancelFunc, 100)
@@ -237,12 +233,18 @@ func TestStreamPool_MessageCtx(t *testing.T) {
 	}
 	assert.Less(t, grown, 50, "goroutines started for 100 children")
 
+	for range messages {
+		nextMessageCtx(t, st, h)
+	}
+	assert.Less(t, runtime.NumGoroutine()-before, messages/2, "goroutines started for %d messages", messages)
+
 	require.NoError(t, st.Close())
 	select {
 	case <-msgCtx.Done():
 	case <-time.After(time.Second):
 		require.FailNow(t, "the message ctx did not end with the stream")
 	}
+	assert.LessOrEqual(t, goroutinesDownTo(start), start, "the goroutines of the stream end with it")
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -406,5 +408,35 @@ func newFakeStream(peerId string) *fakeStream {
 		ctx:    &ownDoneCtx{Context: peer.CtxWithPeerId(context.Background(), peerId), done: make(chan struct{})},
 		recv:   make(chan struct{}),
 		closed: make(chan struct{}),
+	}
+}
+
+// nextMessageCtx makes st receive a message and returns the ctx h gets with it.
+func nextMessageCtx(t *testing.T, st *fakeStream, h *ctxHandler) context.Context {
+	t.Helper()
+	select {
+	case st.recv <- struct{}{}:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the stream does not read")
+	}
+	select {
+	case msgCtx := <-h.ctxs:
+		return msgCtx
+	case <-time.After(time.Second):
+		require.FailNow(t, "HandleMessage was not called")
+	}
+	return nil
+}
+
+// goroutinesDownTo waits up to a second for the goroutine count to fall to n
+// and returns the count.
+func goroutinesDownTo(n int) int {
+	deadline := time.Now().Add(time.Second)
+	for {
+		count := runtime.NumGoroutine()
+		if count <= n || time.Now().After(deadline) {
+			return count
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
