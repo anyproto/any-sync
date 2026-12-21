@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -22,7 +23,7 @@ var (
 
 // ErrLoadPanic is what every waiter on a load receives when the loadFunc
 // panicked instead of returning; the panic itself propagates to the loading
-// caller.
+// caller, or is logged for a cache-owned load.
 var ErrLoadPanic = errors.New("loadFunc panicked")
 
 // isNilObject reports whether value is nil or a typed-nil pointer wrapped in
@@ -81,6 +82,23 @@ var WithCloseTimeout = func(d time.Duration) Option {
 	}
 }
 
+// WithCacheOwnedLoad runs each load on its own goroutine under the cache's
+// context instead of the first caller's: no value of a caller's context
+// reaches the loadFunc, and a caller that leaves ends the load only when no
+// other Get waits for it. An exclusive section and Close cancel a load too.
+// A Get that joined a load a leaving caller or a section cancelled loads
+// again when that load fails, for as long as its context lives; after Close
+// it gets ErrClosed. A Get whose context has ended starts no load. Pick
+// does not keep a load alive. A leaving caller takes the cache lock to
+// cancel its load: a DoLockedIfNotExists action must not wait for a
+// loadFunc. A panic of the loadFunc is logged and its waiters get
+// ErrLoadPanic.
+func WithCacheOwnedLoad() Option {
+	return func(cache *oCache) {
+		cache.ownedLoad = true
+	}
+}
+
 func New(loadFunc LoadFunc, opts ...Option) OCache {
 	c := &oCache{
 		data:     make(map[string]*entry),
@@ -93,6 +111,7 @@ func New(loadFunc LoadFunc, opts ...Option) OCache {
 
 		closeTimeout: closeTimeout,
 	}
+	c.ctx, c.ctxCancel = context.WithCancel(context.Background())
 	for _, o := range opts {
 		if o != nil {
 			o(c)
@@ -169,12 +188,17 @@ type oCache struct {
 	metrics  *metrics
 
 	closeTimeout time.Duration
+
+	// ctx ends at Close. Cache-owned loads and exclusive sections run
+	// under it.
+	ctx       context.Context
+	ctxCancel context.CancelFunc
+	ownedLoad bool
 }
 
-// maxLoadRetries bounds Get's re-attempts after an aborted load (see the
-// retry in Get). Each retry is a fresh load — the failed entry is deleted
-// — so the bound only matters under a storm of loads that keep getting
-// killed mid-flight.
+// maxLoadRetries bounds Get's re-attempts after an aborted load that ran
+// under a caller's context (see the retry in Get). The bound only matters
+// under a storm of loads that keep getting killed mid-flight.
 const maxLoadRetries = 3
 
 func (c *oCache) Get(ctx context.Context, id string) (value Object, err error) {
@@ -192,43 +216,62 @@ func (c *oCache) Get(ctx context.Context, id string) (value Object, err error) {
 		load := false
 		var loadCtx context.Context
 		if !ok {
-			e, loadCtx = newLoadingEntry(id, ctx)
+			owner := ctx
+			if c.ownedLoad {
+				// a caller that has left starts no load
+				if err := ctx.Err(); err != nil {
+					c.mu.Unlock()
+					return nil, err
+				}
+				owner = c.ctx
+			}
+			e, loadCtx = newLoadingEntry(id, owner)
 			load = true
 			c.data[id] = e
 		}
+		joined := c.ownedLoad && e.getState() == entryStateLoading
+		if joined {
+			e.waiters++
+		}
 		e.lastUsage = time.Now()
 		c.mu.Unlock()
-		reload, err := e.waitClose(ctx, id)
-		if err != nil {
-			return nil, err
+		if load && c.ownedLoad {
+			go c.loadOwned(loadCtx, id, e)
 		}
-		if reload {
+		reload, err := e.waitClose(ctx, id)
+		if err != nil || reload {
+			if joined {
+				c.leaveLoad(e)
+			}
+			if err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if !counted {
 			c.metricsGet(!load)
 			counted = true
 		}
-		if load {
+		if load && !c.ownedLoad {
 			c.load(loadCtx, id, e)
 			value, err = e.value, e.loadErr
 		} else {
 			value, err = e.waitLoad(ctx, id)
 		}
-		// A load runs under the context of whichever caller arrived first
-		// and its result is shared with every concurrent waiter. If that
-		// first caller goes away mid-load (its request finished, its
-		// per-round timeout fired), the load is killed with an error that
-		// has nothing to do with the waiters — retry instead of surfacing
-		// it: the failed entry is already deleted, so the retry starts a
-		// fresh load owned by a live context. loadAborted distinguishes a
-		// killed load from a loadFunc that failed on its own (an internal
-		// dial timeout returns context.DeadlineExceeded with the load's ctx
-		// still alive — that is a verdict, not an abort, and is never
-		// retried). The ctx.Err() check both scopes the retry to callers
-		// that are still alive and proves waitLoad returned via the load
-		// channel, making the loadAborted read safe.
-		if err != nil && ctx.Err() == nil && e.loadAborted && retries < maxLoadRetries {
+		if joined {
+			c.leaveLoad(e)
+		}
+		// A load killed from outside (the caller it ran under left, the
+		// last waiter of a cache-owned load left, an exclusive section,
+		// Close) fails with an error that says nothing about the waiters
+		// still alive: they load again. loadAborted tells a killed load
+		// from a loadFunc that failed on its own (an internal dial timeout
+		// with the load's ctx still alive), which is a verdict and is never
+		// retried. The ctx.Err() check scopes the retry to live callers and
+		// proves waitLoad returned via the load channel, which makes the
+		// loadAborted read safe. A cache-owned load is retried for as long
+		// as the caller's ctx lives.
+		if err != nil && ctx.Err() == nil && e.loadAborted && (c.ownedLoad || retries < maxLoadRetries) {
 			retries++
 			continue
 		}
@@ -258,8 +301,8 @@ type PeekState int
 const (
 	// PeekMiss: no entry for id (or the cache is closed)
 	PeekMiss PeekState = iota
-	// PeekBusy: an entry exists but is still loading or is being closed; a
-	// Get or Pick would wait for it
+	// PeekBusy: an entry exists but is still loading, is being closed or is
+	// held by an exclusive section; a Get would wait for it
 	PeekBusy
 	// PeekHit: a loaded value, returned
 	PeekHit
@@ -301,9 +344,9 @@ func (c *oCache) Peek(id string, touch bool) (value Object, state PeekState) {
 		c.mu.Unlock()
 		return nil, PeekBusy
 	}
-	// value and loadErr are written before load closes; a failed load deletes
-	// its entry under c.mu, so a non-nil loadErr here means the entry is on
-	// its way out
+	// value and loadErr are written before load closes; a failed load's
+	// entry is deleted under c.mu or held by a section, so a non-nil loadErr
+	// here means the entry is on its way out
 	if e.loadErr != nil || e.value == nil {
 		c.mu.Unlock()
 		return nil, PeekBusy
@@ -327,13 +370,36 @@ func (c *oCache) WaitClosing(ctx context.Context, id string) error {
 	return err
 }
 
+// loadOwned runs a cache-owned load on its own goroutine. A panic of the
+// loadFunc has no caller to reach: it is logged, and load has already
+// failed the entry with ErrLoadPanic.
+func (c *oCache) loadOwned(ctx context.Context, id string, e *entry) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.log.With("object_id", id).Errorf("load panicked: %v\n%s", r, debug.Stack())
+		}
+	}()
+	c.load(ctx, id, e)
+}
+
+// leaveLoad takes one waiter off a cache-owned load and cancels a load in
+// flight that nobody waits for.
+func (c *oCache) leaveLoad(e *entry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e.waiters--
+	if e.waiters == 0 && e.getState() == entryStateLoading {
+		e.cancelLoad()
+	}
+}
+
 // ctx is the cancellable load context Get created together with the entry.
 func (c *oCache) load(ctx context.Context, id string, e *entry) {
 	defer func() {
 		// a panicking loadFunc arrives here with no result recorded; mark the
 		// entry failed and drop it before releasing waiters, or the id wedges
 		// forever with Get/Pick returning (nil, nil). The panic propagates to
-		// the loading caller.
+		// the loading caller, or to loadOwned.
 		if e.value == nil && e.loadErr == nil {
 			c.mu.Lock()
 			e.loadErr = ErrLoadPanic
@@ -345,8 +411,8 @@ func (c *oCache) load(ctx context.Context, id string, e *entry) {
 	}()
 	value, err := c.loadFunc(ctx, id)
 	// Read before cancelLoad(): a done ctx here means the load was killed
-	// (first caller gone, or cancelLoad on cache close) rather than the
-	// loadFunc failing on its own — recorded so Get's waiters can retry.
+	// from outside rather than the loadFunc failing on its own — recorded
+	// so Get's waiters can retry.
 	aborted := ctx.Err() != nil
 	e.cancelLoad()
 
@@ -357,10 +423,16 @@ func (c *oCache) load(ctx context.Context, id string, e *entry) {
 	if err != nil {
 		e.loadErr = err
 		e.loadAborted = aborted
-		delete(c.data, id)
+		if e.preempted {
+			// the section that cancelled this load takes the entry
+			e.setHeld()
+		} else {
+			delete(c.data, id)
+		}
 		c.mu.Unlock()
 		return
 	}
+	e.preempted = false
 	if c.closed {
 		// Close has already run (and possibly given up waiting on this load):
 		// republishing the value into a closed cache would leak it, since no
@@ -409,9 +481,11 @@ func (c *oCache) closeAndDelete(e *entry) {
 
 // removeCtx waits out an in-flight load and any other closer (both bounded by
 // ctx), then closes and deletes the entry if this call acquired the closing
-// transition.
+// transition. An entry an exclusive section holds is waited out like any
+// other closer, whatever error the load it preempted left.
 func (c *oCache) removeCtx(ctx context.Context, e *entry) (ok bool, err error) {
-	if _, err = e.waitLoad(ctx, e.id); err != nil {
+	// A held entry goes on: setClosing waits for its section under ctx.
+	if _, err = e.waitLoad(ctx, e.id); err != nil && !e.isHeld() {
 		return false, err
 	}
 	_, curState, err := e.setClosing(ctx, true)
@@ -646,6 +720,7 @@ func (c *oCache) Close() (err error) {
 	}
 	c.closed = true
 	close(c.closeCh)
+	c.ctxCancel()
 	var toClose []*entry
 	for _, e := range c.data {
 		e.cancelLoad()

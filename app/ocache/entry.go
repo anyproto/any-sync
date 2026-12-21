@@ -23,19 +23,27 @@ type entry struct {
 	lastUsage time.Time
 	load      chan struct{}
 	loadErr   error
-	// loadAborted marks a failed load whose OWN context was already done
-	// when the loadFunc returned — the load was killed (its first caller
-	// went away, or the cache is closing), not refused by the loadFunc.
-	// Written by oCache.load before the load channel closes; read only
-	// after <-load, like loadErr.
-	loadAborted bool
-	value       Object
-	close       chan struct{}
-	mx          sync.Mutex
+	value     Object
+	close     chan struct{}
+	mx        sync.Mutex
 	// cancel aborts the load. Written once, before the entry is published
 	// into oCache.data under c.mu; every cross-goroutine reader reaches the
 	// entry through c.mu, which orders it after the write.
 	cancel context.CancelFunc
+	// waiters counts the Gets that wait on a cache-owned load. Guarded by
+	// oCache.mu.
+	waiters int
+	// preempted marks a load that an exclusive section cancelled and waits
+	// to take the entry from. Guarded by oCache.mu.
+	preempted bool
+	// loadAborted marks a failed load whose own context was already done
+	// when the loadFunc returned: the load was killed from outside, not
+	// refused by the loadFunc. Written by oCache.load before the load
+	// channel closes; read only after <-load, like loadErr.
+	loadAborted bool
+	// held marks an entry an exclusive section holds with no value to
+	// close. Guarded by mx.
+	held bool
 }
 
 func newEntry(id string, value Object, state entryState) *entry {
@@ -56,6 +64,38 @@ func newLoadingEntry(id string, ctx context.Context) (e *entry, loadCtx context.
 	e = newEntry(id, nil, entryStateLoading)
 	loadCtx, e.cancel = context.WithCancel(ctx)
 	return
+}
+
+// newHeldEntry returns the entry of an exclusive section over an absent
+// id: no value, no load, closing until the section ends.
+func newHeldEntry(id string) *entry {
+	e := newEntry(id, nil, entryStateClosing)
+	e.close = make(chan struct{})
+	e.held = true
+	close(e.load)
+	return e
+}
+
+func (e *entry) getState() entryState {
+	e.mx.Lock()
+	defer e.mx.Unlock()
+	return e.state
+}
+
+// setHeld hands a failed load's entry to the section that preempted it:
+// closing until the section ends.
+func (e *entry) setHeld() {
+	e.mx.Lock()
+	defer e.mx.Unlock()
+	e.state = entryStateClosing
+	e.close = make(chan struct{})
+	e.held = true
+}
+
+func (e *entry) isHeld() bool {
+	e.mx.Lock()
+	defer e.mx.Unlock()
+	return e.held
 }
 
 func (e *entry) isActive() bool {
