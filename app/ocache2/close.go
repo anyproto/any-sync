@@ -2,7 +2,6 @@ package ocache2
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,7 +18,7 @@ const (
 // 10-second fallback bounds the wait. ErrIncomplete describes only this call's
 // wait; cleanup continues in the background. Calling runtime.Goexit inside a
 // value's Close or TryClose method is unsupported.
-func (c *Cache[K, A, V]) Close(ctx context.Context) error {
+func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 	ctx = normalizeCtx(ctx)
 	var timerC <-chan time.Time
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && ctx.Err() == nil {
@@ -73,7 +72,7 @@ func (c *Cache[K, A, V]) Close(ctx context.Context) error {
 	case <-c.drained:
 		return c.closeErr
 	default:
-		return errors.Join(ErrIncomplete, cause)
+		return joinErrors(ErrIncomplete, cause)
 	}
 }
 
@@ -89,7 +88,7 @@ func (c *Cache[K, A, V]) runShutdownCoordinator(batch map[K]*entry[V]) {
 	c.closeErrors = nil
 	c.mu.Unlock()
 
-	c.closeErr = errors.Join(errs...)
+	c.closeErr = joinErrors(errs...)
 	close(c.drained)
 }
 

@@ -11,8 +11,9 @@ func TestKeyLocks_FIFOAndCompaction(t *testing.T) {
 	locks := make(keyLocks[string, int])
 	assert.Nil(t, locks.front("k"))
 
+	// Reserve 33 tickets (cap=64) so head pops trigger slices.Clone compaction at len=10.
 	var tickets []*ticket[int]
-	for i := range 25 {
+	for i := range 33 {
 		self, pred := locks.reserve("k")
 		if i == 0 {
 			assert.Nil(t, pred)
@@ -22,23 +23,54 @@ func TestKeyLocks_FIFOAndCompaction(t *testing.T) {
 		tickets = append(tickets, self)
 	}
 	require.Equal(t, tickets[0], locks.front("k"))
+	require.Greater(t, cap(locks["k"]), 16)
 	assert.Nil(t, locks.predecessorDone("k", tickets[0]))
 
+	compacted := false
 	for i, tk := range tickets {
 		assert.Equal(t, tk, locks.front("k"))
+		prevCap := cap(locks["k"])
 		locks.leave("k", tk)
 		select {
 		case <-tk.done:
 		default:
 			require.Fail(t, "ticket done channel must close on leave", "index=%d", i)
 		}
-		if i == 20 {
-			assert.LessOrEqual(t, cap(locks["k"]), 16)
+		if cur := locks["k"]; len(cur) > 0 && cap(cur) < prevCap-1 {
+			assert.LessOrEqual(t, cap(cur), 16)
+			compacted = true
 		}
 	}
+	assert.True(t, compacted)
 	// Leaving an absent ticket is a safe no-op.
 	locks.leave("k", tickets[0])
 	assert.Nil(t, locks.front("k"))
+	assert.Empty(t, locks)
+}
+
+func TestKeyLocks_NonHeadWithdrawalCompaction(t *testing.T) {
+	locks := make(keyLocks[string, int])
+	var tickets []*ticket[int]
+	for range 20 {
+		self, _ := locks.reserve("k")
+		tickets = append(tickets, self)
+	}
+	require.Greater(t, cap(locks["k"]), 16)
+
+	// Withdraw tickets[1..12] from behind the head to trigger non-head compaction.
+	for i := 1; i <= 12; i++ {
+		locks.leave("k", tickets[i])
+	}
+	assert.Equal(t, tickets[0], locks.front("k"))
+	assert.Equal(t, 8, len(locks["k"]))
+	assert.LessOrEqual(t, cap(locks["k"]), 16)
+
+	// Remaining tickets drain in strict FIFO order.
+	locks.leave("k", tickets[0])
+	for i := 13; i < 20; i++ {
+		assert.Equal(t, tickets[i], locks.front("k"))
+		locks.leave("k", tickets[i])
+	}
 	assert.Empty(t, locks)
 }
 

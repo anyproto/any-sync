@@ -21,7 +21,7 @@ var (
 	ErrLoadPanic = errors.New("load panicked")
 	// ErrCallbackPanic reports a panic in a value's Close or TryClose method.
 	ErrCallbackPanic = errors.New("cache callback panicked")
-	// ErrReentrant reports a direct recursive wait on a key held via the supplied context.
+	// ErrReentrant reports a recursive wait on a key held via the supplied context.
 	ErrReentrant = errors.New("recursive key acquisition")
 	// ErrIncomplete reports that a Close call's wait ended before background drain finished.
 	ErrIncomplete = errors.New("cache shutdown incomplete")
@@ -111,6 +111,7 @@ type waitFlightReq[K comparable, V any] struct {
 type reentrantKey struct{}
 
 type reentrantTag struct {
+	prev *reentrantTag
 	stop chan struct{}
 	done chan struct{}
 }
@@ -185,9 +186,9 @@ func (c *Cache[K, A, V]) Peek(key K, touch bool) (V, State) {
 func (c *Cache[K, A, V]) Pick(ctx context.Context, key K) (val V, err error) {
 	ctx = normalizeCtx(ctx)
 	var (
-		callerDone    <-chan struct{}
-		reentrantDone chan struct{}
-		slowInit      bool
+		callerDone <-chan struct{}
+		tag        *reentrantTag
+		slowInit   bool
 	)
 	for {
 		c.mu.Lock()
@@ -210,10 +211,10 @@ func (c *Cache[K, A, V]) Pick(ctx context.Context, key K) (val V, err error) {
 			slowInit = true
 			c.mu.Unlock()
 			callerDone = ctx.Done()
-			reentrantDone = c.reentrantTicket(ctx)
+			tag = reentrantTagFrom(ctx)
 			continue
 		}
-		if reentrantDone != nil && head.done == reentrantDone {
+		if c.isReentrant(tag, head.done) {
 			c.mu.Unlock()
 			return val, ErrReentrant
 		}
@@ -253,7 +254,7 @@ func (c *Cache[K, A, V]) Len() int {
 
 func (c *Cache[K, A, V]) getSlow(ctx context.Context, key K, input A) (val V, err error) {
 	callerDone := ctx.Done()
-	reentrantDone := c.reentrantTicket(ctx)
+	tag := reentrantTagFrom(ctx)
 	counted := false
 
 	for {
@@ -272,7 +273,7 @@ func (c *Cache[K, A, V]) getSlow(ctx context.Context, key K, input A) (val V, er
 			return v, nil
 		}
 		head := c.locks.front(key)
-		if head != nil && reentrantDone != nil && head.done == reentrantDone {
+		if head != nil && c.isReentrant(tag, head.done) {
 			c.mu.Unlock()
 			return val, ErrReentrant
 		}
@@ -369,37 +370,37 @@ func (c *Cache[K, A, V]) waitFlight(ctx context.Context, req waitFlightReq[K, V]
 	c.mu.Lock()
 	settled = true
 	req.flight.waiters--
-	var revokeCancel context.CancelFunc
+	var (
+		revokeCancel   context.CancelFunc
+		callerCanceled bool
+	)
 	if req.flight.waiters == 0 && req.ticket.shared != nil {
 		req.ticket.shared = nil
 		revokeCancel = req.flight.cancel
 	}
-	if isCanceled(req.callerDone) {
-		c.mu.Unlock()
-		if revokeCancel != nil {
-			revokeCancel()
-		}
-		return val, true, ctx.Err()
-	}
-	if c.ready == nil {
-		c.mu.Unlock()
-		if revokeCancel != nil {
-			revokeCancel()
-		}
-		return val, true, ErrClosed
-	}
-	if req.flight.err != nil {
+	switch {
+	case isCanceled(req.callerDone):
+		callerCanceled = true
+		done = true
+	case c.ready == nil:
+		err = ErrClosed
+		done = true
+	case req.flight.err != nil:
 		err = req.flight.err
-		c.mu.Unlock()
-		return val, true, err
-	}
-	if req.flight.result != nil && c.ready[req.key] == req.flight.result {
+		done = true
+	case req.flight.result != nil && c.ready[req.key] == req.flight.result:
+		req.flight.result.used = time.Now()
 		val = req.flight.result.value
-		c.mu.Unlock()
-		return val, true, nil
+		done = true
 	}
 	c.mu.Unlock()
-	return val, false, nil
+	if revokeCancel != nil {
+		revokeCancel()
+	}
+	if callerCanceled {
+		return val, true, ctx.Err()
+	}
+	return val, done, err
 }
 
 func (c *Cache[K, A, V]) abandonWaiter(t *ticket[flight[V]], f *flight[V]) {
@@ -513,18 +514,20 @@ func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], close
 }
 
 func (c *Cache[K, A, V]) withReentrantTicket(ctx context.Context, done chan struct{}) context.Context {
-	return context.WithValue(ctx, reentrantKey{}, reentrantTag{
+	return context.WithValue(ctx, reentrantKey{}, &reentrantTag{
+		prev: reentrantTagFrom(ctx),
 		stop: c.stop,
 		done: done,
 	})
 }
 
-func (c *Cache[K, A, V]) reentrantTicket(ctx context.Context) chan struct{} {
-	tag, ok := ctx.Value(reentrantKey{}).(reentrantTag)
-	if !ok || tag.stop != c.stop {
-		return nil
+func (c *Cache[K, A, V]) isReentrant(tag *reentrantTag, done chan struct{}) bool {
+	for ; tag != nil; tag = tag.prev {
+		if tag.stop == c.stop && tag.done == done {
+			return true
+		}
 	}
-	return tag.done
+	return false
 }
 
 func (c *Cache[K, A, V]) countHit() {
@@ -552,6 +555,7 @@ func New[K comparable, A any, V any](load func(context.Context, K, A) (V, error)
 	if closeWorkers <= 0 {
 		closeWorkers = defaultCloseWorkers
 	}
+	ttl := max(opts.TTL, 0)
 	c := &Cache[K, A, V]{
 		root:         root,
 		cancel:       cancel,
@@ -560,7 +564,7 @@ func New[K comparable, A any, V any](load func(context.Context, K, A) (V, error)
 		load:         load,
 		stop:         make(chan struct{}),
 		drained:      make(chan struct{}),
-		ttl:          opts.TTL,
+		ttl:          ttl,
 		gcPeriod:     opts.GCPeriod,
 		closeWorkers: closeWorkers,
 		vIsIface:     isInterfaceType[V](),
@@ -593,5 +597,31 @@ func isCanceled(done <-chan struct{}) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func reentrantTagFrom(ctx context.Context) *reentrantTag {
+	tag, _ := ctx.Value(reentrantKey{}).(*reentrantTag)
+	return tag
+}
+
+func joinErrors(errs ...error) error {
+	var first error
+	count := 0
+	for _, err := range errs {
+		if err != nil {
+			if count == 0 {
+				first = err
+			}
+			count++
+		}
+	}
+	switch count {
+	case 0:
+		return nil
+	case 1:
+		return first
+	default:
+		return errors.Join(errs...)
 	}
 }

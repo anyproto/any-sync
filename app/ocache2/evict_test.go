@@ -61,7 +61,7 @@ func TestGC_ExpiryVetoTouchAndDisabled(t *testing.T) {
 		assert.Equal(t, int32(0), r2.tryClosed.Load())
 	})
 
-	t.Run("disabled GC starts no ticker", func(t *testing.T) {
+	t.Run("disabled GC starts no ticker and clamps negative TTL", func(t *testing.T) {
 		c1 := New[string, struct{}, *testRes](nil, Options{TTL: time.Minute, GCPeriod: 0})
 		assert.False(t, c1.hasTicker)
 		require.NoError(t, c1.Close(context.Background()))
@@ -69,6 +69,107 @@ func TestGC_ExpiryVetoTouchAndDisabled(t *testing.T) {
 		c2 := New[string, struct{}, *testRes](nil, Options{TTL: 0, GCPeriod: time.Second})
 		assert.False(t, c2.hasTicker)
 		require.NoError(t, c2.Close(context.Background()))
+
+		c3 := New[string, struct{}, *testRes](nil, Options{TTL: -5 * time.Second, GCPeriod: time.Second})
+		assert.False(t, c3.hasTicker)
+		res := &testRes{id: "neg-ttl"}
+		_, _, err := c3.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+			return res, nil
+		})
+		require.NoError(t, err)
+		removed, err := c3.TryRemove("k")
+		require.NoError(t, err)
+		assert.True(t, removed)
+		assert.Equal(t, int64(0), res.lastTTL.Load())
+		require.NoError(t, c3.Close(context.Background()))
+	})
+}
+
+func TestGC_NonTryCloserAndStopMidSweep(t *testing.T) {
+	t.Run("non-TryCloser and plain values evicted by idle GC", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			cols := NewPrometheusCollectors("gc", "nontry", nil)
+			cClose := New[string, struct{}, *closeOnlyRes](nil, Options{
+				TTL:      10 * time.Second,
+				GCPeriod: 5 * time.Second,
+				Metrics:  &cols,
+			})
+			defer func() { require.NoError(t, cClose.Close(context.Background())) }()
+
+			r := &closeOnlyRes{}
+			_, _, err := cClose.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*closeOnlyRes, error) {
+				return r, nil
+			})
+			require.NoError(t, err)
+
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			assert.Equal(t, int32(1), r.closed.Load())
+			assert.Equal(t, 1.0, counterVal(cols.GC))
+			assert.Equal(t, 0, cClose.Len())
+
+			cPlain := New[string, struct{}, *plainRes](nil, Options{
+				TTL:      10 * time.Second,
+				GCPeriod: 5 * time.Second,
+				Metrics:  &cols,
+			})
+			defer func() { require.NoError(t, cPlain.Close(context.Background())) }()
+
+			_, _, err = cPlain.Section(context.Background(), "p", TryIfIdle, func(context.Context) (*plainRes, error) {
+				return &plainRes{id: "p"}, nil
+			})
+			require.NoError(t, err)
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			assert.Equal(t, 2.0, counterVal(cols.GC))
+			assert.Equal(t, 0, cPlain.Len())
+		})
+	})
+
+	t.Run("Close aborts multi-candidate GC sweep cleanly", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			firstEntered := make(chan struct{})
+			releaseFirst := make(chan struct{})
+			var firstOnce atomic.Bool
+
+			makeRes := func(id string) *testRes {
+				return &testRes{
+					id: id,
+					tryCloseFn: func(time.Duration) (bool, error) {
+						if firstOnce.CompareAndSwap(false, true) {
+							close(firstEntered)
+							<-releaseFirst
+						}
+						return true, nil
+					},
+				}
+			}
+			rA := makeRes("a")
+			rB := makeRes("b")
+
+			c := New[string, struct{}, *testRes](nil, Options{TTL: 10 * time.Second, GCPeriod: 5 * time.Second})
+			_, _, err := c.Section(context.Background(), "a", TryIfIdle, func(context.Context) (*testRes, error) {
+				return rA, nil
+			})
+			require.NoError(t, err)
+			_, _, err = c.Section(context.Background(), "b", TryIfIdle, func(context.Context) (*testRes, error) {
+				return rB, nil
+			})
+			require.NoError(t, err)
+
+			time.Sleep(15 * time.Second)
+			<-firstEntered
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- c.Close(context.Background()) }()
+			synctest.Wait()
+
+			close(releaseFirst)
+			require.NoError(t, <-closeDone)
+			// One entry was evicted by GC TryClose, the other by detached Close (never both).
+			assert.Equal(t, int32(1), rA.tryClosed.Load()+rB.tryClosed.Load())
+			assert.Equal(t, int32(1), rA.closed.Load()+rB.closed.Load())
+		})
 	})
 }
 

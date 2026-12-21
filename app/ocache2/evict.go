@@ -1,9 +1,6 @@
 package ocache2
 
-import (
-	"errors"
-	"time"
-)
+import "time"
 
 type gcCandidate[K comparable, V any] struct {
 	entry *entry[V]
@@ -52,7 +49,7 @@ func (c *Cache[K, A, V]) runGC() {
 	}
 }
 
-func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) []gcCandidate[K, V] {
+func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) (out []gcCandidate[K, V]) {
 	cand = cand[:0]
 	c.mu.Lock()
 	if c.ready == nil {
@@ -146,7 +143,7 @@ func (c *Cache[K, A, V]) finishClaim(
 	c.mu.Unlock()
 
 	closeErr := closeValue(ent.value)
-	finalErr = errors.Join(res.err, closeErr)
+	finalErr = joinErrors(res.err, closeErr)
 	released = true
 	c.releaseTicketWithErr(key, t, finalErr)
 	return true, finalErr

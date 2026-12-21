@@ -22,6 +22,10 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 			return 0
 		})
 		reg := prometheus.NewRegistry()
+		cols.MustRegister(nil)
+		var typedNilReg *prometheus.Registry
+		cols.MustRegister(typedNilReg)
+		PrometheusCollectors{}.MustRegister(reg)
 		cols.MustRegister(reg)
 
 		var calls atomic.Int32
@@ -128,6 +132,7 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 func TestMetrics_RetriesDoNotDoubleCountAndGCShutdownEscalationNotGC(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cols := NewPrometheusCollectors("svc", "sub", nil)
+		assert.Equal(t, 0.0, gaugeVal(cols.Size))
 		var loads atomic.Int32
 		started := make(chan struct{})
 		release := make(chan struct{})

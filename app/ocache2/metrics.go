@@ -15,9 +15,10 @@ type PrometheusCollectors struct {
 	Size prometheus.GaugeFunc
 }
 
-// MustRegister registers all non-nil collectors with reg.
+// MustRegister registers all non-nil collectors with reg. A nil or typed-nil
+// reg is a no-op.
 func (c PrometheusCollectors) MustRegister(reg prometheus.Registerer) {
-	if reg == nil {
+	if isNilValue(reg) {
 		return
 	}
 	cs := make([]prometheus.Collector, 0, 4)

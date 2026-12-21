@@ -140,6 +140,36 @@ func TestSection_ModesAndCrossKeyConcurrency(t *testing.T) {
 		assert.True(t, ran)
 		assert.Same(t, r3, got)
 		assert.Equal(t, int32(1), r1.closed.Load())
+
+		// IfIdle runs fn (ran=true) on an empty key and publishes its result.
+		r4 := &testRes{id: "r4"}
+		got, ran, err = c.Section(context.Background(), "empty-idle", IfIdle, func(context.Context) (*testRes, error) {
+			return r4, nil
+		})
+		require.NoError(t, err)
+		assert.True(t, ran)
+		assert.Same(t, r4, got)
+
+		// Pre-canceled TryIfIdle refuses even when a resident value exists.
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, ran, err = c.Section(canceled, "load", TryIfIdle, func(context.Context) (*testRes, error) {
+			assert.Fail(t, "canceled TryIfIdle must not run")
+			return nil, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, ran)
+
+		// Closed cache refuses TryIfIdle and Exclusive sections with ErrClosed.
+		require.NoError(t, c.Close(context.Background()))
+		_, ran, err = c.Section(context.Background(), "load", TryIfIdle, func(context.Context) (*testRes, error) {
+			return nil, nil
+		})
+		require.ErrorIs(t, err, ErrClosed)
+		assert.False(t, ran)
+		_, ran, err = c.Section(context.Background(), "load", Exclusive, nil)
+		require.ErrorIs(t, err, ErrClosed)
+		assert.False(t, ran)
 	})
 }
 
@@ -699,6 +729,27 @@ func TestSection_FnErrorPanicGoexitAndNilValues(t *testing.T) {
 		assert.True(t, ran)
 		assert.Equal(t, unsafe.Pointer(&x), got)
 	})
+
+	t.Run("concrete zero primitive leaves key empty while non-zero publishes", func(t *testing.T) {
+		c := New[string, struct{}, int](nil, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		got, ran, err := c.Section(context.Background(), "z", Exclusive, func(context.Context) (int, error) {
+			return 0, nil
+		})
+		require.NoError(t, err)
+		assert.True(t, ran)
+		assert.Equal(t, 0, got)
+		assert.Equal(t, 0, c.Len())
+
+		got, ran, err = c.Section(context.Background(), "z", Exclusive, func(context.Context) (int, error) {
+			return 42, nil
+		})
+		require.NoError(t, err)
+		assert.True(t, ran)
+		assert.Equal(t, 42, got)
+		assert.Equal(t, 1, c.Len())
+	})
 }
 
 func TestSection_CallerCtxValuesAndCommitAfterCallerCancel(t *testing.T) {
@@ -772,13 +823,13 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r1 := &testRes{id: "r1"}
 		r2 := &testRes{id: "r2"}
-		started := make(chan struct{})
+		started := make(chan context.Context, 1)
 		release := make(chan struct{})
 		var loadCalls atomic.Int32
 
-		c := New(func(context.Context, string, struct{}) (*testRes, error) {
+		c := New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
 			if loadCalls.Add(1) == 1 {
-				close(started)
+				started <- ctx
 				<-release
 				return r1, nil
 			}
@@ -790,9 +841,9 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 			_, err := c.Get(context.Background(), "k", struct{}{})
 			getDone <- err
 		}()
-		<-started
+		workCtx := <-started
 
-		// Queued RemoveSame cancelled while waiting returns context.Canceled cleanly.
+		// Queued RemoveSame cancelled while waiting returns context.Canceled without revoking load.
 		cancelCtx, cancel := context.WithCancel(context.Background())
 		rmCancelDone := make(chan error, 1)
 		go func() { rmCancelDone <- c.RemoveSame(cancelCtx, "k", r1) }()
@@ -804,6 +855,10 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 		rmDone := make(chan error, 1)
 		go func() { rmDone <- c.RemoveSame(context.Background(), "k", r1) }()
 		synctest.Wait()
+		assert.NoError(t, workCtx.Err())
+		c.mu.Lock()
+		assert.NotNil(t, c.locks.front("k").shared)
+		c.mu.Unlock()
 		close(release)
 
 		require.NoError(t, <-getDone)
@@ -814,11 +869,18 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 0, c.Len())
 
-		// Stale pointer is a no-op; matching pointer close error and panic are reported safely.
+		// Pre-canceled RemoveSame refuses without removing a matching entry.
 		_, _, err = c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
 			return r2, nil
 		})
 		require.NoError(t, err)
+		preCanceled, preCancel := context.WithCancel(context.Background())
+		preCancel()
+		require.ErrorIs(t, c.RemoveSame(preCanceled, "k", r2), context.Canceled)
+		assert.Equal(t, int32(0), r2.closed.Load())
+
+		// Typed-nil pointer and stale pointer are safe no-ops; matching pointer closes.
+		require.NoError(t, c.RemoveSame(context.Background(), "k", nil))
 		require.NoError(t, c.RemoveSame(context.Background(), "k", r1))
 		assert.Equal(t, int32(0), r2.closed.Load())
 
@@ -858,56 +920,110 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 		close(secRelease)
 		require.NoError(t, <-secDone)
 		require.NoError(t, <-closeDone)
+
+		// Closed cache refuses RemoveSame with ErrClosed.
+		require.ErrorIs(t, c.RemoveSame(context.Background(), "k", r3), ErrClosed)
 	})
 
-	t.Run("non-comparable dynamic interface never panics", func(t *testing.T) {
+	t.Run("non-comparable, untyped nil, and distinct zero-sized pointer types", func(t *testing.T) {
+		type zeroA struct{}
+		type zeroB struct{}
 		c := New[string, struct{}, any](nil, Options{})
 		defer func() { require.NoError(t, c.Close(context.Background())) }()
 
-		_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (any, error) {
+		_, _, err := c.Section(context.Background(), "nc", TryIfIdle, func(context.Context) (any, error) {
 			return nonCompVal("abc"), nil
 		})
 		require.NoError(t, err)
-
-		require.NoError(t, c.RemoveSame(context.Background(), "k", nonCompVal("abc")))
+		require.NoError(t, c.RemoveSame(context.Background(), "nc", nonCompVal("abc")))
+		require.NoError(t, c.RemoveSame(context.Background(), "nc", nil))
 		assert.Equal(t, 1, c.Len())
+
+		aPtr := &zeroA{}
+		bPtr := &zeroB{}
+		_, _, err = c.Section(context.Background(), "zero", TryIfIdle, func(context.Context) (any, error) {
+			return aPtr, nil
+		})
+		require.NoError(t, err)
+		// Different dynamic pointer types never match even if they share zerobase address.
+		require.NoError(t, c.RemoveSame(context.Background(), "zero", bPtr))
+		_, st := c.Peek("zero", false)
+		assert.Equal(t, Hit, st)
+		require.NoError(t, c.RemoveSame(context.Background(), "zero", aPtr))
+		_, st = c.Peek("zero", false)
+		assert.Equal(t, Miss, st)
 	})
 }
 
 func TestSection_SealDuringFnDisposesBuiltValue(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		entered := make(chan struct{})
-		release := make(chan struct{})
-		errDisp := errors.New("dispose fail")
-		built := &testRes{
-			id:      "built",
-			closeFn: func() error { return errDisp },
-		}
+	t.Run("with close error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			errDisp := errors.New("dispose fail")
+			built := &testRes{
+				id:      "built",
+				closeFn: func() error { return errDisp },
+			}
 
-		c := New[string, struct{}, *testRes](nil, Options{})
-		secRes := make(chan secOut, 1)
-		go func() {
-			got, ran, err := c.Section(context.Background(), "k", Exclusive, func(work context.Context) (*testRes, error) {
-				close(entered)
-				<-work.Done()
-				<-release
-				return built, nil
-			})
-			secRes <- secOut{val: got, ran: ran, err: err}
-		}()
-		<-entered
+			c := New[string, struct{}, *testRes](nil, Options{})
+			secRes := make(chan secOut, 1)
+			go func() {
+				got, ran, err := c.Section(context.Background(), "k", Exclusive, func(work context.Context) (*testRes, error) {
+					close(entered)
+					<-work.Done()
+					<-release
+					return built, nil
+				})
+				secRes <- secOut{val: got, ran: ran, err: err}
+			}()
+			<-entered
 
-		closeRes := make(chan error, 1)
-		go func() { closeRes <- c.Close(context.Background()) }()
-		synctest.Wait()
+			closeRes := make(chan error, 1)
+			go func() { closeRes <- c.Close(context.Background()) }()
+			synctest.Wait()
 
-		close(release)
-		so := <-secRes
-		assert.True(t, so.ran)
-		assert.Nil(t, so.val)
-		require.ErrorIs(t, so.err, ErrClosed)
-		require.ErrorIs(t, so.err, errDisp)
-		require.ErrorIs(t, <-closeRes, errDisp)
-		assert.Equal(t, int32(1), built.closed.Load())
+			close(release)
+			so := <-secRes
+			assert.True(t, so.ran)
+			assert.Nil(t, so.val)
+			require.ErrorIs(t, so.err, ErrClosed)
+			require.ErrorIs(t, so.err, errDisp)
+			require.ErrorIs(t, <-closeRes, errDisp)
+			assert.Equal(t, int32(1), built.closed.Load())
+		})
+	})
+
+	t.Run("without close error returns bare ErrClosed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			built := &testRes{id: "clean-built"}
+
+			c := New[string, struct{}, *testRes](nil, Options{})
+			secRes := make(chan secOut, 1)
+			go func() {
+				got, ran, err := c.Section(context.Background(), "k", Exclusive, func(work context.Context) (*testRes, error) {
+					close(entered)
+					<-work.Done()
+					<-release
+					return built, nil
+				})
+				secRes <- secOut{val: got, ran: ran, err: err}
+			}()
+			<-entered
+
+			closeRes := make(chan error, 1)
+			go func() { closeRes <- c.Close(context.Background()) }()
+			synctest.Wait()
+
+			close(release)
+			so := <-secRes
+			assert.True(t, so.ran)
+			assert.Nil(t, so.val)
+			assert.Equal(t, ErrClosed, so.err)
+			require.NoError(t, <-closeRes)
+			assert.Equal(t, int32(1), built.closed.Load())
+		})
 	})
 }

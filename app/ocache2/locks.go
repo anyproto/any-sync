@@ -73,15 +73,18 @@ func (l keyLocks[K, F]) leave(key K, self *ticket[F]) {
 	if len(q) == 1 {
 		q[0] = nil
 		delete(l, key)
-	} else if idx == 0 {
-		q[0] = nil
-		next := q[1:]
+	} else {
+		var next []*ticket[F]
+		if idx == 0 {
+			q[0] = nil
+			next = q[1:]
+		} else {
+			next = slices.Delete(q, idx, idx+1)
+		}
 		if cap(next) > 16 && len(next) <= cap(next)/4 {
 			next = slices.Clone(next)
 		}
 		l[key] = next
-	} else {
-		l[key] = slices.Delete(q, idx, idx+1)
 	}
 	close(self.done)
 }

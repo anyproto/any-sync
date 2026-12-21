@@ -370,7 +370,7 @@ func TestGet_LoaderPanicAndGoexit(t *testing.T) {
 
 		_, err = c.Get(context.Background(), "k", struct{}{})
 		require.ErrorIs(t, err, ErrLoadPanic)
-		assert.NotEmpty(t, err.Error())
+		assert.Contains(t, err.Error(), "PANIC=String method")
 
 		got, err := c.Get(context.Background(), "k", struct{}{})
 		require.NoError(t, err)
@@ -631,41 +631,54 @@ func TestGet_UnlimitedRetriesAndVerdictBoundaries(t *testing.T) {
 	})
 
 	t.Run("cancellation after sample and before commit preserves genuine verdict", func(t *testing.T) {
-		errGenuine := errors.New("genuine backend error")
-		var attempts atomic.Int32
-		started := make(chan struct{})
-		release := make(chan struct{})
-		returning := make(chan struct{})
+		synctest.Test(t, func(t *testing.T) {
+			errGenuine := errors.New("genuine backend error")
+			var attempts atomic.Int32
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				attempts.Add(1)
+				return nil, errGenuine
+			}, Options{})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
 
-		c := New(func(context.Context, string, struct{}) (*testRes, error) {
-			if attempts.Add(1) == 1 {
-				close(started)
-				<-release
-				close(returning)
-			}
-			return nil, errGenuine
-		}, Options{})
-		defer func() { require.NoError(t, c.Close(context.Background())) }()
+			// Install a joinable flight and park a real Get waiter on it, then revoke and
+			// cancel workCtx before finishLoad commits a pre-sampled genuine error.
+			workCtx, workCancel := context.WithCancel(c.root)
+			f := &flight[*testRes]{cancel: workCancel}
+			c.mu.Lock()
+			tk := c.locks.share("k", f)
+			c.work.Add(1)
+			c.mu.Unlock()
 
-		gotCh := make(chan error, 1)
-		go func() {
-			_, err := c.Get(context.Background(), "k", struct{}{})
-			gotCh <- err
-		}()
-		<-started
+			gotCh := make(chan error, 1)
+			go func() {
+				_, err := c.Get(context.Background(), "k", struct{}{})
+				gotCh <- err
+			}()
+			synctest.Wait()
 
-		// Hold c.mu while loader returns and samples workCtx.Err() == nil, then cancel
-		// workCtx before finishLoad acquires c.mu to commit.
-		c.mu.Lock()
-		flightCancel := c.locks.front("k").shared.cancel
-		close(release)
-		<-returning
-		time.Sleep(20 * time.Millisecond)
-		flightCancel()
-		c.mu.Unlock()
+			c.mu.Lock()
+			revoked := c.locks.revoke("k")
+			c.mu.Unlock()
+			require.Same(t, f, revoked)
+			workCancel()
 
-		require.ErrorIs(t, <-gotCh, errGenuine)
-		assert.Equal(t, int32(1), attempts.Load())
+			c.finishLoad(
+				loadJob[string, struct{}, *testRes]{
+					workCtx: workCtx,
+					ticket:  tk,
+					flight:  f,
+					key:     "k",
+				},
+				loadOutcome[*testRes]{
+					err:       errGenuine,
+					ctxLive:   true,
+					completed: true,
+				},
+			)
+
+			require.ErrorIs(t, <-gotCh, errGenuine)
+			assert.Equal(t, int32(0), attempts.Load())
+		})
 	})
 
 	t.Run("cancellation before sample retries cleanly without foreign error", func(t *testing.T) {
@@ -916,6 +929,35 @@ func TestReads_PeekPickSnapshotLen(t *testing.T) {
 		require.Error(t, <-doneGet)
 		require.ErrorIs(t, <-pickErrCh, ErrMissing)
 
+		// Mid-wait cancellation on Pick and Get behind a private Exclusive section.
+		secEntered := make(chan struct{})
+		secRelease := make(chan struct{})
+		secDone := make(chan error, 1)
+		go func() {
+			_, _, sErr := c.Section(context.Background(), "mid", Exclusive, func(context.Context) (*testRes, error) {
+				close(secEntered)
+				<-secRelease
+				return nil, nil
+			})
+			secDone <- sErr
+		}()
+		<-secEntered
+
+		pickCancelCtx, cancelPick := context.WithCancel(context.Background())
+		getCancelCtx, cancelGet := context.WithCancel(context.Background())
+		pickMidErr := make(chan error, 1)
+		getMidErr := make(chan error, 1)
+		go func() { _, pErr := c.Pick(pickCancelCtx, "mid"); pickMidErr <- pErr }()
+		go func() { _, gErr := c.Get(getCancelCtx, "mid", struct{}{}); getMidErr <- gErr }()
+		synctest.Wait()
+
+		cancelPick()
+		cancelGet()
+		require.ErrorIs(t, <-pickMidErr, context.Canceled)
+		require.ErrorIs(t, <-getMidErr, context.Canceled)
+		close(secRelease)
+		require.NoError(t, <-secDone)
+
 		// Pick blocked on a busy key wakes promptly with ErrClosed on Close.
 		started = make(chan struct{})
 		release = make(chan struct{})
@@ -940,6 +982,8 @@ func TestReads_PeekPickSnapshotLen(t *testing.T) {
 		_, st = c.Peek("a", false)
 		assert.Equal(t, Closed, st)
 		_, err = c.Pick(context.Background(), "a")
+		require.ErrorIs(t, err, ErrClosed)
+		_, err = c.Get(context.Background(), "a", struct{}{})
 		require.ErrorIs(t, err, ErrClosed)
 		assert.Empty(t, c.Snapshot())
 	})
@@ -1035,7 +1079,8 @@ func TestGet_NoPropagationGoroutinesOnCustomCtx(t *testing.T) {
 			require.NoError(t, results[i].err)
 			assert.Same(t, res, results[i].val)
 		}
-		assert.Less(t, peakG-baseG, waiters+30)
+		slack := min(waiters/2, max(30, runtime.GOMAXPROCS(0)*2))
+		assert.Less(t, peakG-baseG, waiters+slack)
 	})
 }
 
@@ -1100,7 +1145,8 @@ func TestReentrant_DirectDerivedAndCrossCache(t *testing.T) {
 	_, _, err = c.Section(context.Background(), "A", Exclusive, nil)
 	require.NoError(t, err)
 
-	// Re-entrancy inside Section callback is also detected.
+	// Re-entrancy inside Section callback is detected directly, across nested keys,
+	// and across nested caches.
 	_, ran, err := c.Section(context.Background(), "S", Exclusive, func(secCtx context.Context) (*testRes, error) {
 		_, gErr := c.Get(secCtx, "S", struct{}{})
 		require.ErrorIs(t, gErr, ErrReentrant)
@@ -1113,16 +1159,55 @@ func TestReentrant_DirectDerivedAndCrossCache(t *testing.T) {
 		})
 		require.ErrorIs(t, tryErr, ErrBusy)
 		assert.False(t, tryRan)
+
+		// Same-cache nested section: c[S] -> c[T] -> c[S].
+		_, nestedRan, nestedErr := c.Section(secCtx, "T", Exclusive, func(innerCtx context.Context) (*testRes, error) {
+			_, recErr := c.Get(innerCtx, "S", struct{}{})
+			require.ErrorIs(t, recErr, ErrReentrant)
+			_, recPickErr := c.Pick(innerCtx, "S")
+			require.ErrorIs(t, recPickErr, ErrReentrant)
+			_, _, recSecErr := c.Section(innerCtx, "S", Exclusive, nil)
+			require.ErrorIs(t, recSecErr, ErrReentrant)
+			require.ErrorIs(t, c.RemoveSame(innerCtx, "S", resA), ErrReentrant)
+			return nil, nil
+		})
+		require.NoError(t, nestedErr)
+		assert.True(t, nestedRan)
+
+		// Cross-cache nested section: outer[S] -> otherCache[X] -> outer[S].
+		_, crossRan, crossErr := otherCache.Section(secCtx, "X", Exclusive, func(otherCtx context.Context) (*testRes, error) {
+			_, recErr := c.Get(otherCtx, "S", struct{}{})
+			require.ErrorIs(t, recErr, ErrReentrant)
+			return nil, nil
+		})
+		require.NoError(t, crossErr)
+		assert.True(t, crossRan)
 		return nil, nil
 	})
 	require.NoError(t, err)
 	assert.True(t, ran)
+
+	// Cross-cache re-entrancy starting from an outer Get loader: outer[L] -> otherCache[Y] -> outer[L].
+	var outerL *Cache[string, struct{}, *testRes]
+	outerL = New(func(loadCtx context.Context, _ string, _ struct{}) (*testRes, error) {
+		_, _, sErr := otherCache.Section(loadCtx, "Y", Exclusive, func(otherCtx context.Context) (*testRes, error) {
+			_, recErr := outerL.Get(otherCtx, "L", struct{}{})
+			assert.ErrorIs(t, recErr, ErrReentrant)
+			return nil, nil
+		})
+		assert.NoError(t, sErr)
+		return &testRes{id: "L"}, nil
+	}, Options{})
+	defer func() { require.NoError(t, outerL.Close(context.Background())) }()
+	lVal, err := outerL.Get(context.Background(), "L", struct{}{})
+	require.NoError(t, err)
+	assert.NotNil(t, lVal)
 }
 
 func TestUnpinnedResourceGateWithNestedLookup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Unpinned value uses its own gate; Exclusive removal blocks on the gate while the
-		// gate holder performs a nested Peek/Get without cache-level deadlock.
+		// gate holder performs a nested Peek without cache-level deadlock.
 		gateRelease := make(chan struct{})
 		closeEntered := make(chan struct{})
 		var closing atomic.Bool

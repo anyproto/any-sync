@@ -87,12 +87,16 @@ func isNilable(k reflect.Kind) bool {
 	}
 }
 
-func validateLoaded[V any](v V) error {
-	if any(v) == nil {
-		return ErrNilValue
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
 	}
 	rv := reflect.ValueOf(v)
-	if isNilable(rv.Kind()) && rv.IsZero() {
+	return isNilable(rv.Kind()) && rv.IsZero()
+}
+
+func validateLoaded[V any](v V) error {
+	if isNilValue(v) {
 		return ErrNilValue
 	}
 	return nil

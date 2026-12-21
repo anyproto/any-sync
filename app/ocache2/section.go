@@ -2,7 +2,6 @@ package ocache2
 
 import (
 	"context"
-	"errors"
 	"time"
 )
 
@@ -59,17 +58,17 @@ func (c *Cache[K, A, V]) Section(
 
 // RemoveSame passively acquires key and closes the cached entry only if its
 // value is the exact same non-nil pointer instance as want.
-func (c *Cache[K, A, V]) RemoveSame(ctx context.Context, key K, want V) error {
+func (c *Cache[K, A, V]) RemoveSame(ctx context.Context, key K, want V) (err error) {
 	ctx = normalizeCtx(ctx)
 	callerDone := ctx.Done()
-	reentrantDone := c.reentrantTicket(ctx)
+	tag := reentrantTagFrom(ctx)
 
 	c.mu.Lock()
 	if c.ready == nil {
 		c.mu.Unlock()
 		return ErrClosed
 	}
-	if head := c.locks.front(key); head != nil && reentrantDone != nil && head.done == reentrantDone {
+	if head := c.locks.front(key); head != nil && c.isReentrant(tag, head.done) {
 		c.mu.Unlock()
 		return ErrReentrant
 	}
@@ -165,14 +164,14 @@ func (c *Cache[K, A, V]) acquireSection(
 	mode Mode,
 	callerDone <-chan struct{},
 ) (acq sectionAcquire[V], err error) {
-	reentrantDone := c.reentrantTicket(ctx)
+	tag := reentrantTagFrom(ctx)
 
 	c.mu.Lock()
 	if c.ready == nil {
 		c.mu.Unlock()
 		return acq, ErrClosed
 	}
-	if head := c.locks.front(key); head != nil && reentrantDone != nil && head.done == reentrantDone {
+	if head := c.locks.front(key); head != nil && c.isReentrant(tag, head.done) {
 		c.mu.Unlock()
 		return acq, ErrReentrant
 	}
@@ -358,5 +357,5 @@ func (c *Cache[K, A, V]) runSectionFn(
 	closeErr := closeValue(res)
 	released = true
 	c.releaseTicketWithErr(key, t, closeErr)
-	return value, true, errors.Join(ErrClosed, closeErr)
+	return value, true, joinErrors(ErrClosed, closeErr)
 }
