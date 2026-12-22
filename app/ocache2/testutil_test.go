@@ -1,6 +1,7 @@
 package ocache2
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync"
@@ -206,15 +207,6 @@ func (e *callbackErr) Unwrap() []error {
 	return nil
 }
 
-type singleCyclicErr struct {
-	next error
-	msg  string
-}
-
-func (e *singleCyclicErr) Error() string { return e.msg }
-
-func (e *singleCyclicErr) Unwrap() error { return e.next }
-
 type customTypedErr struct {
 	code int
 }
@@ -241,6 +233,25 @@ func (h *hookZapCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
 }
 
 func (h *hookZapCore) Sync() error { return nil }
+
+type customStringKey string
+
+type syncBuffer struct {
+	buf bytes.Buffer
+	mu  sync.Mutex
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func newCustomDoneCtx() (*customDoneCtx, func(error)) {
 	c := &customDoneCtx{done: make(chan struct{})}

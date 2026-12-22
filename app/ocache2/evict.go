@@ -30,7 +30,8 @@ func (c *Cache[K, A, V]) TryRemove(key K) (removed bool, err error) {
 	c.work.Add(1)
 	c.mu.Unlock()
 
-	return c.finishClaim(key, ent, t, false)
+	removed, _, err = c.finishClaim(key, ent, t, false)
+	return removed, err
 }
 
 func (c *Cache[K, A, V]) runGC() {
@@ -86,7 +87,7 @@ func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) (out
 		c.work.Add(1)
 		c.mu.Unlock()
 
-		if _, err := c.finishClaim(item.key, e, t, true); err != nil {
+		if _, open, err := c.finishClaim(item.key, e, t, true); open && err != nil {
 			c.warnClose("gc close error", item.key, err)
 		}
 	}
@@ -99,7 +100,7 @@ func (c *Cache[K, A, V]) finishClaim(
 	ent *entry[V],
 	t *ticket[flight[V]],
 	isGC bool,
-) (removed bool, err error) {
+) (removed, open bool, err error) {
 	var (
 		finalErr error
 		released bool
@@ -125,7 +126,7 @@ func (c *Cache[K, A, V]) finishClaim(
 			c.locks.leave(key, t)
 			c.work.Done()
 			c.mu.Unlock()
-			return false, res.err
+			return false, true, res.err
 		}
 		c.mu.Unlock()
 		res.err = joinErrors(res.err, closeValue(ent.value))
@@ -133,9 +134,9 @@ func (c *Cache[K, A, V]) finishClaim(
 
 	finalErr = res.err
 	released = true
-	c.releaseTicketWithErr(key, t, finalErr)
+	open = c.releaseTicketWithErr(key, t, finalErr)
 	if isGC && (res.closed || res.panicked) {
 		c.countGC(1)
 	}
-	return true, finalErr
+	return true, open, finalErr
 }

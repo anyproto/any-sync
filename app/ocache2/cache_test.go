@@ -3,6 +3,7 @@ package ocache2
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -411,16 +412,21 @@ func TestGet_SharedPanicErrorConcurrentFormatting(t *testing.T) {
 		assert.Same(t, err1, err2)
 
 		var wg sync.WaitGroup
-		msgs := make([]string, 2)
-		for i, e := range []error{err1, err2} {
+		msgs := make([]string, 3)
+		for i, fn := range []func() string{
+			func() string { return err1.Error() },
+			func() string { return err2.Error() },
+			func() string { return fmt.Sprintf("%#v", err1) },
+		} {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				msgs[i] = e.Error()
+				msgs[i] = fn()
 			}()
 		}
 		wg.Wait()
 		assert.Equal(t, msgs[0], msgs[1])
+		assert.Equal(t, msgs[0], msgs[2])
 		assert.Contains(t, msgs[0], "stateful")
 		assert.Equal(t, 1, n)
 	})
@@ -1018,14 +1024,154 @@ func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
 		assert.Same(t, freshVal, o2.val)
 		assert.Equal(t, int32(2), loadCalls.Load())
 		assert.Equal(t, int32(1), lateVal.closed.Load())
+		synctest.Wait()
 
 		entries := logs.All()
 		require.Len(t, entries, 1)
+		assert.Equal(t, zap.WarnLevel, entries[0].Level)
 		assert.Equal(t, "k", entries[0].ContextMap()["key"])
 		assert.Contains(t, entries[0].ContextMap()["error"], errLate.Error())
 	})
 
-	t.Run("Close waits for open-cache revoked load warnClose and hostile logger does not crash", func(t *testing.T) {
+	t.Run("clean revoked late-load close emits no warning", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			core, logs := observer.New(zap.DebugLevel)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			lateVal := &testRes{id: "late-clean"}
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				close(started)
+				<-release
+				return lateVal, nil
+			}, Options{Logger: zap.New(core)})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			g1Err := make(chan error, 1)
+			go func() { _, e := c.Get(ctx1, "k", struct{}{}); g1Err <- e }()
+			<-started
+			cancel1()
+			require.ErrorIs(t, <-g1Err, context.Canceled)
+
+			close(release)
+			synctest.Wait()
+			assert.Equal(t, int32(1), lateVal.closed.Load())
+			assert.Empty(t, logs.All())
+		})
+	})
+
+	t.Run("encoding core formats late panic after releasing key without deadlocking", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var buf syncBuffer
+			encCore := zapcore.NewCore(
+				zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()),
+				zapcore.AddSync(&buf),
+				zap.WarnLevel,
+			)
+			var (
+				c         *Cache[string, struct{}, *testRes]
+				loadCalls atomic.Int32
+				pickDone  atomic.Bool
+			)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			freshVal := &testRes{id: "fresh"}
+			lateVal := &testRes{
+				id: "late-hostile",
+				closeFn: func() error {
+					panic(hostilePanicVal{onString: func() string {
+						_, pErr := c.Pick(context.Background(), "k")
+						assert.ErrorIs(t, pErr, ErrMissing)
+						pickDone.Store(true)
+						return "late-hostile"
+					}})
+				},
+			}
+
+			c = New(func(context.Context, string, struct{}) (*testRes, error) {
+				if loadCalls.Add(1) == 1 {
+					close(started)
+					<-release
+					return lateVal, nil
+				}
+				return freshVal, nil
+			}, Options{Logger: zap.New(encCore)})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			g1Err := make(chan error, 1)
+			go func() { _, e := c.Get(ctx1, "k", struct{}{}); g1Err <- e }()
+			<-started
+			cancel1()
+			require.ErrorIs(t, <-g1Err, context.Canceled)
+
+			close(release)
+			synctest.Wait()
+			assert.True(t, pickDone.Load())
+			assert.Contains(t, buf.String(), "revoked load close error")
+			assert.Contains(t, buf.String(), "late-hostile")
+
+			got, err := c.Get(context.Background(), "k", struct{}{})
+			require.NoError(t, err)
+			assert.Same(t, freshVal, got)
+		})
+	})
+
+	t.Run("default logger without Options.Logger logs GC error and revoked late-load panic at Warn", func(t *testing.T) {
+		origLogger := defaultLog.Logger
+		core, logs := observer.New(zap.DebugLevel)
+		defaultLog.Logger = zap.New(core)
+		t.Cleanup(func() { defaultLog.Logger = origLogger })
+
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			latePanic := &testRes{
+				id:      "late-panic",
+				closeFn: func() error { panic("late-default-boom") },
+			}
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				close(started)
+				<-release
+				return latePanic, nil
+			}, Options{TTL: 10 * time.Second, GCPeriod: 5 * time.Second})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			errGC := errors.New("default-gc-err")
+			_, _, err := c.Section(context.Background(), "gc-k", TryIfIdle, func(context.Context) (*testRes, error) {
+				return &testRes{id: "gc", tryCloseFn: func(time.Duration) (bool, error) { return true, errGC }}, nil
+			})
+			require.NoError(t, err)
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			g1Err := make(chan error, 1)
+			go func() { _, e := c.Get(ctx1, "late-k", struct{}{}); g1Err <- e }()
+			<-started
+			cancel1()
+			require.ErrorIs(t, <-g1Err, context.Canceled)
+			close(release)
+			synctest.Wait()
+
+			entries := logs.All()
+			require.Len(t, entries, 2)
+			counts := make(map[string]int, 2)
+			errsByKey := make(map[string]string, 2)
+			for _, e := range entries {
+				assert.Equal(t, zap.WarnLevel, e.Level)
+				ctxMap := e.ContextMap()
+				k, _ := ctxMap["key"].(string)
+				counts[k]++
+				errsByKey[k], _ = ctxMap["error"].(string)
+			}
+			assert.Equal(t, map[string]int{"gc-k": 1, "late-k": 1}, counts)
+			assert.Contains(t, errsByKey["gc-k"], errGC.Error())
+			assert.Contains(t, errsByKey["late-k"], ErrCallbackPanic.Error())
+		})
+	})
+
+	t.Run("blocking sink frees key immediately while Close waits for warnClose, and hostile logger does not crash", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			logEntered := make(chan struct{})
 			logRelease := make(chan struct{})
@@ -1040,11 +1186,16 @@ func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
 			}
 			started := make(chan struct{})
 			release := make(chan struct{})
+			var loadCalls atomic.Int32
 			lateVal := &testRes{id: "late", closeFn: func() error { return errors.New("late err") }}
+			freshVal := &testRes{id: "fresh"}
 			c := New(func(context.Context, string, struct{}) (*testRes, error) {
-				close(started)
-				<-release
-				return lateVal, nil
+				if loadCalls.Add(1) == 1 {
+					close(started)
+					<-release
+					return lateVal, nil
+				}
+				return freshVal, nil
 			}, Options{Logger: zap.New(core)})
 
 			ctx1, cancel1 := context.WithCancel(context.Background())
@@ -1057,14 +1208,28 @@ func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
 			close(release)
 			<-logEntered
 
+			// Key ticket is already released while warnClose blocks on the slow sink.
+			_, st := c.Peek("k", false)
+			assert.Equal(t, Miss, st)
+			got, err := c.Get(context.Background(), "k", struct{}{})
+			require.NoError(t, err)
+			assert.Same(t, freshVal, got)
+			assert.False(t, logDone.Load())
+
+			// Empty ready so immediateDrain depends solely on c.pendingLogs == 0.
+			_, ran, err := c.Section(context.Background(), "k", Exclusive, nil)
+			require.NoError(t, err)
+			assert.False(t, ran)
+			require.Equal(t, 0, c.Len())
+
 			shortCtx, shortCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 			defer shortCancel()
-			// Close must wait for warnClose while job.ticket is still held (no immediateDrain).
+			// Close waits for the in-flight warnClose before marking drained.
 			require.ErrorIs(t, c.Close(shortCtx), ErrIncomplete)
 			assert.False(t, logDone.Load())
 
 			close(logRelease)
-			require.Error(t, c.Close(context.Background()))
+			require.NoError(t, c.Close(context.Background()))
 			assert.True(t, logDone.Load())
 
 			// Zero-value &zap.Logger{} (nil core) and panicking zap.Core are safely handled.
@@ -1160,24 +1325,40 @@ func TestPublish_TimestampStampedUnderLock(t *testing.T) {
 	t.Run("load publication", func(t *testing.T) {
 		returning := make(chan struct{})
 		locked := make(chan struct{})
+		missEntered := make(chan struct{})
+		releaseMiss := make(chan struct{})
+		var releaseMissOnce sync.Once
+		unblockMiss := func() { releaseMissOnce.Do(func() { close(releaseMiss) }) }
 		v := &testRes{id: "load"}
+		miss := &hostileCounter{
+			onInc: func() {
+				close(missEntered)
+				<-releaseMiss
+			},
+		}
 		c := New(func(context.Context, string, struct{}) (*testRes, error) {
 			close(returning)
 			<-locked
 			return v, nil
-		}, Options{})
+		}, Options{Metrics: &PrometheusCollectors{Miss: miss}})
 		defer func() { require.NoError(t, c.Close(context.Background())) }()
+		defer unblockMiss()
 
 		done := make(chan error, 1)
 		go func() { _, err := c.Get(context.Background(), "k", struct{}{}); done <- err }()
+		<-missEntered
 		<-returning
+
 		c.mu.Lock()
+		ticketDone := c.locks.front("k").done
 		close(locked)
 		time.Sleep(stall)
 		unlockAt := time.Now()
 		c.mu.Unlock()
 
-		require.NoError(t, <-done)
+		// Wait for finishLoad to publish while the Get waiter is still parked in Miss.Inc(),
+		// so ent.used is observed before waitFlight refreshes it.
+		<-ticketDone
 		c.mu.Lock()
 		ent := c.ready["k"]
 		var used time.Time
@@ -1185,8 +1366,11 @@ func TestPublish_TimestampStampedUnderLock(t *testing.T) {
 			used = ent.used
 		}
 		c.mu.Unlock()
+		unblockMiss()
 		require.NotNil(t, ent)
+		assert.False(t, used.IsZero())
 		assert.False(t, used.Before(unlockAt))
+		require.NoError(t, <-done)
 	})
 }
 

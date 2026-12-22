@@ -987,6 +987,13 @@ func TestRemoveSame_QueuedStaleWatcherDoesNotRemoveReplacement(t *testing.T) {
 		go func() { rmDone <- c.RemoveSame(context.Background(), "k", r1) }()
 		synctest.Wait()
 
+		// Prove RemoveSame actually queued behind Exclusive rather than fast-skipping.
+		require.Empty(t, rmDone)
+		c.mu.Lock()
+		qLen := len(c.locks["k"])
+		c.mu.Unlock()
+		assert.Equal(t, 2, qLen)
+
 		close(secRelease)
 		require.NoError(t, <-secDone)
 		require.NoError(t, <-rmDone)
@@ -999,61 +1006,228 @@ func TestRemoveSame_QueuedStaleWatcherDoesNotRemoveReplacement(t *testing.T) {
 	})
 }
 
-func TestSection_IfAbsentRevokesBeforeCancellingLoad(t *testing.T) {
-	for range 50 {
-		started := make(chan struct{})
-		lateVal := &testRes{id: "late"}
-		seedVal := &testRes{id: "seed"}
-		c := New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
-			close(started)
-			for ctx.Err() == nil {
-				runtime.Gosched()
-			}
-			return lateVal, nil
-		}, Options{})
+func TestSection_AggressiveBehindPassiveRevokesStuckLoad(t *testing.T) {
+	for _, mode := range []Mode{IfAbsent, Exclusive} {
+		t.Run(modeName(mode), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan context.Context, 1)
+				c := New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
+					started <- ctx
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}, Options{})
+				defer func() { require.NoError(t, c.Close(context.Background())) }()
 
-		getDone := make(chan error, 1)
-		go func() { _, err := c.Get(context.Background(), "k", struct{}{}); getDone <- err }()
-		<-started
+				getDone := make(chan resOut, 1)
+				go func() {
+					v, err := c.Get(context.Background(), "k", struct{}{})
+					getDone <- resOut{val: v, err: err}
+				}()
+				workCtx := <-started
 
-		got, ran, err := c.Section(context.Background(), "k", IfAbsent, func(context.Context) (*testRes, error) {
-			return seedVal, nil
+				idleVal := &testRes{id: "idle-seed"}
+				idleDone := make(chan secOut, 1)
+				go func() {
+					v, ran, err := c.Section(context.Background(), "k", IfIdle, func(context.Context) (*testRes, error) {
+						return idleVal, nil
+					})
+					idleDone <- secOut{val: v, ran: ran, err: err}
+				}()
+				synctest.Wait()
+				assert.NoError(t, workCtx.Err())
+
+				aggVal := &testRes{id: "agg-seed"}
+				aggDone := make(chan secOut, 1)
+				go func() {
+					v, ran, err := c.Section(context.Background(), "k", mode, func(context.Context) (*testRes, error) {
+						return aggVal, nil
+					})
+					aggDone <- secOut{val: v, ran: ran, err: err}
+				}()
+
+				io := <-idleDone
+				require.NoError(t, io.err)
+				assert.True(t, io.ran)
+				assert.Same(t, idleVal, io.val)
+				require.ErrorIs(t, workCtx.Err(), context.Canceled)
+
+				ao := <-aggDone
+				require.NoError(t, ao.err)
+				if mode == IfAbsent {
+					assert.False(t, ao.ran)
+					assert.Same(t, idleVal, ao.val)
+				} else {
+					assert.True(t, ao.ran)
+					assert.Same(t, aggVal, ao.val)
+					assert.Equal(t, int32(1), idleVal.closed.Load())
+				}
+
+				goOut := <-getDone
+				require.NoError(t, goOut.err)
+				assert.NotNil(t, goOut.val)
+			})
 		})
-		require.NoError(t, err)
-		assert.True(t, ran)
-		assert.Same(t, seedVal, got)
-		require.NoError(t, <-getDone)
-		assert.Equal(t, int32(1), lateVal.closed.Load())
-		require.NoError(t, c.Close(context.Background()))
 	}
 }
 
-func TestSection_CallerCtxTeardownPanicAfterCommit(t *testing.T) {
-	c := New[string, struct{}, *testRes](nil, Options{})
-	defer func() { require.NoError(t, c.Close(context.Background())) }()
+func TestSection_RevokeAndWorkerUnshareBeforeCancel(t *testing.T) {
+	t.Run("IfAbsent clears shared before cancelling flight", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			lateVal := &testRes{id: "late"}
+			seedVal := &testRes{id: "seed"}
+			c := New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
+				close(started)
+				<-ctx.Done()
+				return lateVal, nil
+			}, Options{})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
 
-	base, cancelBase := context.WithCancel(context.Background())
-	defer cancelBase()
-	pctx := &panickyValueCtx{Context: base}
-	built := &testRes{id: "built"}
+			getDone := make(chan resOut, 1)
+			go func() {
+				v, err := c.Get(context.Background(), "k", struct{}{})
+				getDone <- resOut{val: v, err: err}
+			}()
+			<-started
 
-	assert.PanicsWithValue(t, "custom ctx Value boom", func() {
-		_, _, _ = c.Section(pctx, "k", Exclusive, func(context.Context) (*testRes, error) {
-			pctx.armed.Store(true)
-			return built, nil
+			var (
+				cancelCalled   atomic.Bool
+				sharedAtCancel atomic.Bool
+			)
+			c.mu.Lock()
+			head := c.locks.front("k")
+			origCancel := head.shared.cancel
+			head.shared.cancel = func() {
+				// Locking c.mu here also confirms cancel runs outside c.mu; sticky latch
+				// ensures a later cancelWork() call in finishLoad cannot erase an earlier violation.
+				c.mu.Lock()
+				if head.shared != nil {
+					sharedAtCancel.Store(true)
+				}
+				c.mu.Unlock()
+				cancelCalled.Store(true)
+				origCancel()
+			}
+			c.mu.Unlock()
+
+			got, ran, err := c.Section(context.Background(), "k", IfAbsent, func(context.Context) (*testRes, error) {
+				return seedVal, nil
+			})
+			require.NoError(t, err)
+			assert.True(t, ran)
+			assert.Same(t, seedVal, got)
+			assert.True(t, cancelCalled.Load())
+			assert.False(t, sharedAtCancel.Load())
+
+			goOut := <-getDone
+			require.NoError(t, goOut.err)
+			assert.Same(t, seedVal, goOut.val)
+			assert.Equal(t, int32(1), lateVal.closed.Load())
 		})
 	})
 
-	// Deferred ctx teardown panicked only after commit, so built is published and key is free.
-	got, st := c.Peek("k", false)
-	assert.Equal(t, Hit, st)
-	assert.Same(t, built, got)
-	assert.Equal(t, int32(0), built.closed.Load())
+	t.Run("finishLoad clears shared before self-cancelling workCtx", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			release := make(chan struct{})
+			res := &testRes{id: "ok"}
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				close(started)
+				<-release
+				return res, nil
+			}, Options{})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
 
-	_, ran, err := c.Section(context.Background(), "k", Exclusive, nil)
-	require.NoError(t, err)
-	assert.False(t, ran)
-	assert.Equal(t, int32(1), built.closed.Load())
+			getDone := make(chan resOut, 1)
+			go func() {
+				v, err := c.Get(context.Background(), "k", struct{}{})
+				getDone <- resOut{val: v, err: err}
+			}()
+			<-started
+
+			var (
+				cancelCalled   atomic.Bool
+				sharedAtCancel atomic.Bool
+			)
+			c.mu.Lock()
+			head := c.locks.front("k")
+			origCancel := head.shared.cancel
+			head.shared.cancel = func() {
+				c.mu.Lock()
+				if head.shared != nil {
+					sharedAtCancel.Store(true)
+				}
+				c.mu.Unlock()
+				cancelCalled.Store(true)
+				origCancel()
+			}
+			c.mu.Unlock()
+
+			close(release)
+			goOut := <-getDone
+			require.NoError(t, goOut.err)
+			assert.Same(t, res, goOut.val)
+			assert.True(t, cancelCalled.Load())
+			assert.False(t, sharedAtCancel.Load())
+		})
+	})
+}
+
+func TestSection_CallerCtxTeardownPanicAfterCommit(t *testing.T) {
+	t.Run("deferred teardown panic runs after commit", func(t *testing.T) {
+		c := New[string, struct{}, *testRes](nil, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		base, cancelBase := context.WithCancel(context.Background())
+		defer cancelBase()
+		pctx := &panickyValueCtx{Context: base}
+		built := &testRes{id: "built"}
+
+		assert.PanicsWithValue(t, "custom ctx Value boom", func() {
+			_, _, _ = c.Section(pctx, "k", Exclusive, func(context.Context) (*testRes, error) {
+				pctx.armed.Store(true)
+				return built, nil
+			})
+		})
+
+		// Deferred ctx teardown panicked only after commit, so built is published and key is free.
+		got, st := c.Peek("k", false)
+		assert.Equal(t, Hit, st)
+		assert.Same(t, built, got)
+		assert.Equal(t, int32(0), built.closed.Load())
+
+		_, ran, err := c.Section(context.Background(), "k", Exclusive, nil)
+		require.NoError(t, err)
+		assert.False(t, ran)
+		assert.Equal(t, int32(1), built.closed.Load())
+	})
+
+	t.Run("shutdown AfterFunc recovers panicking caller ctx Value", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := New[string, struct{}, *testRes](nil, Options{})
+			base, cancelBase := context.WithCancel(context.Background())
+			defer cancelBase()
+			pctx := &panickyValueCtx{Context: base}
+
+			entered := make(chan struct{})
+			secDone := make(chan error, 1)
+			go func() {
+				_, _, err := c.Section(pctx, "k", Exclusive, func(work context.Context) (*testRes, error) {
+					pctx.armed.Store(true)
+					close(entered)
+					<-work.Done()
+					return nil, work.Err()
+				})
+				secDone <- err
+			}()
+			<-entered
+
+			// Close cancels c.root -> AfterFunc invokes cancel() -> removeChild panics in pctx.Value;
+			// recovery inside AfterFunc prevents crashing the process and cancels work cleanly.
+			require.NoError(t, c.Close(context.Background()))
+			require.ErrorIs(t, <-secDone, context.Canceled)
+		})
+	})
 }
 
 func TestSection_SealDuringFnDisposesBuiltValue(t *testing.T) {
@@ -1127,4 +1301,15 @@ func TestSection_SealDuringFnDisposesBuiltValue(t *testing.T) {
 			assert.Equal(t, int32(1), built.closed.Load())
 		})
 	})
+}
+
+func modeName(m Mode) string {
+	switch m {
+	case IfAbsent:
+		return "IfAbsent"
+	case Exclusive:
+		return "Exclusive"
+	default:
+		return "other"
+	}
 }

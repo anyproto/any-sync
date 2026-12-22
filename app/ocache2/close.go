@@ -14,15 +14,17 @@ const (
 )
 
 // Close seals the cache once and waits until active key holders (loads,
-// sections, and removals), the GC ticker, and detached entry closes finish, or
-// until ctx expires. Passive Get waiters and Pick wake immediately on seal with
-// ErrClosed and are not awaited. If ctx has no deadline, a 10-second fallback
-// bounds the wait. ErrIncomplete describes only this call's wait and never
-// enters the stored error aggregate; cleanup continues in the background. A
-// cached value whose Close drains a nested child Cache should re-call
-// child.Close until !errors.Is(err, ErrIncomplete) so the parent waits for full
-// child drain before releasing shared dependencies. Calling runtime.Goexit
-// inside a value's Close or TryClose method is unsupported.
+// sections, and removals), the GC ticker, in-flight background disposal log
+// writes, and detached entry closes finish, or until ctx expires. Passive Get
+// waiters and Pick wake immediately on seal with ErrClosed and are not awaited.
+// If ctx has no deadline, a 10-second fallback bounds the wait. ErrIncomplete
+// describes only this call's wait and never enters the stored error aggregate;
+// stored value close errors are wrapped so they never match ErrIncomplete
+// (inspect them with errors.Is and errors.As rather than == or errors.Unwrap).
+// Cleanup continues in the background. A cached value whose Close drains a
+// nested child Cache should re-call child.Close until !errors.Is(err, ErrIncomplete)
+// so the parent waits for full child drain before releasing shared dependencies.
+// Calling runtime.Goexit inside a value's Close or TryClose method is unsupported.
 func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 	ctx = normalizeCtx(ctx)
 	var timerC <-chan time.Time
@@ -48,7 +50,7 @@ func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 		c.ready = nil
 		close(c.stop)
 		c.work.Add(len(batch))
-		immediateDrain = len(batch) == 0 && len(c.locks) == 0 && !c.hasTicker
+		immediateDrain = len(batch) == 0 && len(c.locks) == 0 && c.pendingLogs == 0 && !c.hasTicker
 	}
 	c.mu.Unlock()
 
@@ -169,9 +171,8 @@ func (c *Cache[K, A, V]) dispatchDetachedCloses(batch map[K]*entry[V]) {
 func (c *Cache[K, A, V]) closeDetachedValue(v V) {
 	defer c.work.Done()
 	if err := closeValue(v); err != nil {
-		err = scrubIncomplete(err)
 		c.mu.Lock()
-		c.closeErrors = append(c.closeErrors, err)
+		c.closeErrors = append(c.closeErrors, &cleanupErr{err: err})
 		c.mu.Unlock()
 	}
 }

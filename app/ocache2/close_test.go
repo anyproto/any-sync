@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestClose_CombinedActiveWorkAndDrain(t *testing.T) {
@@ -766,6 +769,7 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 			err = parent.Close(outerCtx)
 			require.Error(t, err)
 			assert.NotErrorIs(t, err, ErrIncomplete)
+			assert.NotErrorIs(t, err, ErrClosed)
 			require.ErrorIs(t, err, errReal)
 			assert.Contains(t, err.Error(), "wrapped child:")
 
@@ -778,7 +782,7 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 			assert.NotErrorIs(t, err2, ErrIncomplete)
 			require.ErrorIs(t, err2, errReal)
 
-			// Sealed holder disposal via releaseTicketWithErr also scrubs ErrIncomplete.
+			// Sealed holder disposal via releaseTicketWithErr also isolates ErrIncomplete.
 			entered := make(chan struct{})
 			release := make(chan struct{})
 			c2 := New[string, struct{}, *testRes](nil, Options{})
@@ -800,59 +804,77 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 			c2Err := <-closeDone
 			require.Error(t, c2Err)
 			assert.NotErrorIs(t, c2Err, ErrIncomplete)
+			assert.NotErrorIs(t, c2Err, ErrClosed)
+
+			// Sealed late load disposal via releaseLateLoadTicket also isolates ErrIncomplete
+			// and does not emit an open-cache Warn log.
+			logCore, logs := observer.New(zap.DebugLevel)
+			loadStarted := make(chan struct{})
+			loadRelease := make(chan struct{})
+			c3 := New(func(context.Context, string, struct{}) (*testRes, error) {
+				close(loadStarted)
+				<-loadRelease
+				return &testRes{
+					id:      "sealed-late",
+					closeFn: func() error { return errors.Join(ErrIncomplete, errReal) },
+				}, nil
+			}, Options{Logger: zap.New(logCore)})
+			getErr := make(chan error, 1)
+			go func() { _, gErr := c3.Get(context.Background(), "k", struct{}{}); getErr <- gErr }()
+			<-loadStarted
+
+			c3CloseDone := make(chan error, 1)
+			go func() { c3CloseDone <- c3.Close(context.Background()) }()
+			synctest.Wait()
+			require.ErrorIs(t, <-getErr, ErrClosed)
+
+			close(loadRelease)
+			c3Err := <-c3CloseDone
+			require.Error(t, c3Err)
+			assert.NotErrorIs(t, c3Err, ErrIncomplete)
+			assert.NotErrorIs(t, c3Err, ErrClosed)
+			require.ErrorIs(t, c3Err, errReal)
+			assert.Empty(t, logs.All())
 		})
 	})
 
-	t.Run("scrubIncomplete runs outside lock and handles complex, empty, cyclic, and panicking errors", func(t *testing.T) {
+	t.Run("cleanupErr isolates ErrIncomplete lazily without calling user error methods during Close", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			errReal := &customTypedErr{code: 42}
-			var c *Cache[string, struct{}, *testRes]
-			c = New[string, struct{}, *testRes](nil, Options{})
-
-			// Custom error calling back into cache methods during detached Close must not deadlock.
-			reentrantErr := &callbackErr{
+			pathErr := &fs.PathError{
+				Op:   "close",
+				Path: "space.db",
+				Err:  errors.Join(ErrIncomplete, errReal),
+			}
+			var isCalls, errCalls atomic.Int32
+			statefulIncomplete := &callbackErr{
 				onIs: func(target error) bool {
-					_ = c.Len()
-					_, _ = c.Peek("reentrant", false)
-					return target == ErrIncomplete
+					return isCalls.Add(1) > 1 && target == ErrIncomplete
 				},
 				onError: func() string {
-					_ = c.Len()
-					return "reentrant incomplete"
+					errCalls.Add(1)
+					return "stateful incomplete"
 				},
 			}
-			// Empty/all-nil multi-unwrap matching ErrIncomplete must remain non-nil.
-			emptyMulti := &callbackErr{
-				onIs:     func(target error) bool { return target == ErrIncomplete },
-				onError:  func() string { return "empty multi incomplete" },
-				onUnwrap: func() []error { return []error{nil} },
+			panickyIs := &callbackErr{
+				onIs:    func(error) bool { panic("error Is boom") },
+				onError: func() string { return "panicky is" },
 			}
-			// Panicking error method must be recovered as ErrCallbackPanic without leaking lock/work.
-			panickyErr := &callbackErr{
-				onIs: func(error) bool { panic("error Is boom") },
-			}
-			// Single-wrap and multi-%w preserve outer message and sibling errors.
-			singleWrap := fmt.Errorf("outer single: %w", errors.Join(ErrIncomplete, errReal))
-			multiWrap := fmt.Errorf("outer multi: %w / %w", ErrIncomplete, errReal)
-
-			// Cyclic single-unwrap and branching cyclic multi-unwrap must terminate cleanly.
-			cyc1 := &singleCyclicErr{msg: "single cycle"}
-			cyc1.next = cyc1
-			var cyc2 *callbackErr
-			cyc2 = &callbackErr{
+			var cyc *callbackErr
+			cyc = &callbackErr{
 				onIs:     func(target error) bool { return target == ErrIncomplete },
-				onError:  func() string { return "branching cycle" },
-				onUnwrap: func() []error { return []error{cyc2, cyc2} },
+				onError:  func() string { errCalls.Add(1); return "branching cycle" },
+				onUnwrap: func() []error { return []error{cyc, cyc} },
 			}
 
+			c := New[string, struct{}, *testRes](nil, Options{})
 			for k, errVal := range map[string]error{
-				"reentrant": reentrantErr,
-				"empty":     emptyMulti,
-				"panicky":   panickyErr,
-				"single":    singleWrap,
-				"multi":     multiWrap,
-				"cyc1":      cyc1,
-				"cyc2":      cyc2,
+				"path":     pathErr,
+				"stateful": statefulIncomplete,
+				"panicky":  panickyIs,
+				"cycle":    cyc,
+				"single":   fmt.Errorf("outer single: %w", errors.Join(ErrIncomplete, errReal)),
+				"multi":    fmt.Errorf("outer multi: %w / %w", ErrIncomplete, errReal),
 			} {
 				v := &testRes{id: k, closeFn: func() error { return errVal }}
 				_, _, err := c.Section(context.Background(), k, TryIfIdle, func(context.Context) (*testRes, error) {
@@ -861,9 +883,10 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			// Also verify reentrant/panicking error inside sealed releaseTicketWithErr path.
+			// Sealed holder disposal via releaseTicketWithErr also wraps lazily.
 			entered := make(chan struct{})
 			release := make(chan struct{})
+			var heldCalls atomic.Int32
 			secErr := make(chan error, 1)
 			go func() {
 				_, _, sErr := c.Section(context.Background(), "held", Exclusive, func(context.Context) (*testRes, error) {
@@ -874,10 +897,13 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 						closeFn: func() error {
 							return &callbackErr{
 								onIs: func(target error) bool {
-									_ = c.Len()
+									heldCalls.Add(1)
 									return target == ErrIncomplete
 								},
-								onError: func() string { return "held reentrant" },
+								onError: func() string {
+									heldCalls.Add(1)
+									return "held incomplete"
+								},
 							}
 						},
 					}, nil
@@ -894,33 +920,39 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 
 			gotErr := <-closeDone
 			require.Error(t, gotErr)
-			assert.NotErrorIs(t, gotErr, ErrIncomplete)
-			require.ErrorIs(t, gotErr, ErrCallbackPanic)
-			var typed *customTypedErr
-			require.ErrorAs(t, gotErr, &typed)
-			assert.Equal(t, 42, typed.code)
-			assert.Contains(t, gotErr.Error(), "reentrant incomplete")
-			assert.Contains(t, gotErr.Error(), "empty multi incomplete")
-			assert.Contains(t, gotErr.Error(), "outer single:")
-			assert.Contains(t, gotErr.Error(), "outer multi:")
-			assert.Contains(t, gotErr.Error(), "branching cycle")
-			assert.Contains(t, gotErr.Error(), "held reentrant")
+			// No user error methods ran during shutdown cleanup.
+			assert.Equal(t, int32(0), isCalls.Load())
+			assert.Equal(t, int32(0), errCalls.Load())
+			assert.Equal(t, int32(0), heldCalls.Load())
 
-			// Directly verify singleWrap and multiWrap each preserve both message and errReal.
-			sw := scrubIncomplete(singleWrap)
-			assert.NotErrorIs(t, sw, ErrIncomplete)
-			require.ErrorIs(t, sw, errReal)
-			assert.Contains(t, sw.Error(), "outer single:")
+			// ErrIncomplete short-circuits before calling stateful/panicky/cyclic Is.
+			for range 3 {
+				assert.NotErrorIs(t, gotErr, ErrIncomplete)
+			}
+			assert.Equal(t, int32(0), isCalls.Load())
+			assert.Equal(t, int32(0), heldCalls.Load())
 
-			mw := scrubIncomplete(multiWrap)
-			assert.NotErrorIs(t, mw, ErrIncomplete)
-			require.ErrorIs(t, mw, errReal)
-			assert.Contains(t, mw.Error(), "outer multi:")
+			// Direct wrapper checks for Is, As, and Error preservation.
+			wPath := &cleanupErr{err: pathErr}
+			assert.NotErrorIs(t, wPath, ErrIncomplete)
+			assert.NotErrorIs(t, wPath, ErrClosed)
+			require.ErrorIs(t, wPath, errReal)
+			var gotPath *fs.PathError
+			require.ErrorAs(t, wPath, &gotPath)
+			assert.Equal(t, "space.db", gotPath.Path)
+			var gotTyped *customTypedErr
+			require.ErrorAs(t, wPath, &gotTyped)
+			assert.Equal(t, 42, gotTyped.code)
 
-			em := scrubIncomplete(emptyMulti)
-			require.Error(t, em)
-			assert.NotErrorIs(t, em, ErrIncomplete)
-			assert.Equal(t, "empty multi incomplete", em.Error())
+			wSingle := &cleanupErr{err: fmt.Errorf("outer single: %w", errors.Join(ErrIncomplete, errReal))}
+			assert.NotErrorIs(t, wSingle, ErrIncomplete)
+			require.ErrorIs(t, wSingle, errReal)
+			assert.Contains(t, wSingle.Error(), "outer single:")
+
+			wMulti := &cleanupErr{err: fmt.Errorf("outer multi: %w / %w", ErrIncomplete, errReal)}
+			assert.NotErrorIs(t, wMulti, ErrIncomplete)
+			require.ErrorIs(t, wMulti, errReal)
+			assert.Contains(t, wMulti.Error(), "outer multi:")
 		})
 	})
 }

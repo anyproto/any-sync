@@ -1,15 +1,21 @@
 // Package ocache2 provides a concurrent closable cache built on per-key FIFO ticket locks.
 //
 // Keys K must be reflexive (k == k for every key; floating-point NaN keys are invalid).
+// Returned values are not pinned (no cache leases): Exclusive sections, RemoveSame,
+// TryRemove, idle GC, or Close may close a value while another goroutine still holds a
+// reference to it.
 // Loaders and section callbacks that return a non-nil error retain ownership of any
 // value returned alongside that error; the cache neither publishes nor closes it.
-// Recursion detection (ErrReentrant) covers direct or chained calls that forward the
-// callback's context.Context; waits through unforwarded contexts are not detected.
+// Recursion detection (ErrReentrant) covers direct recursion on a held key that forwards
+// the callback's context.Context (including nested Section calls derived from that
+// context). Fresh Get loads run under the cache's root context and do not inherit the
+// caller's recursion tag; cross-key loader cycles are not detected and are forbidden.
 package ocache2
 
 import (
 	"context"
 	"errors"
+	"reflect"
 	"sync"
 	"time"
 
@@ -80,7 +86,7 @@ const (
 // Idle GC starts only when both TTL and GCPeriod are positive; Options.TTL is passed
 // unchanged to TryCloser.TryClose. CloseWorkers bounds initial concurrent closes during
 // Close (values <= 0 default to 128), growing by one worker every 50ms while queued closes
-// stall. Logger logs background GC and open-cache revoked-load close failures at Warn;
+// stall. Logger logs open-cache background GC and revoked-load close failures at Warn;
 // a nil Logger defaults to logger.NewNamed("ocache2").Logger.
 type Options struct {
 	Metrics      *PrometheusCollectors
@@ -151,6 +157,7 @@ type Cache[K comparable, A any, V any] struct {
 	ttl          time.Duration
 	gcPeriod     time.Duration
 	closeWorkers int
+	pendingLogs  int
 	work         sync.WaitGroup
 	mu           sync.Mutex
 	hasMetrics   bool
@@ -501,23 +508,39 @@ func (c *Cache[K, A, V]) finishLoad(job loadJob[K, A, V], out loadOutcome[V]) {
 		cancelWork()
 		return
 	}
-	// Late or sealed success: keep the head ticket while closing out.val outside mu.
+	// Late or sealed success: keep the head ticket while closing out.val outside mu,
+	// then release the key before formatting or logging any close error.
 	c.mu.Unlock()
 	cancelWork()
 
-	var closeErr error
+	var (
+		closeErr   error
+		ticketLeft bool
+		workDone   bool
+	)
 	defer func() {
-		c.releaseTicketWithErr(job.key, job.ticket, closeErr)
-	}()
-	closeErr = closeValue(out.val)
-	if closeErr != nil {
-		c.mu.Lock()
-		open := c.ready != nil
-		c.mu.Unlock()
-		if open {
-			c.warnClose("revoked load close error", job.key, closeErr)
+		if !ticketLeft {
+			if closeErr == nil {
+				closeErr = newPanicError(ErrCallbackPanic, nil)
+			}
+			c.releaseTicketWithErr(job.key, job.ticket, closeErr)
+			return
 		}
+		if !workDone {
+			c.finishPendingLog()
+		}
+	}()
+
+	closeErr = closeValue(out.val)
+	if !c.releaseLateLoadTicket(job.key, job.ticket, closeErr) {
+		ticketLeft = true
+		workDone = true
+		return
 	}
+	ticketLeft = true
+	c.warnClose("revoked load close error", job.key, closeErr)
+	workDone = true
+	c.finishPendingLog()
 }
 
 func (c *Cache[K, A, V]) releaseTicket(key K, t *ticket[flight[V]]) {
@@ -527,34 +550,40 @@ func (c *Cache[K, A, V]) releaseTicket(key K, t *ticket[flight[V]]) {
 	c.mu.Unlock()
 }
 
-func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], closeErr error) {
+func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], closeErr error) (open bool) {
 	c.mu.Lock()
-	if c.ready != nil || closeErr == nil {
-		c.locks.leave(key, t)
-		c.work.Done()
-		c.mu.Unlock()
-		return
+	open = c.ready != nil
+	if !open && closeErr != nil {
+		c.closeErrors = append(c.closeErrors, &cleanupErr{err: closeErr})
 	}
+	c.locks.leave(key, t)
+	c.work.Done()
 	c.mu.Unlock()
+	return open
+}
 
-	var (
-		scrubbed error
-		done     bool
-	)
-	defer func() {
-		c.mu.Lock()
-		if !done {
-			c.closeErrors = append(c.closeErrors, newPanicError(ErrCallbackPanic, nil))
-		} else if scrubbed != nil {
-			c.closeErrors = append(c.closeErrors, scrubbed)
-		}
-		c.locks.leave(key, t)
-		c.work.Done()
+func (c *Cache[K, A, V]) releaseLateLoadTicket(key K, t *ticket[flight[V]], closeErr error) (needLog bool) {
+	c.mu.Lock()
+	open := c.ready != nil
+	if !open && closeErr != nil {
+		c.closeErrors = append(c.closeErrors, &cleanupErr{err: closeErr})
+	}
+	c.locks.leave(key, t)
+	if open && closeErr != nil {
+		c.pendingLogs++
 		c.mu.Unlock()
-	}()
+		return true
+	}
+	c.work.Done()
+	c.mu.Unlock()
+	return false
+}
 
-	scrubbed = scrubIncomplete(closeErr)
-	done = true
+func (c *Cache[K, A, V]) finishPendingLog() {
+	c.mu.Lock()
+	c.pendingLogs--
+	c.work.Done()
+	c.mu.Unlock()
 }
 
 func (c *Cache[K, A, V]) closeWithTicket(
@@ -584,7 +613,7 @@ func (c *Cache[K, A, V]) warnClose(msg string, key K, err error) {
 	defer func() {
 		_ = recover()
 	}()
-	c.log.Warn(msg, zap.Any("key", key), zap.Error(err))
+	c.log.Warn(msg, keyLogField(key), zap.Error(err))
 }
 
 func (c *Cache[K, A, V]) withReentrantTicket(ctx context.Context, done chan struct{}) context.Context {
@@ -685,6 +714,20 @@ func isCanceled(done <-chan struct{}) bool {
 func reentrantTagFrom(ctx context.Context) *reentrantTag {
 	tag, _ := ctx.Value(reentrantKey{}).(*reentrantTag)
 	return tag
+}
+
+func keyLogField[K comparable](key K) zap.Field {
+	if s, ok := any(key).(string); ok {
+		return zap.String("key", s)
+	}
+	t := reflect.TypeOf(key)
+	if t == nil {
+		t = reflect.TypeFor[K]()
+	}
+	if t.Kind() == reflect.String {
+		return zap.String("key", reflect.ValueOf(key).String())
+	}
+	return zap.String("key_type", t.String())
 }
 
 func joinErrors(errs ...error) error {

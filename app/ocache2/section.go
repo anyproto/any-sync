@@ -13,9 +13,13 @@ type sectionAcquire[V any] struct {
 
 // Section owns key while fn runs on the caller's goroutine. A successful
 // non-zero result is published atomically as the key is released; a zero result
-// leaves the key empty. If fn returns a non-nil error, the caller retains
-// ownership of any returned value. Conditional modes return an existing value
-// with ran=false. A nil fn is permitted only with Exclusive and performs removal.
+// leaves the key empty. Once admitted to run fn, Section still commits a
+// non-zero successful result if ctx is cancelled while fn runs (unless the
+// cache seals). If fn returns a non-nil error, the caller retains ownership of
+// any returned value. Conditional modes return an existing value with ran=false.
+// Under Exclusive, if closing an existing resident value fails, fn is skipped
+// and Section returns (zero, false, closeErr). A nil fn is permitted only with
+// Exclusive and performs removal.
 func (c *Cache[K, A, V]) Section(
 	ctx context.Context,
 	key K,
@@ -253,7 +257,12 @@ func (c *Cache[K, A, V]) runSectionFn(
 	taggedCtx := c.withReentrantTicket(ctx, t.done)
 	fnCtx, cancel := context.WithCancel(taggedCtx)
 	defer cancel()
-	stop := context.AfterFunc(c.root, cancel)
+	stop := context.AfterFunc(c.root, func() {
+		defer func() {
+			_ = recover()
+		}()
+		cancel()
+	})
 	defer stop()
 
 	// Callback admission linearization point under mu.
