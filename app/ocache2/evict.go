@@ -88,7 +88,7 @@ func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) (out
 		c.mu.Unlock()
 
 		if _, open, err := c.finishClaim(item.key, e, t, true); open && err != nil {
-			c.warnClose("gc close error", item.key, err)
+			go c.warnClose("gc close error", item.key, err)
 		}
 	}
 	clear(cand)

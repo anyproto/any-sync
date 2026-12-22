@@ -1171,7 +1171,7 @@ func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
 		})
 	})
 
-	t.Run("blocking sink frees key immediately while Close waits for warnClose, and hostile logger does not crash", func(t *testing.T) {
+	t.Run("blocking sink frees key immediately and Close does not wait for warnClose, and hostile logger does not crash", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			logEntered := make(chan struct{})
 			logRelease := make(chan struct{})
@@ -1216,20 +1216,18 @@ func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
 			assert.Same(t, freshVal, got)
 			assert.False(t, logDone.Load())
 
-			// Empty ready so immediateDrain depends solely on c.pendingLogs == 0.
-			_, ran, err := c.Section(context.Background(), "k", Exclusive, nil)
-			require.NoError(t, err)
-			assert.False(t, ran)
-			require.Equal(t, 0, c.Len())
+			// Keep freshVal in ready so Close runs runShutdownCoordinator and c.work.Wait()
+			// rather than immediateDrain, proving c.work.Done() ran before warnClose.
+			require.Equal(t, 1, c.Len())
 
 			shortCtx, shortCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 			defer shortCancel()
-			// Close waits for the in-flight warnClose before marking drained.
-			require.ErrorIs(t, c.Close(shortCtx), ErrIncomplete)
+			require.NoError(t, c.Close(shortCtx))
+			assert.Equal(t, int32(1), freshVal.closed.Load())
 			assert.False(t, logDone.Load())
 
 			close(logRelease)
-			require.NoError(t, c.Close(context.Background()))
+			synctest.Wait()
 			assert.True(t, logDone.Load())
 
 			// Zero-value &zap.Logger{} (nil core) and panicking zap.Core are safely handled.
@@ -1256,6 +1254,81 @@ func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestGet_RevokedLateValueCloseOwnsKey(t *testing.T) {
+	for _, sealMid := range []bool{false, true} {
+		name := "open"
+		if sealMid {
+			name = "seal during close"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				core, logs := observer.New(zap.DebugLevel)
+				closeEntered := make(chan struct{})
+				closeRelease := make(chan struct{})
+				errLate := errors.New("late close fail")
+				lateVal := &testRes{
+					id: "late",
+					closeFn: func() error {
+						close(closeEntered)
+						<-closeRelease
+						return errLate
+					},
+				}
+				freshVal := &testRes{id: "fresh"}
+				started := make(chan struct{})
+				release := make(chan struct{})
+				var loadCalls atomic.Int32
+				c := New(func(context.Context, string, struct{}) (*testRes, error) {
+					if loadCalls.Add(1) == 1 {
+						close(started)
+						<-release
+						return lateVal, nil
+					}
+					return freshVal, nil
+				}, Options{Logger: zap.New(core)})
+
+				ctx1, cancel1 := context.WithCancel(context.Background())
+				g1 := make(chan error, 1)
+				go func() { _, e := c.Get(ctx1, "k", struct{}{}); g1 <- e }()
+				<-started
+				cancel1()
+				require.ErrorIs(t, <-g1, context.Canceled)
+				close(release)
+				<-closeEntered
+
+				g2 := make(chan resOut, 1)
+				go func() { v, e := c.Get(context.Background(), "k", struct{}{}); g2 <- resOut{val: v, err: e} }()
+				synctest.Wait()
+				_, st := c.Peek("k", false)
+				assert.Equal(t, Busy, st)
+				assert.Equal(t, int32(1), loadCalls.Load())
+				assert.Empty(t, logs.All())
+
+				var closeDone chan error
+				if sealMid {
+					closeDone = make(chan error, 1)
+					go func() { closeDone <- c.Close(context.Background()) }()
+					synctest.Wait()
+				}
+				close(closeRelease)
+				if sealMid {
+					require.ErrorIs(t, (<-g2).err, ErrClosed)
+					cErr := <-closeDone
+					require.ErrorIs(t, cErr, errLate)
+					assert.Empty(t, logs.All())
+					return
+				}
+				o2 := <-g2
+				require.NoError(t, o2.err)
+				assert.Same(t, freshVal, o2.val)
+				synctest.Wait()
+				assert.Len(t, logs.All(), 1)
+				require.NoError(t, c.Close(context.Background()))
+			})
+		})
+	}
 }
 
 func TestPick_DoesNotSustainLoad(t *testing.T) {

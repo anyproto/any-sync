@@ -806,7 +806,7 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 			assert.NotErrorIs(t, c2Err, ErrIncomplete)
 			assert.NotErrorIs(t, c2Err, ErrClosed)
 
-			// Sealed late load disposal via releaseLateLoadTicket also isolates ErrIncomplete
+			// Sealed late load disposal via releaseTicketWithErr also isolates ErrIncomplete
 			// and does not emit an open-cache Warn log.
 			logCore, logs := observer.New(zap.DebugLevel)
 			loadStarted := make(chan struct{})

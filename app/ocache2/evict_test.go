@@ -366,6 +366,43 @@ func TestGC_LogsDisposalErrorsAndPanics(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("blocking GC log sink does not block Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logEntered := make(chan struct{})
+			logRelease := make(chan struct{})
+			var logDone atomic.Bool
+			core := &hookZapCore{
+				onWrite: func(zapcore.Entry, []zapcore.Field) error {
+					close(logEntered)
+					<-logRelease
+					logDone.Store(true)
+					return nil
+				},
+			}
+			c := New[string, struct{}, *testRes](nil, Options{
+				TTL:      10 * time.Second,
+				GCPeriod: 5 * time.Second,
+				Logger:   zap.New(core),
+			})
+			_, _, err := c.Section(context.Background(), "a", TryIfIdle, func(context.Context) (*testRes, error) {
+				return &testRes{id: "a", tryCloseFn: func(time.Duration) (bool, error) { return true, errors.New("gc-fail") }}, nil
+			})
+			require.NoError(t, err)
+
+			time.Sleep(10 * time.Second)
+			<-logEntered
+
+			shortCtx, shortCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+			defer shortCancel()
+			require.NoError(t, c.Close(shortCtx))
+			assert.False(t, logDone.Load())
+
+			close(logRelease)
+			synctest.Wait()
+			assert.True(t, logDone.Load())
+		})
+	})
 }
 
 func TestPanicNil_CallbacksAndLoader(t *testing.T) {

@@ -12,8 +12,9 @@ import (
 // TryCloser is an optional interface implemented by cached values that can
 // veto idle or try-based eviction. Returning closed=true consumes the value
 // even when err != nil; returning closed=false leaves the value usable even
-// when err != nil. Calling runtime.Goexit inside TryClose or Close is
-// unsupported.
+// when err != nil. Forced disposal invokes only io.Closer (Close() error).
+// Value TryClose and Close methods must not wait on their own key, and calling
+// runtime.Goexit inside them is unsupported.
 type TryCloser interface {
 	TryClose(ttl time.Duration) (closed bool, err error)
 }

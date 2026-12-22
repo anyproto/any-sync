@@ -3,7 +3,8 @@
 // Keys K must be reflexive (k == k for every key; floating-point NaN keys are invalid).
 // Returned values are not pinned (no cache leases): Exclusive sections, RemoveSame,
 // TryRemove, idle GC, or Close may close a value while another goroutine still holds a
-// reference to it.
+// reference to it. Forced disposal invokes only io.Closer (Close() error); a value's
+// Close or TryClose method must not wait on its own key.
 // Loaders and section callbacks that return a non-nil error retain ownership of any
 // value returned alongside that error; the cache neither publishes nor closes it.
 // Recursion detection (ErrReentrant) covers direct recursion on a held key that forwards
@@ -157,7 +158,6 @@ type Cache[K comparable, A any, V any] struct {
 	ttl          time.Duration
 	gcPeriod     time.Duration
 	closeWorkers int
-	pendingLogs  int
 	work         sync.WaitGroup
 	mu           sync.Mutex
 	hasMetrics   bool
@@ -513,34 +513,17 @@ func (c *Cache[K, A, V]) finishLoad(job loadJob[K, A, V], out loadOutcome[V]) {
 	c.mu.Unlock()
 	cancelWork()
 
-	var (
-		closeErr   error
-		ticketLeft bool
-		workDone   bool
-	)
+	released := false
 	defer func() {
-		if !ticketLeft {
-			if closeErr == nil {
-				closeErr = newPanicError(ErrCallbackPanic, nil)
-			}
-			c.releaseTicketWithErr(job.key, job.ticket, closeErr)
-			return
-		}
-		if !workDone {
-			c.finishPendingLog()
+		if !released {
+			c.releaseTicketWithErr(job.key, job.ticket, newPanicError(ErrCallbackPanic, nil))
 		}
 	}()
-
-	closeErr = closeValue(out.val)
-	if !c.releaseLateLoadTicket(job.key, job.ticket, closeErr) {
-		ticketLeft = true
-		workDone = true
-		return
+	closeErr := closeValue(out.val)
+	released = true
+	if c.releaseTicketWithErr(job.key, job.ticket, closeErr) && closeErr != nil {
+		c.warnClose("revoked load close error", job.key, closeErr)
 	}
-	ticketLeft = true
-	c.warnClose("revoked load close error", job.key, closeErr)
-	workDone = true
-	c.finishPendingLog()
 }
 
 func (c *Cache[K, A, V]) releaseTicket(key K, t *ticket[flight[V]]) {
@@ -560,30 +543,6 @@ func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], close
 	c.work.Done()
 	c.mu.Unlock()
 	return open
-}
-
-func (c *Cache[K, A, V]) releaseLateLoadTicket(key K, t *ticket[flight[V]], closeErr error) (needLog bool) {
-	c.mu.Lock()
-	open := c.ready != nil
-	if !open && closeErr != nil {
-		c.closeErrors = append(c.closeErrors, &cleanupErr{err: closeErr})
-	}
-	c.locks.leave(key, t)
-	if open && closeErr != nil {
-		c.pendingLogs++
-		c.mu.Unlock()
-		return true
-	}
-	c.work.Done()
-	c.mu.Unlock()
-	return false
-}
-
-func (c *Cache[K, A, V]) finishPendingLog() {
-	c.mu.Lock()
-	c.pendingLogs--
-	c.work.Done()
-	c.mu.Unlock()
 }
 
 func (c *Cache[K, A, V]) closeWithTicket(

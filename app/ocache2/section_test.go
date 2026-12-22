@@ -1165,6 +1165,7 @@ func TestSection_RevokeAndWorkerUnshareBeforeCancel(t *testing.T) {
 
 			close(release)
 			goOut := <-getDone
+			synctest.Wait()
 			require.NoError(t, goOut.err)
 			assert.Same(t, res, goOut.val)
 			assert.True(t, cancelCalled.Load())
