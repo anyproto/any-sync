@@ -329,6 +329,7 @@ func TestGC_LogsDisposalErrorsAndPanics(t *testing.T) {
 
 			close(release)
 			require.ErrorIs(t, <-closeDone, errGC)
+			synctest.Wait()
 			assert.Empty(t, logs.All())
 		})
 	})

@@ -57,28 +57,36 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 
 		g1 := make(chan error, 1)
 		g2 := make(chan error, 1)
+		p1 := make(chan resOut, 1)
 		go func() { _, e := c1.Get(context.Background(), "k", struct{}{}); g1 <- e }()
 		<-started
 		assert.Equal(t, 0.0, gaugeVal(cols.Size))
 		go func() { _, e := c1.Get(context.Background(), "k", struct{}{}); g2 <- e }()
+		go func() {
+			v, e := c1.Pick(context.Background(), "k")
+			p1 <- resOut{val: v, err: e}
+		}()
 		synctest.Wait()
 		close(release)
 		require.NoError(t, <-g1)
 		require.NoError(t, <-g2)
+		po := <-p1
+		require.NoError(t, po.err)
+		assert.Same(t, r1, po.val)
 
 		assert.Equal(t, 1.0, counterVal(cols.Miss))
-		assert.Equal(t, 1.0, counterVal(cols.Hit))
+		assert.Equal(t, 2.0, counterVal(cols.Hit))
 		assert.Equal(t, 1.0, gaugeVal(cols.Size))
 
 		_, err := c1.Get(context.Background(), "k", struct{}{})
 		require.NoError(t, err)
-		assert.Equal(t, 2.0, counterVal(cols.Hit))
+		assert.Equal(t, 3.0, counterVal(cols.Hit))
 		_, err = c1.Pick(context.Background(), "k")
 		require.NoError(t, err)
-		assert.Equal(t, 3.0, counterVal(cols.Hit))
+		assert.Equal(t, 4.0, counterVal(cols.Hit))
 		_, st := c1.Peek("k", false)
 		assert.Equal(t, Hit, st)
-		assert.Equal(t, 3.0, counterVal(cols.Hit))
+		assert.Equal(t, 4.0, counterVal(cols.Hit))
 
 		// Vetoed TryRemove does not increment GC.
 		removed, err := c1.TryRemove("k")
@@ -121,7 +129,11 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 		require.ErrorIs(t, err, ErrMissing)
 		_, err = c2.Get(context.Background(), "y", struct{}{})
 		require.ErrorIs(t, err, ErrMissing)
-		assert.Equal(t, 3.0, counterVal(cols.Miss))
+		_, err = c2.Get(context.Background(), "w", struct{}{})
+		require.ErrorIs(t, err, ErrMissing)
+		_, err = c2.Get(context.Background(), "v", struct{}{})
+		require.ErrorIs(t, err, ErrMissing)
+		assert.Equal(t, 5.0, counterVal(cols.Miss))
 
 		mfs, err := reg.Gather()
 		require.NoError(t, err)
@@ -137,8 +149,8 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 			}
 		}
 		assert.Equal(t, map[string]float64{
-			"net_pool_cache_hit":  3.0,
-			"net_pool_cache_miss": 3.0,
+			"net_pool_cache_hit":  4.0,
+			"net_pool_cache_miss": 5.0,
 			"net_pool_cache_gc":   1.0,
 			"net_pool_cache_size": 0.0,
 		}, values)

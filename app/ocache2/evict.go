@@ -26,6 +26,7 @@ func (c *Cache[K, A, V]) TryRemove(key K) (removed bool, err error) {
 		return false, ErrMissing
 	}
 	t := c.locks.try(key)
+	t.claiming = ent
 	delete(c.ready, key)
 	c.work.Add(1)
 	c.mu.Unlock()
@@ -83,6 +84,7 @@ func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) (out
 			continue
 		}
 		t := c.locks.try(item.key)
+		t.claiming = e
 		delete(c.ready, item.key)
 		c.work.Add(1)
 		c.mu.Unlock()
@@ -98,7 +100,7 @@ func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) (out
 func (c *Cache[K, A, V]) finishClaim(
 	key K,
 	ent *entry[V],
-	t *ticket[flight[V]],
+	t *keyTicket[V],
 	isGC bool,
 ) (removed, open bool, err error) {
 	var (

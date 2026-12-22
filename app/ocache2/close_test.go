@@ -343,7 +343,7 @@ func TestClose_AdaptivePoolGrowthBeyondBase(t *testing.T) {
 	})
 }
 
-func TestClose_FallbackTimeoutCompletedDrainWinsAndConcurrentCallers(t *testing.T) {
+func TestClose_NoDeadlineWaitCompletedDrainWinsAndConcurrentCallers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		release := make(chan struct{})
 		stuck := &testRes{
@@ -379,21 +379,25 @@ func TestClose_FallbackTimeoutCompletedDrainWinsAndConcurrentCallers(t *testing.
 		go func() { longErrCh <- c.Close(longCtx) }()
 
 		start := time.Now()
-		fallbackErrCh := make(chan error, 1)
-		go func() { fallbackErrCh <- c.Close(context.Background()) }()
+		noDeadlineErrCh := make(chan error, 1)
+		go func() { noDeadlineErrCh <- c.Close(context.Background()) }()
 
 		err = c.Close(shortCtx)
 		require.ErrorIs(t, err, ErrIncomplete)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 20*time.Millisecond, time.Since(start))
 
-		// Context with no deadline uses the 10-second fallback timer.
-		fbErr := <-fallbackErrCh
-		elapsed := time.Since(start)
-		require.ErrorIs(t, fbErr, ErrIncomplete)
-		require.ErrorIs(t, fbErr, context.DeadlineExceeded)
-		assert.Equal(t, 10*time.Second, elapsed)
+		// Context with no deadline waits past 10 seconds until drain completes.
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		require.Empty(t, noDeadlineErrCh, "Close without deadline must wait until drained")
 
 		close(release)
+		noDeadlineErr := <-noDeadlineErrCh
+		assert.NotErrorIs(t, noDeadlineErr, ErrIncomplete)
+		require.ErrorIs(t, noDeadlineErr, ErrCallbackPanic)
+		assert.Equal(t, 15*time.Second+20*time.Millisecond, time.Since(start))
+
 		longErr := <-longErrCh
 		assert.NotErrorIs(t, longErr, ErrIncomplete)
 		require.ErrorIs(t, longErr, ErrCallbackPanic)
@@ -601,6 +605,8 @@ func TestClose_RaceWithCommitSingleOwnership(t *testing.T) {
 			expired, cancel := context.WithCancel(context.Background())
 			cancel()
 			_ = c.Close(expired)
+			_, st := c.Peek("k", false)
+			assert.Equal(t, Closed, st)
 			require.NoError(t, c.Close(context.Background()))
 			assert.Equal(t, int32(1), res.closed.Load())
 		})
@@ -676,7 +682,7 @@ func TestClose_RaceWithCommitSingleOwnership(t *testing.T) {
 }
 
 func TestClose_NestedChildCacheDrain(t *testing.T) {
-	t.Run("owner re-joins child past 10s fallback under generous outer budget", func(t *testing.T) {
+	t.Run("unbounded child Close drains past 10s in a single call", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			childCloseEntered := make(chan struct{})
 			childVal := &testRes{
@@ -697,15 +703,11 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 			parentVal := &testRes{
 				id: "parent-runtime",
 				closeFn: func() error {
-					for {
-						cErr := child.Close(context.Background())
-						if !errors.Is(cErr, ErrIncomplete) {
-							if cErr == nil {
-								depReleased.Store(true)
-							}
-							return cErr
-						}
+					cErr := child.Close(context.Background())
+					if cErr == nil {
+						depReleased.Store(true)
 					}
+					return cErr
 				},
 			}
 			parent := New[string, struct{}, *testRes](nil, Options{})
@@ -751,7 +753,11 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 
 			parent := New[string, struct{}, *testRes](nil, Options{})
 			for k, fn := range map[string]func() error{
-				"single-call": func() error { return child.Close(context.Background()) },
+				"bounded-child": func() error {
+					shortChildCtx, cCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cCancel()
+					return child.Close(shortChildCtx)
+				},
 				"joined": func() error {
 					return errors.Join(errors.Join(ErrIncomplete, context.DeadlineExceeded), errReal)
 				},
@@ -774,7 +780,7 @@ func TestClose_NestedChildCacheDrain(t *testing.T) {
 			assert.Contains(t, err.Error(), "wrapped child:")
 
 			// Subsequent Close calls also never report ErrIncomplete.
-			time.Sleep(5 * time.Second)
+			time.Sleep(7 * time.Second)
 			synctest.Wait()
 			require.NoError(t, child.Close(context.Background()))
 			err2 := parent.Close(context.Background())

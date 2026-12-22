@@ -9,32 +9,26 @@ import (
 
 const (
 	defaultCloseWorkers = 128
-	defaultCloseTimeout = 10 * time.Second
 	closeWorkerGrowth   = 50 * time.Millisecond
 )
 
 // Close seals the cache once and waits until active key holders (loads,
 // sections, and removals), the GC ticker, and detached entry closes finish, or
-// until ctx expires. Open-cache disposal warnings (idle GC and revoked loads)
-// are written after the key is released and are not awaited. Passive Get
+// until ctx is done. A ctx without a deadline waits until drain completes or
+// ctx is cancelled. Loader panic logs and open-cache disposal warnings (idle GC
+// and revoked loads) are written after the key is released and are not awaited. Passive Get
 // waiters and Pick wake immediately on seal with ErrClosed and are not awaited.
 // Loaders, section callbacks, and value Close/TryClose methods must not call
-// Close on their own Cache. If ctx has no deadline, a 10-second fallback bounds the wait. ErrIncomplete describes only this call's
-// wait and never enters the stored error aggregate; stored value close errors
-// are wrapped so they never match ErrIncomplete (inspect them with errors.Is
-// and errors.As rather than == or errors.Unwrap). Cleanup continues in the
-// background. A cached value whose Close drains a nested child Cache should
-// re-call child.Close until !errors.Is(err, ErrIncomplete) so the parent waits
-// for full child drain before releasing shared dependencies. Calling
-// runtime.Goexit inside a value's Close or TryClose method is unsupported.
+// Close on their own Cache. ErrIncomplete describes only this call's wait and
+// never enters the stored error aggregate; stored value close errors are wrapped
+// so they never match ErrIncomplete (inspect them with errors.Is and errors.As
+// rather than == or errors.Unwrap). Cleanup continues in the background. A
+// cached value whose Close drains a nested child Cache should pass an unbounded
+// context (or wait until !errors.Is(err, ErrIncomplete)) before releasing shared
+// dependencies. Calling runtime.Goexit inside a value's Close or TryClose
+// method is unsupported.
 func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 	ctx = normalizeCtx(ctx)
-	var timerC <-chan time.Time
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline && ctx.Err() == nil {
-		timer := time.NewTimer(defaultCloseTimeout)
-		defer timer.Stop()
-		timerC = timer.C
-	}
 
 	var (
 		first          bool
@@ -77,8 +71,6 @@ func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 		return c.closeErr
 	case <-ctx.Done():
 		cause = ctx.Err()
-	case <-timerC:
-		cause = context.DeadlineExceeded
 	}
 
 	select {

@@ -8,11 +8,11 @@ import (
 )
 
 func TestKeyLocks_FIFOAndCompaction(t *testing.T) {
-	locks := make(keyLocks[string, int])
+	locks := make(keyLocks[string, int, int])
 	assert.Nil(t, locks.front("k"))
 
 	// Reserve 33 tickets (cap=64) so head pops trigger slices.Clone compaction at len=10.
-	var tickets []*ticket[int]
+	var tickets []*ticket[int, int]
 	for i := range 33 {
 		self, pred := locks.reserve("k")
 		if i == 0 {
@@ -49,8 +49,8 @@ func TestKeyLocks_FIFOAndCompaction(t *testing.T) {
 }
 
 func TestKeyLocks_NonHeadWithdrawalCompaction(t *testing.T) {
-	locks := make(keyLocks[string, int])
-	var tickets []*ticket[int]
+	locks := make(keyLocks[string, int, int])
+	var tickets []*ticket[int, int]
 	for range 20 {
 		self, _ := locks.reserve("k")
 		tickets = append(tickets, self)
@@ -75,7 +75,7 @@ func TestKeyLocks_NonHeadWithdrawalCompaction(t *testing.T) {
 }
 
 func TestKeyLocks_MiddleWithdrawalWakesSuccessor(t *testing.T) {
-	locks := make(keyLocks[string, int])
+	locks := make(keyLocks[string, int, int])
 	t1, p1 := locks.reserve("k")
 	require.Nil(t, p1)
 	t2, p2 := locks.reserve("k")
@@ -101,8 +101,9 @@ func TestKeyLocks_MiddleWithdrawalWakesSuccessor(t *testing.T) {
 }
 
 func TestKeyLocks_TryShareRevoke(t *testing.T) {
-	locks := make(keyLocks[string, int])
+	locks := make(keyLocks[string, int, int])
 	payload := 42
+	claimed := 7
 
 	tShared := locks.share("k", &payload)
 	require.Equal(t, tShared, locks.front("k"))
@@ -116,7 +117,9 @@ func TestKeyLocks_TryShareRevoke(t *testing.T) {
 	locks.leave("k", tShared)
 	tTry := locks.try("k")
 	require.NotNil(t, tTry)
+	tTry.claiming = &claimed
 	assert.Equal(t, tTry, locks.front("k"))
 	locks.leave("k", tTry)
+	assert.Nil(t, tTry.claiming)
 	assert.Empty(t, locks)
 }

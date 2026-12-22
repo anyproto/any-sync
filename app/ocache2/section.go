@@ -6,7 +6,7 @@ import (
 )
 
 type sectionAcquire[V any] struct {
-	ticket   *ticket[flight[V]]
+	ticket   *keyTicket[V]
 	value    V
 	hasValue bool
 }
@@ -19,7 +19,10 @@ type sectionAcquire[V any] struct {
 // any returned value. Conditional modes return an existing value with ran=false.
 // Under Exclusive, if closing an existing resident value fails, fn is skipped
 // and Section returns (zero, false, closeErr). A nil fn is permitted only with
-// Exclusive and performs removal.
+// Exclusive and performs removal. Because Exclusive removes an existing value
+// from the cache before calling Close, that Close must not wait for background
+// work that can Get or Section the same key with a context Close does not
+// cancel.
 func (c *Cache[K, A, V]) Section(
 	ctx context.Context,
 	key K,
@@ -54,11 +57,23 @@ func (c *Cache[K, A, V]) Section(
 }
 
 // RemoveSame passively acquires key and closes the cached entry only if its
-// value is the exact same non-nil pointer instance as want.
+// value is the exact same non-nil pointer instance as want. RemoveSame does not
+// wait for an in-flight load or section callback that may later publish want.
+// It never leaves want resident afterwards when want was already resident
+// before the call (obtained from Get, Pick, Peek, Snapshot, or a completed
+// Section), or when want was built by a loader of key and the caller waited
+// with Pick(ctx, key) first. Callers holding a value built inside a Section
+// callback must not call RemoveSame for it until Section returns.
 func (c *Cache[K, A, V]) RemoveSame(ctx context.Context, key K, want V) (err error) {
 	ctx = normalizeCtx(ctx)
-	t, skipped, err := c.lockKeyHead(ctx, key, false, func(e *entry[V]) bool {
-		return e == nil || !samePointer(e.value, want)
+	t, skipped, err := c.lockKeyHead(ctx, key, false, func(e *entry[V], head *keyTicket[V]) bool {
+		if e != nil && samePointer(e.value, want) {
+			return false
+		}
+		if head != nil && head.claiming != nil && samePointer(head.claiming.value, want) {
+			return false
+		}
+		return true
 	})
 	if err != nil || skipped {
 		return err
@@ -72,6 +87,7 @@ func (c *Cache[K, A, V]) RemoveSame(ctx context.Context, key K, want V) (err err
 		c.mu.Unlock()
 		return nil
 	}
+	t.claiming = e
 	delete(c.ready, key)
 	oldVal := e.value
 	c.mu.Unlock()
@@ -114,8 +130,8 @@ func (c *Cache[K, A, V]) acquireSection(
 	mode Mode,
 ) (acq sectionAcquire[V], err error) {
 	var fastVal V
-	t, skipped, err := c.lockKeyHead(ctx, key, mode == Exclusive || mode == IfAbsent, func(e *entry[V]) bool {
-		if mode == Exclusive || e == nil {
+	t, skipped, err := c.lockKeyHead(ctx, key, mode == Exclusive || mode == IfAbsent, func(e *entry[V], head *keyTicket[V]) bool {
+		if head != nil || mode == Exclusive || e == nil {
 			return false
 		}
 		fastVal = e.value
@@ -137,6 +153,7 @@ func (c *Cache[K, A, V]) acquireSection(
 			c.mu.Unlock()
 			return sectionAcquire[V]{value: v, hasValue: true}, nil
 		}
+		t.claiming = e
 		delete(c.ready, key)
 		oldVal := e.value
 		c.mu.Unlock()
@@ -156,8 +173,8 @@ func (c *Cache[K, A, V]) lockKeyHead(
 	ctx context.Context,
 	key K,
 	revokeLoad bool,
-	fastSkip func(*entry[V]) bool,
-) (t *ticket[flight[V]], skipped bool, err error) {
+	fastSkip func(*entry[V], *keyTicket[V]) bool,
+) (t *keyTicket[V], skipped bool, err error) {
 	callerDone := ctx.Done()
 	tag := reentrantTagFrom(ctx)
 
@@ -175,7 +192,7 @@ func (c *Cache[K, A, V]) lockKeyHead(
 		c.mu.Unlock()
 		return nil, false, ctx.Err()
 	}
-	if head == nil && fastSkip(c.ready[key]) {
+	if fastSkip(c.ready[key], head) {
 		c.mu.Unlock()
 		return nil, true, nil
 	}
@@ -209,7 +226,7 @@ func (c *Cache[K, A, V]) lockKeyHead(
 // when ok is true. On seal or cancellation it unlinks t and returns unlocked.
 func (c *Cache[K, A, V]) waitTicketHead(
 	key K,
-	t *ticket[flight[V]],
+	t *keyTicket[V],
 	predDone <-chan struct{},
 	callerDone <-chan struct{},
 ) (ok, closed bool) {
@@ -243,7 +260,7 @@ func (c *Cache[K, A, V]) waitTicketHead(
 func (c *Cache[K, A, V]) runSectionFn(
 	ctx context.Context,
 	key K,
-	t *ticket[flight[V]],
+	t *keyTicket[V],
 	fn func(context.Context) (V, error),
 ) (value V, ran bool, err error) {
 	released := false

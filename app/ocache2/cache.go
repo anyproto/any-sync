@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -59,14 +60,16 @@ const (
 type State uint8
 
 const (
-	// Miss indicates no available entry and no active key holder.
+	// Miss indicates an instant snapshot with no available entry and no active key holder.
 	Miss State = iota
-	// Busy indicates no available entry while a load, section, or eviction holds the key.
-	Busy
-	// Hit indicates an available entry.
+	// Loading indicates an instant snapshot where a joinable ordinary load owns the key.
+	Loading
+	// Hit indicates an instant snapshot with an available entry.
 	Hit
 	// Closed indicates the cache is sealed.
 	Closed
+	// Held indicates an instant snapshot where a section, eviction, removal, or revoked load owns the key.
+	Held
 )
 
 // Mode selects the acquisition policy for Cache.Section.
@@ -87,8 +90,9 @@ const (
 // Idle GC starts only when both TTL and GCPeriod are positive; Options.TTL is passed
 // unchanged to TryCloser.TryClose. CloseWorkers bounds initial concurrent closes during
 // Close (values <= 0 default to 128), growing by one worker every 50ms while queued closes
-// stall. Logger logs open-cache background GC and revoked-load close failures at Warn;
-// a nil Logger defaults to logger.NewNamed("ocache2").Logger.
+// stall. Logger logs loader panics with a stack trace at Error, and open-cache background
+// GC and revoked-load close failures at Warn; a nil Logger defaults to
+// logger.NewNamed("ocache2").Logger.
 type Options struct {
 	Metrics      *PrometheusCollectors
 	Logger       *zap.Logger
@@ -109,9 +113,11 @@ type flight[V any] struct {
 	waiters int
 }
 
+type keyTicket[V any] = ticket[flight[V], entry[V]]
+
 type loadJob[K comparable, A any, V any] struct {
 	workCtx context.Context
-	ticket  *ticket[flight[V]]
+	ticket  *keyTicket[V]
 	flight  *flight[V]
 	key     K
 	input   A
@@ -120,6 +126,7 @@ type loadJob[K comparable, A any, V any] struct {
 type loadOutcome[V any] struct {
 	err       error
 	val       V
+	stack     []byte
 	ctxLive   bool
 	completed bool
 	panicked  bool
@@ -127,7 +134,7 @@ type loadOutcome[V any] struct {
 
 type waitFlightReq[K comparable, V any] struct {
 	callerDone <-chan struct{}
-	ticket     *ticket[flight[V]]
+	ticket     *keyTicket[V]
 	flight     *flight[V]
 	key        K
 	metricKind uint8
@@ -149,7 +156,7 @@ type Cache[K comparable, A any, V any] struct {
 	metrics      PrometheusCollectors
 	log          *zap.Logger
 	ready        map[K]*entry[V]
-	locks        keyLocks[K, flight[V]]
+	locks        keyLocks[K, flight[V], entry[V]]
 	load         func(context.Context, K, A) (V, error)
 	cancel       context.CancelFunc
 	stop         chan struct{}
@@ -188,8 +195,9 @@ func (c *Cache[K, A, V]) Get(ctx context.Context, key K, input A) (V, error) {
 	return c.getSlow(normalizeCtx(ctx), key, input)
 }
 
-// Peek inspects a key without loading or waiting. When touch is true, a hit
-// refreshes the entry's idle deadline.
+// Peek inspects a key without loading or waiting and returns an instant
+// snapshot of its State. When touch is true, a hit refreshes the entry's idle
+// deadline.
 func (c *Cache[K, A, V]) Peek(key K, touch bool) (V, State) {
 	var zero V
 	c.mu.Lock()
@@ -205,20 +213,29 @@ func (c *Cache[K, A, V]) Peek(key K, touch bool) (V, State) {
 		c.mu.Unlock()
 		return v, Hit
 	}
-	if c.locks.front(key) != nil {
+	if head := c.locks.front(key); head != nil {
+		st := Held
+		if head.shared != nil {
+			st = Loading
+		}
 		c.mu.Unlock()
-		return zero, Busy
+		return zero, st
 	}
 	c.mu.Unlock()
 	return zero, Miss
 }
 
-// Pick waits for a key to settle without starting or sustaining a load.
+// Pick returns an available value or waits for an in-flight ordinary load on
+// key without starting or sustaining a load. If key is absent or held by a
+// section, eviction, removal, or revoked load, Pick returns ErrMissing without
+// waiting; if the waited load finishes without leaving an available value, Pick
+// also returns ErrMissing without waiting on any queued section.
 func (c *Cache[K, A, V]) Pick(ctx context.Context, key K) (val V, err error) {
 	ctx = normalizeCtx(ctx)
 	var (
 		callerDone <-chan struct{}
 		tag        *reentrantTag
+		waitCh     chan struct{}
 		slowInit   bool
 	)
 	for {
@@ -234,7 +251,7 @@ func (c *Cache[K, A, V]) Pick(ctx context.Context, key K) (val V, err error) {
 			return v, nil
 		}
 		head := c.locks.front(key)
-		if head == nil {
+		if head == nil || head.shared == nil {
 			c.mu.Unlock()
 			return val, ErrMissing
 		}
@@ -253,15 +270,35 @@ func (c *Cache[K, A, V]) Pick(ctx context.Context, key K) (val V, err error) {
 			c.mu.Unlock()
 			return val, ctx.Err()
 		}
-		waitCh := head.done
+		waitCh = head.done
 		c.mu.Unlock()
-
-		select {
-		case <-waitCh:
-		case <-callerDone:
-		case <-c.stop:
-		}
+		break
 	}
+
+	select {
+	case <-waitCh:
+	case <-callerDone:
+	case <-c.stop:
+	}
+
+	c.mu.Lock()
+	if c.ready == nil {
+		c.mu.Unlock()
+		return val, ErrClosed
+	}
+	if e := c.ready[key]; e != nil {
+		v := e.value
+		c.mu.Unlock()
+		c.countHit()
+		return v, nil
+	}
+	waitDone := isCanceled(waitCh)
+	c.mu.Unlock()
+
+	if waitDone {
+		return val, ErrMissing
+	}
+	return val, ctx.Err()
 }
 
 // Snapshot copies all currently available entries into a fresh map.
@@ -321,7 +358,7 @@ func (c *Cache[K, A, V]) getSlow(ctx context.Context, key K, input A) (val V, er
 		}
 
 		var (
-			t  *ticket[flight[V]]
+			t  *keyTicket[V]
 			f  *flight[V]
 			mk uint8
 		)
@@ -434,7 +471,7 @@ func (c *Cache[K, A, V]) waitFlight(ctx context.Context, req waitFlightReq[K, V]
 	return val, done, err
 }
 
-func (c *Cache[K, A, V]) abandonWaiter(t *ticket[flight[V]], f *flight[V]) {
+func (c *Cache[K, A, V]) abandonWaiter(t *keyTicket[V], f *flight[V]) {
 	var revokeCancel context.CancelFunc
 	c.mu.Lock()
 	f.waiters--
@@ -454,6 +491,9 @@ func (c *Cache[K, A, V]) runLoad(job loadJob[K, A, V]) {
 		if r := recover(); r != nil {
 			out.panicked = true
 			out.err = newPanicError(ErrLoadPanic, r)
+			out.stack = debug.Stack()
+		} else if !out.completed {
+			out.stack = debug.Stack()
 		}
 		c.finishLoad(job, out)
 	}()
@@ -496,6 +536,9 @@ func (c *Cache[K, A, V]) finishLoad(job loadJob[K, A, V], out loadOutcome[V]) {
 		c.work.Done()
 		c.mu.Unlock()
 		cancelWork()
+		if len(out.stack) > 0 {
+			c.logLoadPanic(job.key, verdictErr, out.stack)
+		}
 		return
 	}
 	if c.ready != nil && stillJoinable {
@@ -526,14 +569,14 @@ func (c *Cache[K, A, V]) finishLoad(job loadJob[K, A, V], out loadOutcome[V]) {
 	}
 }
 
-func (c *Cache[K, A, V]) releaseTicket(key K, t *ticket[flight[V]]) {
+func (c *Cache[K, A, V]) releaseTicket(key K, t *keyTicket[V]) {
 	c.mu.Lock()
 	c.locks.leave(key, t)
 	c.work.Done()
 	c.mu.Unlock()
 }
 
-func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], closeErr error) (open bool) {
+func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *keyTicket[V], closeErr error) (open bool) {
 	c.mu.Lock()
 	open = c.ready != nil
 	if !open && closeErr != nil {
@@ -547,7 +590,7 @@ func (c *Cache[K, A, V]) releaseTicketWithErr(key K, t *ticket[flight[V]], close
 
 func (c *Cache[K, A, V]) closeWithTicket(
 	key K,
-	t *ticket[flight[V]],
+	t *keyTicket[V],
 	v V,
 	keepOnNil bool,
 ) (err error) {
@@ -559,6 +602,9 @@ func (c *Cache[K, A, V]) closeWithTicket(
 	}()
 	err = closeValue(v)
 	if keepOnNil && err == nil {
+		c.mu.Lock()
+		t.claiming = nil
+		c.mu.Unlock()
 		keep = true
 		return nil
 	}
@@ -573,6 +619,16 @@ func (c *Cache[K, A, V]) warnClose(msg string, key K, err error) {
 		_ = recover()
 	}()
 	c.log.Warn(msg, keyLogField(key), zap.Error(err))
+}
+
+func (c *Cache[K, A, V]) logLoadPanic(key K, err error, stack []byte) {
+	if c.log == nil || c.log.Core() == nil {
+		return
+	}
+	defer func() {
+		_ = recover()
+	}()
+	c.log.Error("loader panicked", keyLogField(key), zap.Error(err), zap.ByteString("stack", stack))
 }
 
 func (c *Cache[K, A, V]) withReentrantTicket(ctx context.Context, done chan struct{}) context.Context {
@@ -630,7 +686,7 @@ func New[K comparable, A any, V any](load func(context.Context, K, A) (V, error)
 		cancel:       cancel,
 		log:          log,
 		ready:        make(map[K]*entry[V]),
-		locks:        make(keyLocks[K, flight[V]]),
+		locks:        make(keyLocks[K, flight[V], entry[V]]),
 		load:         load,
 		stop:         make(chan struct{}),
 		drained:      make(chan struct{}),

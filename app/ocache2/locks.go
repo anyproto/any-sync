@@ -2,14 +2,15 @@ package ocache2
 
 import "slices"
 
-type ticket[F any] struct {
-	done   chan struct{}
-	shared *F
+type ticket[F, C any] struct {
+	done     chan struct{}
+	shared   *F
+	claiming *C
 }
 
-type keyLocks[K comparable, F any] map[K][]*ticket[F]
+type keyLocks[K comparable, F, C any] map[K][]*ticket[F, C]
 
-func (l keyLocks[K, F]) front(key K) *ticket[F] {
+func (l keyLocks[K, F, C]) front(key K) *ticket[F, C] {
 	q := l[key]
 	if len(q) == 0 {
 		return nil
@@ -17,8 +18,8 @@ func (l keyLocks[K, F]) front(key K) *ticket[F] {
 	return q[0]
 }
 
-func (l keyLocks[K, F]) reserve(key K) (self, pred *ticket[F]) {
-	self = &ticket[F]{done: make(chan struct{})}
+func (l keyLocks[K, F, C]) reserve(key K) (self, pred *ticket[F, C]) {
+	self = &ticket[F, C]{done: make(chan struct{})}
 	q := l[key]
 	if len(q) > 0 {
 		pred = q[len(q)-1]
@@ -27,25 +28,25 @@ func (l keyLocks[K, F]) reserve(key K) (self, pred *ticket[F]) {
 	return self, pred
 }
 
-func (l keyLocks[K, F]) try(key K) *ticket[F] {
+func (l keyLocks[K, F, C]) try(key K) *ticket[F, C] {
 	if len(l[key]) > 0 {
 		return nil
 	}
-	self := &ticket[F]{done: make(chan struct{})}
-	l[key] = []*ticket[F]{self}
+	self := &ticket[F, C]{done: make(chan struct{})}
+	l[key] = []*ticket[F, C]{self}
 	return self
 }
 
-func (l keyLocks[K, F]) share(key K, shared *F) *ticket[F] {
-	self := &ticket[F]{
+func (l keyLocks[K, F, C]) share(key K, shared *F) *ticket[F, C] {
+	self := &ticket[F, C]{
 		done:   make(chan struct{}),
 		shared: shared,
 	}
-	l[key] = []*ticket[F]{self}
+	l[key] = []*ticket[F, C]{self}
 	return self
 }
 
-func (l keyLocks[K, F]) revoke(key K) *F {
+func (l keyLocks[K, F, C]) revoke(key K) *F {
 	q := l[key]
 	if len(q) == 0 || q[0].shared == nil {
 		return nil
@@ -55,7 +56,7 @@ func (l keyLocks[K, F]) revoke(key K) *F {
 	return shared
 }
 
-func (l keyLocks[K, F]) predecessorDone(key K, self *ticket[F]) <-chan struct{} {
+func (l keyLocks[K, F, C]) predecessorDone(key K, self *ticket[F, C]) <-chan struct{} {
 	q := l[key]
 	idx := slices.Index(q, self)
 	if idx <= 0 {
@@ -64,7 +65,7 @@ func (l keyLocks[K, F]) predecessorDone(key K, self *ticket[F]) <-chan struct{} 
 	return q[idx-1].done
 }
 
-func (l keyLocks[K, F]) leave(key K, self *ticket[F]) {
+func (l keyLocks[K, F, C]) leave(key K, self *ticket[F, C]) {
 	q := l[key]
 	idx := slices.Index(q, self)
 	if idx < 0 {
@@ -74,7 +75,7 @@ func (l keyLocks[K, F]) leave(key K, self *ticket[F]) {
 		q[0] = nil
 		delete(l, key)
 	} else {
-		var next []*ticket[F]
+		var next []*ticket[F, C]
 		if idx == 0 {
 			q[0] = nil
 			next = q[1:]
@@ -86,5 +87,6 @@ func (l keyLocks[K, F]) leave(key K, self *ticket[F]) {
 		}
 		l[key] = next
 	}
+	self.claiming = nil
 	close(self.done)
 }

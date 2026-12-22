@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -261,6 +262,64 @@ func TestSection_TryIfIdleReturnsResidentWithQueuedWriter(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ran)
 	assert.Same(t, res, got)
+}
+
+func TestSection_IfIdleAndIfAbsentWaitBehindQueuedHeadWithResident(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode Mode
+	}{
+		{name: "IfIdle", mode: IfIdle},
+		{name: "IfAbsent", mode: IfAbsent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				oldRes := &testRes{id: "old"}
+				newRes := &testRes{id: "new"}
+				c := New[string, struct{}, *testRes](nil, Options{})
+				defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+				_, ran, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+					return oldRes, nil
+				})
+				require.NoError(t, err)
+				require.True(t, ran)
+
+				// Simulate a promoted head ticket sitting in locks while oldRes is in ready.
+				c.mu.Lock()
+				tk, _ := c.locks.reserve("k")
+				c.work.Add(1)
+				c.mu.Unlock()
+
+				type secOut struct {
+					val *testRes
+					err error
+					ran bool
+				}
+				done := make(chan secOut, 1)
+				go func() {
+					v, didRun, sErr := c.Section(context.Background(), "k", tc.mode, func(context.Context) (*testRes, error) {
+						return newRes, nil
+					})
+					done <- secOut{val: v, ran: didRun, err: sErr}
+				}()
+				synctest.Wait()
+				require.Empty(t, done, "%s must queue behind head ticket even when ready[k] is non-nil", tc.name)
+
+				// Head removes oldRes before releasing; queued section now sees absent key and runs fn.
+				c.mu.Lock()
+				delete(c.ready, "k")
+				c.locks.leave("k", tk)
+				c.work.Done()
+				c.mu.Unlock()
+
+				out := <-done
+				require.NoError(t, out.err)
+				assert.True(t, out.ran)
+				assert.Same(t, newRes, out.val)
+			})
+		})
+	}
 }
 
 func TestSection_MultipleQueuedWritersWithdrawal(t *testing.T) {
@@ -846,34 +905,60 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 		}()
 		workCtx := <-started
 
-		// Queued RemoveSame cancelled while waiting returns context.Canceled without revoking load.
+		// Direct RemoveSame does not queue behind an in-flight load.
+		require.NoError(t, c.RemoveSame(context.Background(), "k", r1))
+		assert.NoError(t, workCtx.Err())
+		c.mu.Lock()
+		qLen := len(c.locks["k"])
+		head := c.locks.front("k")
+		var headShared *flight[*testRes]
+		if head != nil {
+			headShared = head.shared
+		}
+		c.mu.Unlock()
+		assert.Equal(t, 1, qLen)
+		assert.NotNil(t, headShared)
+
+		close(release)
+		require.NoError(t, <-getDone)
+		assert.Equal(t, int32(0), r1.closed.Load())
+
+		// Queued RemoveSame cancelled while waiting behind TryRemove on the same instance.
+		tryEntered := make(chan struct{})
+		tryRelease := make(chan struct{})
+		r1.tryCloseFn = func(time.Duration) (bool, error) {
+			close(tryEntered)
+			<-tryRelease
+			return false, nil
+		}
+		tryDone := make(chan error, 1)
+		go func() {
+			_, tErr := c.TryRemove("k")
+			tryDone <- tErr
+		}()
+		<-tryEntered
+
 		cancelCtx, cancel := context.WithCancel(context.Background())
 		rmCancelDone := make(chan error, 1)
 		go func() { rmCancelDone <- c.RemoveSame(cancelCtx, "k", r1) }()
 		synctest.Wait()
+		c.mu.Lock()
+		queuedDuringTry := len(c.locks["k"])
+		c.mu.Unlock()
+		assert.Equal(t, 2, queuedDuringTry)
 		cancel()
 		require.ErrorIs(t, <-rmCancelDone, context.Canceled)
+		close(tryRelease)
+		require.NoError(t, <-tryDone)
+		r1.tryCloseFn = nil
 
-		// Passive RemoveSame waits behind load without revoking it and closes matching r1.
-		rmDone := make(chan error, 1)
-		go func() { rmDone <- c.RemoveSame(context.Background(), "k", r1) }()
-		synctest.Wait()
-		assert.NoError(t, workCtx.Err())
-		c.mu.Lock()
-		assert.NotNil(t, c.locks.front("k").shared)
-		c.mu.Unlock()
-		close(release)
-
-		require.NoError(t, <-getDone)
-		require.NoError(t, <-rmDone)
+		// Remove r1 cleanly before testing r2/r3.
+		require.NoError(t, c.RemoveSame(context.Background(), "k", r1))
 		assert.Equal(t, int32(1), r1.closed.Load())
-		// Remove any retried entry if RemoveSame retired r1 before Get observed it.
-		_, _, err := c.Section(context.Background(), "k", Exclusive, nil)
-		require.NoError(t, err)
 		assert.Equal(t, 0, c.Len())
 
 		// Pre-canceled RemoveSame refuses without removing a matching entry.
-		_, _, err = c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+		_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
 			return r2, nil
 		})
 		require.NoError(t, err)
@@ -901,31 +986,40 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 		_, st := c.Peek("k", false)
 		assert.Equal(t, Miss, st)
 
-		// Queued RemoveSame wakes with ErrClosed when cache seals.
-		secEntered := make(chan struct{})
-		secRelease := make(chan struct{})
+		// Queued RemoveSame behind Exclusive closing the same instance wakes with ErrClosed when cache seals.
+		closeEntered := make(chan struct{})
+		closeRelease := make(chan struct{})
+		r4 := &testRes{
+			id: "r4",
+			closeFn: func() error {
+				close(closeEntered)
+				<-closeRelease
+				return nil
+			},
+		}
+		_, _, err = c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+			return r4, nil
+		})
+		require.NoError(t, err)
 		secDone := make(chan error, 1)
 		go func() {
-			_, _, sErr := c.Section(context.Background(), "k", Exclusive, func(context.Context) (*testRes, error) {
-				close(secEntered)
-				<-secRelease
-				return nil, nil
-			})
+			_, _, sErr := c.Section(context.Background(), "k", Exclusive, nil)
 			secDone <- sErr
 		}()
-		<-secEntered
+		<-closeEntered
 		rmSealDone := make(chan error, 1)
-		go func() { rmSealDone <- c.RemoveSame(context.Background(), "k", r3) }()
+		go func() { rmSealDone <- c.RemoveSame(context.Background(), "k", r4) }()
 		synctest.Wait()
+		require.Empty(t, rmSealDone, "RemoveSame must queue while Exclusive is closing r4")
 		closeDone := make(chan error, 1)
 		go func() { closeDone <- c.Close(context.Background()) }()
 		require.ErrorIs(t, <-rmSealDone, ErrClosed)
-		close(secRelease)
+		close(closeRelease)
 		require.NoError(t, <-secDone)
 		require.NoError(t, <-closeDone)
 
 		// Closed cache refuses RemoveSame with ErrClosed.
-		require.ErrorIs(t, c.RemoveSame(context.Background(), "k", r3), ErrClosed)
+		require.ErrorIs(t, c.RemoveSame(context.Background(), "k", r4), ErrClosed)
 	})
 
 	t.Run("non-comparable, untyped nil, and distinct zero-sized pointer types", func(t *testing.T) {
@@ -960,8 +1054,18 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 
 func TestRemoveSame_QueuedStaleWatcherDoesNotRemoveReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		r1 := &testRes{id: "r1"}
+		closeEntered := make(chan struct{})
+		closeRelease := make(chan struct{})
+		r1 := &testRes{
+			id: "r1",
+			closeFn: func() error {
+				close(closeEntered)
+				<-closeRelease
+				return nil
+			},
+		}
 		r2 := &testRes{id: "r2"}
+		other := &testRes{id: "other"}
 		c := New[string, struct{}, *testRes](nil, Options{})
 		defer func() { require.NoError(t, c.Close(context.Background())) }()
 
@@ -981,18 +1085,31 @@ func TestRemoveSame_QueuedStaleWatcherDoesNotRemoveReplacement(t *testing.T) {
 			})
 			secDone <- sErr
 		}()
-		<-secEntered
+		<-closeEntered
 
+		// RemoveSame for a different instance returns immediately during r1.Close().
+		require.NoError(t, c.RemoveSame(context.Background(), "k", other))
+
+		// RemoveSame for r1 arriving during Exclusive's close of r1 queues and does not return early.
 		rmDone := make(chan error, 1)
 		go func() { rmDone <- c.RemoveSame(context.Background(), "k", r1) }()
 		synctest.Wait()
 
-		// Prove RemoveSame actually queued behind Exclusive rather than fast-skipping.
 		require.Empty(t, rmDone)
 		c.mu.Lock()
 		qLen := len(c.locks["k"])
 		c.mu.Unlock()
 		assert.Equal(t, 2, qLen)
+
+		// Once r1.Close() finishes and Exclusive runs fn, claiming is cleared so a new
+		// RemoveSame(r1) returns immediately without queueing behind fn.
+		close(closeRelease)
+		<-secEntered
+		require.NoError(t, c.RemoveSame(context.Background(), "k", r1))
+		c.mu.Lock()
+		qLenDuringFn := len(c.locks["k"])
+		c.mu.Unlock()
+		assert.Equal(t, 2, qLenDuringFn)
 
 		close(secRelease)
 		require.NoError(t, <-secDone)
@@ -1003,6 +1120,369 @@ func TestRemoveSame_QueuedStaleWatcherDoesNotRemoveReplacement(t *testing.T) {
 		got, st := c.Peek("k", false)
 		assert.Equal(t, Hit, st)
 		assert.Same(t, r2, got)
+	})
+}
+
+func TestRemoveSame_ClaimingVetoAndPrePublicationWatcher(t *testing.T) {
+	t.Run("vetoed TryRemove claim queues matching RemoveSame and closes after restore", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tryEntered := make(chan struct{})
+			tryRelease := make(chan struct{})
+			want := &testRes{
+				id: "want",
+				tryCloseFn: func(time.Duration) (bool, error) {
+					close(tryEntered)
+					<-tryRelease
+					return false, nil
+				},
+			}
+			other := &testRes{id: "other"}
+			c := New[string, struct{}, *testRes](nil, Options{})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+				return want, nil
+			})
+			require.NoError(t, err)
+
+			tryDone := make(chan tryOut, 1)
+			go func() {
+				removed, tErr := c.TryRemove("k")
+				tryDone <- tryOut{removed: removed, err: tErr}
+			}()
+			<-tryEntered
+
+			// Unrelated instance returns immediately during TryRemove.
+			require.NoError(t, c.RemoveSame(context.Background(), "k", other))
+
+			// Matching instance must queue behind TryRemove and remove want after veto restore.
+			rmDone := make(chan error, 1)
+			go func() { rmDone <- c.RemoveSame(context.Background(), "k", want) }()
+			synctest.Wait()
+			require.Empty(t, rmDone)
+			c.mu.Lock()
+			qLen := len(c.locks["k"])
+			c.mu.Unlock()
+			assert.Equal(t, 2, qLen)
+
+			close(tryRelease)
+			to := <-tryDone
+			require.NoError(t, to.err)
+			assert.False(t, to.removed)
+			require.NoError(t, <-rmDone)
+			assert.Equal(t, int32(1), want.closed.Load())
+			assert.Equal(t, 0, c.Len())
+		})
+	})
+
+	t.Run("vetoed idle GC claim queues matching RemoveSame and closes after restore", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			gcEntered := make(chan struct{})
+			gcRelease := make(chan struct{})
+			var enteredOnce sync.Once
+			want := &testRes{
+				id: "gc-want",
+				tryCloseFn: func(time.Duration) (bool, error) {
+					enteredOnce.Do(func() { close(gcEntered) })
+					<-gcRelease
+					return false, nil
+				},
+			}
+			c := New[string, struct{}, *testRes](nil, Options{
+				TTL:      10 * time.Second,
+				GCPeriod: 5 * time.Second,
+			})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+				return want, nil
+			})
+			require.NoError(t, err)
+
+			time.Sleep(10 * time.Second)
+			<-gcEntered
+
+			rmDone := make(chan error, 1)
+			go func() { rmDone <- c.RemoveSame(context.Background(), "k", want) }()
+			synctest.Wait()
+			require.Empty(t, rmDone)
+
+			close(gcRelease)
+			require.NoError(t, <-rmDone)
+			assert.Equal(t, int32(1), want.closed.Load())
+			assert.Equal(t, 0, c.Len())
+		})
+	})
+
+	t.Run("concurrent RemoveSame waits while first RemoveSame is closing want", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			closeEntered := make(chan struct{})
+			closeRelease := make(chan struct{})
+			want := &testRes{
+				id: "rs-want",
+				closeFn: func() error {
+					close(closeEntered)
+					<-closeRelease
+					return nil
+				},
+			}
+			c := New[string, struct{}, *testRes](nil, Options{})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+				return want, nil
+			})
+			require.NoError(t, err)
+
+			rm1 := make(chan error, 1)
+			go func() { rm1 <- c.RemoveSame(context.Background(), "k", want) }()
+			<-closeEntered
+
+			rm2 := make(chan error, 1)
+			go func() { rm2 <- c.RemoveSame(context.Background(), "k", want) }()
+			synctest.Wait()
+			require.Empty(t, rm2, "second RemoveSame must wait until want.Close finishes")
+
+			close(closeRelease)
+			require.NoError(t, <-rm1)
+			require.NoError(t, <-rm2)
+			assert.Equal(t, int32(1), want.closed.Load())
+		})
+	})
+
+	t.Run("outgoing watcher Pick then RemoveSame across load outcomes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			withVeto bool
+		}{
+			{name: "load publishes no veto", withVeto: false},
+			{name: "load publishes across TryRemove veto", withVeto: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					loadRelease := make(chan struct{})
+					watcherStarted := make(chan struct{})
+					pickRes := make(chan resOut, 1)
+					proceedRemove := make(chan struct{})
+					watcherDone := make(chan error, 1)
+					peer1 := &testRes{id: "peer1"}
+
+					var c *Cache[string, struct{}, *testRes]
+					c = New(func(context.Context, string, struct{}) (*testRes, error) {
+						go func() {
+							close(watcherStarted)
+							v, pErr := c.Pick(context.Background(), "k")
+							pickRes <- resOut{val: v, err: pErr}
+							<-proceedRemove
+							watcherDone <- c.RemoveSame(context.Background(), "k", peer1)
+						}()
+						<-watcherStarted
+						<-loadRelease
+						return peer1, nil
+					}, Options{})
+					defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+					getDone := make(chan error, 1)
+					go func() {
+						_, err := c.Get(context.Background(), "k", struct{}{})
+						getDone <- err
+					}()
+					<-watcherStarted
+					synctest.Wait()
+					require.Empty(t, pickRes, "Pick must wait while the load is running")
+
+					close(loadRelease)
+					require.NoError(t, <-getDone)
+					po := <-pickRes
+					require.NoError(t, po.err)
+					assert.Same(t, peer1, po.val)
+
+					if tc.withVeto {
+						tryEntered := make(chan struct{})
+						tryRelease := make(chan struct{})
+						peer1.tryCloseFn = func(time.Duration) (bool, error) {
+							close(tryEntered)
+							<-tryRelease
+							return false, nil
+						}
+						tryDone := make(chan error, 1)
+						go func() {
+							_, tErr := c.TryRemove("k")
+							tryDone <- tErr
+						}()
+						<-tryEntered
+						close(proceedRemove)
+						synctest.Wait()
+						require.Empty(t, watcherDone)
+						close(tryRelease)
+						require.NoError(t, <-tryDone)
+					} else {
+						close(proceedRemove)
+					}
+
+					require.NoError(t, <-watcherDone)
+					assert.Equal(t, int32(1), peer1.closed.Load())
+					assert.Equal(t, 0, c.Len())
+				})
+			})
+		}
+
+		t.Run("load revoked by IfAbsent publishes replacement without blocking watcher", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loadRelease := make(chan struct{})
+				watcherStarted := make(chan struct{})
+				pickRes := make(chan resOut, 1)
+				watcherDone := make(chan error, 1)
+				secEntered := make(chan struct{})
+				secRelease := make(chan struct{})
+				peer1 := &testRes{id: "peer1"}
+				peer2 := &testRes{id: "peer2"}
+				workCtxCh := make(chan context.Context, 1)
+
+				var c *Cache[string, struct{}, *testRes]
+				c = New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
+					workCtxCh <- ctx
+					go func() {
+						close(watcherStarted)
+						v, pErr := c.Pick(context.Background(), "k")
+						pickRes <- resOut{val: v, err: pErr}
+						watcherDone <- c.RemoveSame(context.Background(), "k", peer1)
+					}()
+					<-watcherStarted
+					<-loadRelease
+					return peer1, nil
+				}, Options{})
+				defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+				getDone := make(chan error, 1)
+				go func() {
+					_, err := c.Get(context.Background(), "k", struct{}{})
+					getDone <- err
+				}()
+				workCtx := <-workCtxCh
+				synctest.Wait()
+				require.Empty(t, pickRes)
+
+				secDone := make(chan error, 1)
+				go func() {
+					_, _, err := c.Section(context.Background(), "k", IfAbsent, func(context.Context) (*testRes, error) {
+						close(secEntered)
+						<-secRelease
+						return peer2, nil
+					})
+					secDone <- err
+				}()
+				<-workCtx.Done()
+				synctest.Wait()
+				require.Empty(t, watcherDone)
+
+				close(loadRelease)
+				<-secEntered
+				// Watcher finishes without blocking on IfAbsent's callback; finishLoad closed peer1.
+				po := <-pickRes
+				require.ErrorIs(t, po.err, ErrMissing)
+				assert.Nil(t, po.val)
+				require.NoError(t, <-watcherDone)
+				assert.Equal(t, int32(1), peer1.closed.Load())
+
+				close(secRelease)
+				require.NoError(t, <-secDone)
+				require.NoError(t, <-getDone)
+				got, st := c.Peek("k", false)
+				assert.Equal(t, Hit, st)
+				assert.Same(t, peer2, got)
+				assert.Equal(t, int32(0), peer2.closed.Load())
+			})
+		})
+
+		t.Run("load abandoned by last waiter closes peer1 and leaves cache empty", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loadRelease := make(chan struct{})
+				watcherStarted := make(chan struct{})
+				pickRes := make(chan resOut, 1)
+				watcherDone := make(chan error, 1)
+				peer1 := &testRes{id: "peer1"}
+
+				var c *Cache[string, struct{}, *testRes]
+				c = New(func(context.Context, string, struct{}) (*testRes, error) {
+					go func() {
+						close(watcherStarted)
+						v, pErr := c.Pick(context.Background(), "k")
+						pickRes <- resOut{val: v, err: pErr}
+						watcherDone <- c.RemoveSame(context.Background(), "k", peer1)
+					}()
+					<-watcherStarted
+					<-loadRelease
+					return peer1, nil
+				}, Options{})
+				defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+				ctx, cancel := context.WithCancel(context.Background())
+				getDone := make(chan error, 1)
+				go func() {
+					_, err := c.Get(ctx, "k", struct{}{})
+					getDone <- err
+				}()
+				<-watcherStarted
+				synctest.Wait()
+				require.Empty(t, pickRes)
+
+				cancel()
+				require.ErrorIs(t, <-getDone, context.Canceled)
+				synctest.Wait()
+				require.Empty(t, watcherDone)
+				close(loadRelease)
+				po := <-pickRes
+				require.ErrorIs(t, po.err, ErrMissing)
+				assert.Nil(t, po.val)
+				require.NoError(t, <-watcherDone)
+				synctest.Wait()
+				assert.Equal(t, int32(1), peer1.closed.Load())
+				assert.Equal(t, 0, c.Len())
+			})
+		})
+
+		t.Run("load failure wakes watcher and leaves cache empty", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				loadRelease := make(chan struct{})
+				watcherStarted := make(chan struct{})
+				pickRes := make(chan resOut, 1)
+				watcherDone := make(chan error, 1)
+				peer1 := &testRes{id: "peer1"}
+				errDial := errors.New("dial failed")
+
+				var c *Cache[string, struct{}, *testRes]
+				c = New(func(context.Context, string, struct{}) (*testRes, error) {
+					go func() {
+						close(watcherStarted)
+						v, pErr := c.Pick(context.Background(), "k")
+						pickRes <- resOut{val: v, err: pErr}
+						watcherDone <- c.RemoveSame(context.Background(), "k", peer1)
+					}()
+					<-watcherStarted
+					<-loadRelease
+					return nil, errDial
+				}, Options{})
+				defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+				getDone := make(chan error, 1)
+				go func() {
+					_, err := c.Get(context.Background(), "k", struct{}{})
+					getDone <- err
+				}()
+				<-watcherStarted
+				synctest.Wait()
+				require.Empty(t, pickRes)
+
+				close(loadRelease)
+				require.ErrorIs(t, <-getDone, errDial)
+				po := <-pickRes
+				require.ErrorIs(t, po.err, ErrMissing)
+				assert.Nil(t, po.val)
+				require.NoError(t, <-watcherDone)
+				assert.Equal(t, 0, c.Len())
+			})
+		})
 	})
 }
 
