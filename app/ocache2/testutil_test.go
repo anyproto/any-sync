@@ -2,12 +2,14 @@ package ocache2
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"go.uber.org/zap/zapcore"
 )
 
 type testRes struct {
@@ -55,9 +57,10 @@ type nonCompVal []byte
 func (nonCompVal) Close() error { return nil }
 
 type customDoneCtx struct {
-	done chan struct{}
-	err  error
-	mu   sync.Mutex
+	err   error
+	onErr func()
+	done  chan struct{}
+	mu    sync.Mutex
 }
 
 func (c *customDoneCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
@@ -66,8 +69,13 @@ func (c *customDoneCtx) Done() <-chan struct{} { return c.done }
 
 func (c *customDoneCtx) Err() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.err
+	err := c.err
+	hook := c.onErr
+	c.mu.Unlock()
+	if err != nil && hook != nil {
+		hook()
+	}
+	return err
 }
 
 func (c *customDoneCtx) Value(any) any { return nil }
@@ -121,6 +129,119 @@ type tryOut struct {
 	removed bool
 }
 
+type statefulStringer struct {
+	n *int
+}
+
+func (s statefulStringer) String() string {
+	*s.n++
+	return "stateful"
+}
+
+type closeOnlyErrRes struct {
+	err error
+}
+
+func (r *closeOnlyErrRes) Close() error { return r.err }
+
+type nilPanicTryRes struct {
+	consumed atomic.Bool
+	closed   atomic.Int32
+}
+
+func (r *nilPanicTryRes) TryClose(time.Duration) (bool, error) {
+	r.consumed.Store(true)
+	panic(nil)
+}
+
+func (r *nilPanicTryRes) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
+type panickyValueCtx struct {
+	context.Context
+	armed atomic.Bool
+}
+
+func (p *panickyValueCtx) Done() <-chan struct{} { return p.Context.Done() }
+
+func (p *panickyValueCtx) Value(k any) any {
+	if p.armed.Load() {
+		panic("custom ctx Value boom")
+	}
+	return p.Context.Value(k)
+}
+
+type nestedPanicStringer struct{}
+
+func (nestedPanicStringer) String() string {
+	panic(hostilePanicVal{onString: func() string { panic("nested stringer boom") }})
+}
+
+type callbackErr struct {
+	onIs     func(error) bool
+	onError  func() string
+	onUnwrap func() []error
+}
+
+func (e *callbackErr) Error() string {
+	if e.onError != nil {
+		return e.onError()
+	}
+	return "callback error"
+}
+
+func (e *callbackErr) Is(target error) bool {
+	if e.onIs != nil {
+		return e.onIs(target)
+	}
+	return false
+}
+
+func (e *callbackErr) Unwrap() []error {
+	if e.onUnwrap != nil {
+		return e.onUnwrap()
+	}
+	return nil
+}
+
+type singleCyclicErr struct {
+	next error
+	msg  string
+}
+
+func (e *singleCyclicErr) Error() string { return e.msg }
+
+func (e *singleCyclicErr) Unwrap() error { return e.next }
+
+type customTypedErr struct {
+	code int
+}
+
+func (e *customTypedErr) Error() string { return fmt.Sprintf("code-%d", e.code) }
+
+type hookZapCore struct {
+	onWrite func(zapcore.Entry, []zapcore.Field) error
+}
+
+func (h *hookZapCore) Enabled(zapcore.Level) bool { return true }
+
+func (h *hookZapCore) With([]zapcore.Field) zapcore.Core { return h }
+
+func (h *hookZapCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return ce.AddCore(ent, h)
+}
+
+func (h *hookZapCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	if h.onWrite != nil {
+		return h.onWrite(ent, fields)
+	}
+	return nil
+}
+
+func (h *hookZapCore) Sync() error { return nil }
+
 func newCustomDoneCtx() (*customDoneCtx, func(error)) {
 	c := &customDoneCtx{done: make(chan struct{})}
 	var once sync.Once
@@ -139,16 +260,22 @@ func newCustomDoneCtx() (*customDoneCtx, func(error)) {
 
 func counterVal(c prometheus.Counter) float64 {
 	var m dto.Metric
-	if err := c.Write(&m); err != nil || m.Counter == nil {
-		return 0
+	if err := c.Write(&m); err != nil {
+		panic(err)
+	}
+	if m.Counter == nil {
+		panic("nil counter metric")
 	}
 	return m.Counter.GetValue()
 }
 
 func gaugeVal(g prometheus.GaugeFunc) float64 {
 	var m dto.Metric
-	if err := g.Write(&m); err != nil || m.Gauge == nil {
-		return 0
+	if err := g.Write(&m); err != nil {
+		panic(err)
+	}
+	if m.Gauge == nil {
+		panic("nil gauge metric")
 	}
 	return m.Gauge.GetValue()
 }

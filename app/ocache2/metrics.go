@@ -8,6 +8,18 @@ import (
 
 // PrometheusCollectors holds cache collectors that can be registered once and
 // reused across recreated Cache instances.
+//
+// Accounting contracts:
+//   - Size (and Cache.Len) count currently available entries only, excluding
+//     in-flight loads and closing entries.
+//   - Hit counts Get hits, Get flight joins, and Pick hits; Peek is unmetered.
+//   - Miss counts once per Get that starts a flight (retries do not double-count)
+//     or observes a settled absence on a nil-loader cache.
+//   - GC counts terminal idle GC evictions only (excluding vetoes, manual
+//     TryRemove, RemoveSame, Exclusive, and shutdown escalations).
+//
+// Collector methods run outside Cache's mutex and must not block, call
+// runtime.Goexit, or call back into the Cache.
 type PrometheusCollectors struct {
 	Hit  prometheus.Counter
 	Miss prometheus.Counter

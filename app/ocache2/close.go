@@ -13,11 +13,16 @@ const (
 	closeWorkerGrowth   = 50 * time.Millisecond
 )
 
-// Close initiates cache shutdown once and waits until all active operations and
-// detached entry closes drain or ctx expires. If ctx has no deadline, a
-// 10-second fallback bounds the wait. ErrIncomplete describes only this call's
-// wait; cleanup continues in the background. Calling runtime.Goexit inside a
-// value's Close or TryClose method is unsupported.
+// Close seals the cache once and waits until active key holders (loads,
+// sections, and removals), the GC ticker, and detached entry closes finish, or
+// until ctx expires. Passive Get waiters and Pick wake immediately on seal with
+// ErrClosed and are not awaited. If ctx has no deadline, a 10-second fallback
+// bounds the wait. ErrIncomplete describes only this call's wait and never
+// enters the stored error aggregate; cleanup continues in the background. A
+// cached value whose Close drains a nested child Cache should re-call
+// child.Close until !errors.Is(err, ErrIncomplete) so the parent waits for full
+// child drain before releasing shared dependencies. Calling runtime.Goexit
+// inside a value's Close or TryClose method is unsupported.
 func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 	ctx = normalizeCtx(ctx)
 	var timerC <-chan time.Time
@@ -33,6 +38,10 @@ func (c *Cache[K, A, V]) Close(ctx context.Context) (err error) {
 		batch          map[K]*entry[V]
 	)
 	c.mu.Lock()
+	if c.drained == nil {
+		c.mu.Unlock()
+		return nil
+	}
 	if c.ready != nil {
 		first = true
 		batch = c.ready
@@ -160,6 +169,7 @@ func (c *Cache[K, A, V]) dispatchDetachedCloses(batch map[K]*entry[V]) {
 func (c *Cache[K, A, V]) closeDetachedValue(v V) {
 	defer c.work.Done()
 	if err := closeValue(v); err != nil {
+		err = scrubIncomplete(err)
 		c.mu.Lock()
 		c.closeErrors = append(c.closeErrors, err)
 		c.mu.Unlock()

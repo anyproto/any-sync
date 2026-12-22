@@ -43,14 +43,17 @@ func TestSection_ModeValidationAndZeroMode(t *testing.T) {
 	<-started
 
 	for _, m := range []Mode{TryIfIdle, IfIdle, IfAbsent} {
-		_, ran, err := c.Section(context.Background(), "k", m, nil)
-		require.Error(t, err)
+		_, ran, err := c.Section(context.Background(), "idle", m, nil)
+		require.ErrorIs(t, err, errNilSectionFn)
+		assert.False(t, ran)
+		_, ran, err = c.Section(context.Background(), "k", m, nil)
+		require.ErrorIs(t, err, errNilSectionFn)
 		assert.False(t, ran)
 	}
 	_, ran, err := c.Section(context.Background(), "k", Mode(99), func(context.Context) (*testRes, error) {
 		return nil, nil
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, errUnknownMode)
 	assert.False(t, ran)
 	assert.False(t, loadCanceled.Load())
 
@@ -953,6 +956,104 @@ func TestRemoveSame_IdentityPassivePanicAndCancel(t *testing.T) {
 		_, st = c.Peek("zero", false)
 		assert.Equal(t, Miss, st)
 	})
+}
+
+func TestRemoveSame_QueuedStaleWatcherDoesNotRemoveReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r1 := &testRes{id: "r1"}
+		r2 := &testRes{id: "r2"}
+		c := New[string, struct{}, *testRes](nil, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+			return r1, nil
+		})
+		require.NoError(t, err)
+
+		secEntered := make(chan struct{})
+		secRelease := make(chan struct{})
+		secDone := make(chan error, 1)
+		go func() {
+			_, _, sErr := c.Section(context.Background(), "k", Exclusive, func(context.Context) (*testRes, error) {
+				close(secEntered)
+				<-secRelease
+				return r2, nil
+			})
+			secDone <- sErr
+		}()
+		<-secEntered
+
+		rmDone := make(chan error, 1)
+		go func() { rmDone <- c.RemoveSame(context.Background(), "k", r1) }()
+		synctest.Wait()
+
+		close(secRelease)
+		require.NoError(t, <-secDone)
+		require.NoError(t, <-rmDone)
+
+		assert.Equal(t, int32(1), r1.closed.Load())
+		assert.Equal(t, int32(0), r2.closed.Load())
+		got, st := c.Peek("k", false)
+		assert.Equal(t, Hit, st)
+		assert.Same(t, r2, got)
+	})
+}
+
+func TestSection_IfAbsentRevokesBeforeCancellingLoad(t *testing.T) {
+	for range 50 {
+		started := make(chan struct{})
+		lateVal := &testRes{id: "late"}
+		seedVal := &testRes{id: "seed"}
+		c := New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
+			close(started)
+			for ctx.Err() == nil {
+				runtime.Gosched()
+			}
+			return lateVal, nil
+		}, Options{})
+
+		getDone := make(chan error, 1)
+		go func() { _, err := c.Get(context.Background(), "k", struct{}{}); getDone <- err }()
+		<-started
+
+		got, ran, err := c.Section(context.Background(), "k", IfAbsent, func(context.Context) (*testRes, error) {
+			return seedVal, nil
+		})
+		require.NoError(t, err)
+		assert.True(t, ran)
+		assert.Same(t, seedVal, got)
+		require.NoError(t, <-getDone)
+		assert.Equal(t, int32(1), lateVal.closed.Load())
+		require.NoError(t, c.Close(context.Background()))
+	}
+}
+
+func TestSection_CallerCtxTeardownPanicAfterCommit(t *testing.T) {
+	c := New[string, struct{}, *testRes](nil, Options{})
+	defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+	base, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+	pctx := &panickyValueCtx{Context: base}
+	built := &testRes{id: "built"}
+
+	assert.PanicsWithValue(t, "custom ctx Value boom", func() {
+		_, _, _ = c.Section(pctx, "k", Exclusive, func(context.Context) (*testRes, error) {
+			pctx.armed.Store(true)
+			return built, nil
+		})
+	})
+
+	// Deferred ctx teardown panicked only after commit, so built is published and key is free.
+	got, st := c.Peek("k", false)
+	assert.Equal(t, Hit, st)
+	assert.Same(t, built, got)
+	assert.Equal(t, int32(0), built.closed.Load())
+
+	_, ran, err := c.Section(context.Background(), "k", Exclusive, nil)
+	require.NoError(t, err)
+	assert.False(t, ran)
+	assert.Equal(t, int32(1), built.closed.Load())
 }
 
 func TestSection_SealDuringFnDisposesBuiltValue(t *testing.T) {

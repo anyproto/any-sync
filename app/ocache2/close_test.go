@@ -2,6 +2,7 @@ package ocache2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -263,6 +264,80 @@ func TestClose_AdaptivePoolGrowthBeyondBase(t *testing.T) {
 			require.NoError(t, c.Close(context.Background()))
 		})
 	})
+
+	t.Run("exact initial concurrency bound and 50ms growth step", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// Custom CloseWorkers: 4 with 10 blocking closers.
+			releaseCustom := make(chan struct{})
+			var enteredCustom atomic.Int32
+			cCustom := New[string, struct{}, *testRes](nil, Options{CloseWorkers: 4})
+			for i := range 10 {
+				v := &testRes{
+					id: fmt.Sprintf("c-%d", i),
+					closeFn: func() error {
+						enteredCustom.Add(1)
+						<-releaseCustom
+						return nil
+					},
+				}
+				_, _, err := cCustom.Section(context.Background(), v.id, TryIfIdle, func(context.Context) (*testRes, error) {
+					return v, nil
+				})
+				require.NoError(t, err)
+			}
+
+			customDone := make(chan error, 1)
+			go func() { customDone <- cCustom.Close(context.Background()) }()
+			synctest.Wait()
+			assert.Equal(t, int32(4), enteredCustom.Load())
+
+			time.Sleep(49 * time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, int32(4), enteredCustom.Load())
+
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, int32(5), enteredCustom.Load())
+
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, int32(6), enteredCustom.Load())
+
+			close(releaseCustom)
+			require.NoError(t, <-customDone)
+
+			// Default CloseWorkers (128) with 140 blocking closers.
+			releaseDef := make(chan struct{})
+			var enteredDef atomic.Int32
+			cDef := New[string, struct{}, *testRes](nil, Options{})
+			for i := range 140 {
+				v := &testRes{
+					id: fmt.Sprintf("d-%d", i),
+					closeFn: func() error {
+						enteredDef.Add(1)
+						<-releaseDef
+						return nil
+					},
+				}
+				_, _, err := cDef.Section(context.Background(), v.id, TryIfIdle, func(context.Context) (*testRes, error) {
+					return v, nil
+				})
+				require.NoError(t, err)
+			}
+
+			defDone := make(chan error, 1)
+			go func() { defDone <- cDef.Close(context.Background()) }()
+			synctest.Wait()
+			assert.Equal(t, int32(128), enteredDef.Load())
+
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, int32(129), enteredDef.Load())
+
+			close(releaseDef)
+			require.NoError(t, <-defDone)
+		})
+	})
 }
 
 func TestClose_FallbackTimeoutCompletedDrainWinsAndConcurrentCallers(t *testing.T) {
@@ -313,7 +388,7 @@ func TestClose_FallbackTimeoutCompletedDrainWinsAndConcurrentCallers(t *testing.
 		elapsed := time.Since(start)
 		require.ErrorIs(t, fbErr, ErrIncomplete)
 		require.ErrorIs(t, fbErr, context.DeadlineExceeded)
-		assert.Equal(t, defaultCloseTimeout, elapsed)
+		assert.Equal(t, 10*time.Second, elapsed)
 
 		close(release)
 		longErr := <-longErrCh
@@ -327,11 +402,81 @@ func TestClose_FallbackTimeoutCompletedDrainWinsAndConcurrentCallers(t *testing.
 		require.ErrorIs(t, err, ErrCallbackPanic)
 	})
 
+	t.Run("completed drain wins over simultaneous deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			res := &testRes{
+				id: "simultaneous",
+				closeFn: func() error {
+					close(entered)
+					<-release
+					return nil
+				},
+			}
+			c := New[string, struct{}, *testRes](nil, Options{})
+			_, _, err := c.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+				return res, nil
+			})
+			require.NoError(t, err)
+
+			customCtx, cancelCustom := newCustomDoneCtx()
+			var hookOnce sync.Once
+			customCtx.onErr = func() {
+				hookOnce.Do(func() {
+					close(release)
+					<-c.drained
+				})
+			}
+
+			closeErr := make(chan error, 1)
+			go func() { closeErr <- c.Close(customCtx) }()
+			<-entered
+			synctest.Wait()
+
+			cancelCustom(context.DeadlineExceeded)
+			require.NoError(t, <-closeErr)
+		})
+	})
+
+	t.Run("aggregates all detached close errors and panics", func(t *testing.T) {
+		errA := errors.New("close A failed")
+		errB := errors.New("close B failed")
+		c := New[string, struct{}, *testRes](nil, Options{})
+		for k, fn := range map[string]func() error{
+			"a": func() error { return errA },
+			"b": func() error { return errB },
+			"p": func() error { panic("close P boom") },
+		} {
+			v := &testRes{id: k, closeFn: fn}
+			_, _, err := c.Section(context.Background(), k, TryIfIdle, func(context.Context) (*testRes, error) {
+				return v, nil
+			})
+			require.NoError(t, err)
+		}
+
+		err := c.Close(context.Background())
+		require.ErrorIs(t, err, errA)
+		require.ErrorIs(t, err, errB)
+		require.ErrorIs(t, err, ErrCallbackPanic)
+	})
+
 	t.Run("empty cache closes immediately even with canceled ctx", func(t *testing.T) {
 		c := New[string, struct{}, *testRes](nil, Options{})
 		canceled, cancel := context.WithCancel(context.Background())
 		cancel()
 		require.NoError(t, c.Close(canceled))
+	})
+
+	t.Run("zero-value cache Close returns nil immediately", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var c Cache[string, struct{}, *testRes]
+			start := time.Now()
+			require.NoError(t, c.Close(nil))
+			assert.Equal(t, time.Duration(0), time.Since(start))
+			_, err := c.Get(context.Background(), "k", struct{}{})
+			require.ErrorIs(t, err, ErrClosed)
+		})
 	})
 }
 
@@ -458,6 +603,40 @@ func TestClose_RaceWithCommitSingleOwnership(t *testing.T) {
 		})
 	})
 
+	t.Run("deterministic seal while flight still joinable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			res := &testRes{id: "joinable-on-seal"}
+			c := New[string, struct{}, *testRes](nil, Options{})
+			workCtx, workCancel := context.WithCancel(c.root)
+			f := &flight[*testRes]{cancel: workCancel, waiters: 1}
+			c.mu.Lock()
+			tk := c.locks.share("k", f)
+			c.work.Add(1)
+			c.mu.Unlock()
+
+			expired, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.ErrorIs(t, c.Close(expired), ErrIncomplete)
+
+			// tk.shared is still non-nil while c.ready is nil; finishLoad must dispose res cleanly.
+			c.finishLoad(
+				loadJob[string, struct{}, *testRes]{
+					workCtx: workCtx,
+					ticket:  tk,
+					flight:  f,
+					key:     "k",
+				},
+				loadOutcome[*testRes]{
+					val:       res,
+					ctxLive:   true,
+					completed: true,
+				},
+			)
+			require.NoError(t, c.Close(context.Background()))
+			assert.Equal(t, int32(1), res.closed.Load())
+		})
+	})
+
 	t.Run("concurrent commit vs seal race", func(t *testing.T) {
 		for range 100 {
 			res := &testRes{id: "r"}
@@ -494,51 +673,254 @@ func TestClose_RaceWithCommitSingleOwnership(t *testing.T) {
 }
 
 func TestClose_NestedChildCacheDrain(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		childCloseEntered := make(chan struct{})
-		childCloseRelease := make(chan struct{})
-		childVal := &testRes{
-			id: "child-entry",
-			closeFn: func() error {
-				close(childCloseEntered)
-				<-childCloseRelease
-				return nil
-			},
-		}
-		child := New[string, struct{}, *testRes](nil, Options{})
-		_, _, err := child.Section(context.Background(), "obj", TryIfIdle, func(context.Context) (*testRes, error) {
-			return childVal, nil
+	t.Run("owner re-joins child past 10s fallback under generous outer budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			childCloseEntered := make(chan struct{})
+			childVal := &testRes{
+				id: "child-entry",
+				closeFn: func() error {
+					close(childCloseEntered)
+					time.Sleep(25 * time.Second)
+					return nil
+				},
+			}
+			child := New[string, struct{}, *testRes](nil, Options{})
+			_, _, err := child.Section(context.Background(), "obj", TryIfIdle, func(context.Context) (*testRes, error) {
+				return childVal, nil
+			})
+			require.NoError(t, err)
+
+			var depReleased atomic.Bool
+			parentVal := &testRes{
+				id: "parent-runtime",
+				closeFn: func() error {
+					for {
+						cErr := child.Close(context.Background())
+						if !errors.Is(cErr, ErrIncomplete) {
+							if cErr == nil {
+								depReleased.Store(true)
+							}
+							return cErr
+						}
+					}
+				},
+			}
+			parent := New[string, struct{}, *testRes](nil, Options{})
+			_, _, err = parent.Section(context.Background(), "space", TryIfIdle, func(context.Context) (*testRes, error) {
+				return parentVal, nil
+			})
+			require.NoError(t, err)
+
+			start := time.Now()
+			shortCtx, shortCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer shortCancel()
+			err = parent.Close(shortCtx)
+			require.ErrorIs(t, err, ErrIncomplete)
+			<-childCloseEntered
+			assert.False(t, depReleased.Load())
+
+			outerCtx, outerCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer outerCancel()
+			require.NoError(t, parent.Close(outerCtx))
+			assert.Equal(t, 25*time.Second, time.Since(start))
+			assert.True(t, depReleased.Load())
+			assert.Equal(t, int32(1), childVal.closed.Load())
+			assert.Equal(t, int32(1), parentVal.closed.Load())
+			require.NoError(t, parent.Close(context.Background()))
 		})
-		require.NoError(t, err)
+	})
 
-		var depReleased atomic.Bool
-		parentVal := &testRes{
-			id: "parent-runtime",
-			closeFn: func() error {
-				cErr := child.Close(context.Background())
-				if cErr == nil {
-					depReleased.Store(true)
-				}
-				return cErr
-			},
-		}
-		parent := New[string, struct{}, *testRes](nil, Options{})
-		_, _, err = parent.Section(context.Background(), "space", TryIfIdle, func(context.Context) (*testRes, error) {
-			return parentVal, nil
+	t.Run("stored value close errors never leak ErrIncomplete after drain", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			errReal := errors.New("real child close error")
+			childVal := &testRes{
+				id: "slow-child",
+				closeFn: func() error {
+					time.Sleep(11 * time.Second)
+					return nil
+				},
+			}
+			child := New[string, struct{}, *testRes](nil, Options{})
+			_, _, err := child.Section(context.Background(), "obj", TryIfIdle, func(context.Context) (*testRes, error) {
+				return childVal, nil
+			})
+			require.NoError(t, err)
+
+			parent := New[string, struct{}, *testRes](nil, Options{})
+			for k, fn := range map[string]func() error{
+				"single-call": func() error { return child.Close(context.Background()) },
+				"joined": func() error {
+					return errors.Join(errors.Join(ErrIncomplete, context.DeadlineExceeded), errReal)
+				},
+				"wrapped": func() error { return fmt.Errorf("wrapped child: %w", ErrIncomplete) },
+			} {
+				v := &testRes{id: k, closeFn: fn}
+				_, _, err = parent.Section(context.Background(), k, TryIfIdle, func(context.Context) (*testRes, error) {
+					return v, nil
+				})
+				require.NoError(t, err)
+			}
+
+			outerCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			err = parent.Close(outerCtx)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrIncomplete)
+			require.ErrorIs(t, err, errReal)
+			assert.Contains(t, err.Error(), "wrapped child:")
+
+			// Subsequent Close calls also never report ErrIncomplete.
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+			require.NoError(t, child.Close(context.Background()))
+			err2 := parent.Close(context.Background())
+			require.Error(t, err2)
+			assert.NotErrorIs(t, err2, ErrIncomplete)
+			require.ErrorIs(t, err2, errReal)
+
+			// Sealed holder disposal via releaseTicketWithErr also scrubs ErrIncomplete.
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			c2 := New[string, struct{}, *testRes](nil, Options{})
+			secErr := make(chan error, 1)
+			go func() {
+				_, _, sErr := c2.Section(context.Background(), "k", Exclusive, func(context.Context) (*testRes, error) {
+					close(entered)
+					<-release
+					return &testRes{id: "late", closeFn: func() error { return ErrIncomplete }}, nil
+				})
+				secErr <- sErr
+			}()
+			<-entered
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- c2.Close(context.Background()) }()
+			synctest.Wait()
+			close(release)
+			require.ErrorIs(t, <-secErr, ErrClosed)
+			c2Err := <-closeDone
+			require.Error(t, c2Err)
+			assert.NotErrorIs(t, c2Err, ErrIncomplete)
 		})
-		require.NoError(t, err)
+	})
 
-		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-		defer cancel()
-		err = parent.Close(shortCtx)
-		require.ErrorIs(t, err, ErrIncomplete)
-		<-childCloseEntered
-		assert.False(t, depReleased.Load())
+	t.Run("scrubIncomplete runs outside lock and handles complex, empty, cyclic, and panicking errors", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			errReal := &customTypedErr{code: 42}
+			var c *Cache[string, struct{}, *testRes]
+			c = New[string, struct{}, *testRes](nil, Options{})
 
-		close(childCloseRelease)
-		require.NoError(t, parent.Close(context.Background()))
-		assert.True(t, depReleased.Load())
-		assert.Equal(t, int32(1), childVal.closed.Load())
-		assert.Equal(t, int32(1), parentVal.closed.Load())
+			// Custom error calling back into cache methods during detached Close must not deadlock.
+			reentrantErr := &callbackErr{
+				onIs: func(target error) bool {
+					_ = c.Len()
+					_, _ = c.Peek("reentrant", false)
+					return target == ErrIncomplete
+				},
+				onError: func() string {
+					_ = c.Len()
+					return "reentrant incomplete"
+				},
+			}
+			// Empty/all-nil multi-unwrap matching ErrIncomplete must remain non-nil.
+			emptyMulti := &callbackErr{
+				onIs:     func(target error) bool { return target == ErrIncomplete },
+				onError:  func() string { return "empty multi incomplete" },
+				onUnwrap: func() []error { return []error{nil} },
+			}
+			// Panicking error method must be recovered as ErrCallbackPanic without leaking lock/work.
+			panickyErr := &callbackErr{
+				onIs: func(error) bool { panic("error Is boom") },
+			}
+			// Single-wrap and multi-%w preserve outer message and sibling errors.
+			singleWrap := fmt.Errorf("outer single: %w", errors.Join(ErrIncomplete, errReal))
+			multiWrap := fmt.Errorf("outer multi: %w / %w", ErrIncomplete, errReal)
+
+			// Cyclic single-unwrap and branching cyclic multi-unwrap must terminate cleanly.
+			cyc1 := &singleCyclicErr{msg: "single cycle"}
+			cyc1.next = cyc1
+			var cyc2 *callbackErr
+			cyc2 = &callbackErr{
+				onIs:     func(target error) bool { return target == ErrIncomplete },
+				onError:  func() string { return "branching cycle" },
+				onUnwrap: func() []error { return []error{cyc2, cyc2} },
+			}
+
+			for k, errVal := range map[string]error{
+				"reentrant": reentrantErr,
+				"empty":     emptyMulti,
+				"panicky":   panickyErr,
+				"single":    singleWrap,
+				"multi":     multiWrap,
+				"cyc1":      cyc1,
+				"cyc2":      cyc2,
+			} {
+				v := &testRes{id: k, closeFn: func() error { return errVal }}
+				_, _, err := c.Section(context.Background(), k, TryIfIdle, func(context.Context) (*testRes, error) {
+					return v, nil
+				})
+				require.NoError(t, err)
+			}
+
+			// Also verify reentrant/panicking error inside sealed releaseTicketWithErr path.
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			secErr := make(chan error, 1)
+			go func() {
+				_, _, sErr := c.Section(context.Background(), "held", Exclusive, func(context.Context) (*testRes, error) {
+					close(entered)
+					<-release
+					return &testRes{
+						id: "held",
+						closeFn: func() error {
+							return &callbackErr{
+								onIs: func(target error) bool {
+									_ = c.Len()
+									return target == ErrIncomplete
+								},
+								onError: func() string { return "held reentrant" },
+							}
+						},
+					}, nil
+				})
+				secErr <- sErr
+			}()
+			<-entered
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- c.Close(context.Background()) }()
+			synctest.Wait()
+			close(release)
+			require.ErrorIs(t, <-secErr, ErrClosed)
+
+			gotErr := <-closeDone
+			require.Error(t, gotErr)
+			assert.NotErrorIs(t, gotErr, ErrIncomplete)
+			require.ErrorIs(t, gotErr, ErrCallbackPanic)
+			var typed *customTypedErr
+			require.ErrorAs(t, gotErr, &typed)
+			assert.Equal(t, 42, typed.code)
+			assert.Contains(t, gotErr.Error(), "reentrant incomplete")
+			assert.Contains(t, gotErr.Error(), "empty multi incomplete")
+			assert.Contains(t, gotErr.Error(), "outer single:")
+			assert.Contains(t, gotErr.Error(), "outer multi:")
+			assert.Contains(t, gotErr.Error(), "branching cycle")
+			assert.Contains(t, gotErr.Error(), "held reentrant")
+
+			// Directly verify singleWrap and multiWrap each preserve both message and errReal.
+			sw := scrubIncomplete(singleWrap)
+			assert.NotErrorIs(t, sw, ErrIncomplete)
+			require.ErrorIs(t, sw, errReal)
+			assert.Contains(t, sw.Error(), "outer single:")
+
+			mw := scrubIncomplete(multiWrap)
+			assert.NotErrorIs(t, mw, ErrIncomplete)
+			require.ErrorIs(t, mw, errReal)
+			assert.Contains(t, mw.Error(), "outer multi:")
+
+			em := scrubIncomplete(emptyMulti)
+			require.Error(t, em)
+			assert.NotErrorIs(t, em, ErrIncomplete)
+			assert.Equal(t, "empty multi incomplete", em.Error())
+		})
 	})
 }

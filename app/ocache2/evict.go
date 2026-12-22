@@ -86,7 +86,9 @@ func (c *Cache[K, A, V]) sweepIdle(now time.Time, cand []gcCandidate[K, V]) (out
 		c.work.Add(1)
 		c.mu.Unlock()
 
-		_, _ = c.finishClaim(item.key, e, t, true)
+		if _, err := c.finishClaim(item.key, e, t, true); err != nil {
+			c.warnClose("gc close error", item.key, err)
+		}
 	}
 	clear(cand)
 	return cand[:0]
@@ -108,43 +110,32 @@ func (c *Cache[K, A, V]) finishClaim(
 		}
 	}()
 
-	tc, isTry := any(ent.value).(TryCloser)
-	if !isTry {
-		finalErr = closeValue(ent.value)
-		released = true
-		c.releaseTicketWithErr(key, t, finalErr)
-		if isGC {
-			c.countGC(1)
-		}
-		return true, finalErr
+	var res tryCloseResult
+	if tc, isTry := any(ent.value).(TryCloser); isTry {
+		res = callTryClose(tc, c.ttl)
+	} else {
+		res = tryCloseResult{closed: true, err: closeValue(ent.value)}
 	}
-
-	res := callTryClose(tc, c.ttl)
-	if res.panicked || res.closed {
-		finalErr = res.err
-		released = true
-		c.releaseTicketWithErr(key, t, finalErr)
-		if isGC {
-			c.countGC(1)
+	if !res.closed && !res.panicked {
+		// Vetoed: restore with original timestamp while open, or escalate to forced Close if sealed.
+		c.mu.Lock()
+		if c.ready != nil {
+			c.ready[key] = ent
+			released = true
+			c.locks.leave(key, t)
+			c.work.Done()
+			c.mu.Unlock()
+			return false, res.err
 		}
-		return true, finalErr
-	}
-
-	// Vetoed: restore with original timestamp while open, or escalate to forced Close if sealed.
-	c.mu.Lock()
-	if c.ready != nil {
-		c.ready[key] = ent
-		released = true
-		c.locks.leave(key, t)
-		c.work.Done()
 		c.mu.Unlock()
-		return false, res.err
+		res.err = joinErrors(res.err, closeValue(ent.value))
 	}
-	c.mu.Unlock()
 
-	closeErr := closeValue(ent.value)
-	finalErr = joinErrors(res.err, closeErr)
+	finalErr = res.err
 	released = true
 	c.releaseTicketWithErr(key, t, finalErr)
+	if isGC && (res.closed || res.panicked) {
+		c.countGC(1)
+	}
 	return true, finalErr
 }

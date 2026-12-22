@@ -3,6 +3,9 @@ package ocache2
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -10,6 +13,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestGC_ExpiryVetoTouchAndDisabled(t *testing.T) {
@@ -61,7 +67,7 @@ func TestGC_ExpiryVetoTouchAndDisabled(t *testing.T) {
 		assert.Equal(t, int32(0), r2.tryClosed.Load())
 	})
 
-	t.Run("disabled GC starts no ticker and clamps negative TTL", func(t *testing.T) {
+	t.Run("disabled GC starts no ticker and preserves negative TTL", func(t *testing.T) {
 		c1 := New[string, struct{}, *testRes](nil, Options{TTL: time.Minute, GCPeriod: 0})
 		assert.False(t, c1.hasTicker)
 		require.NoError(t, c1.Close(context.Background()))
@@ -80,8 +86,221 @@ func TestGC_ExpiryVetoTouchAndDisabled(t *testing.T) {
 		removed, err := c3.TryRemove("k")
 		require.NoError(t, err)
 		assert.True(t, removed)
-		assert.Equal(t, int64(0), res.lastTTL.Load())
+		assert.Equal(t, int64(-5*time.Second), res.lastTTL.Load())
 		require.NoError(t, c3.Close(context.Background()))
+	})
+}
+
+func TestGC_GetHitRefreshesTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		res := &testRes{id: "hot"}
+		c := New(func(context.Context, string, struct{}) (*testRes, error) {
+			return res, nil
+		}, Options{TTL: time.Minute, GCPeriod: 20 * time.Second})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		got, err := c.Get(context.Background(), "k", struct{}{})
+		require.NoError(t, err)
+		require.Same(t, res, got)
+
+		time.Sleep(50 * time.Second)
+		synctest.Wait()
+		// Refresh exclusively through Get (not Peek).
+		got, err = c.Get(context.Background(), "k", struct{}{})
+		require.NoError(t, err)
+		require.Same(t, res, got)
+
+		time.Sleep(20 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, int32(0), res.tryClosed.Load())
+		_, st := c.Peek("k", false)
+		assert.Equal(t, Hit, st)
+
+		time.Sleep(50 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, int32(1), res.tryClosed.Load())
+		_, st = c.Peek("k", false)
+		assert.Equal(t, Miss, st)
+	})
+}
+
+func TestGC_LogsDisposalErrorsAndPanics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		errTry := errors.New("gc tryclose fail")
+		errVeto := errors.New("gc veto fail")
+		errCloseOnly := errors.New("gc close-only fail")
+
+		var vetoOnce atomic.Bool
+		vetoOnce.Store(true)
+		c := New[string, struct{}, any](nil, Options{
+			TTL:      10 * time.Second,
+			GCPeriod: 5 * time.Second,
+			Logger:   zap.New(core),
+		})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		_, _, err := c.Section(context.Background(), "k-try", TryIfIdle, func(context.Context) (any, error) {
+			return &testRes{id: "try", tryCloseFn: func(time.Duration) (bool, error) { return true, errTry }}, nil
+		})
+		require.NoError(t, err)
+		_, _, err = c.Section(context.Background(), "k-veto", TryIfIdle, func(context.Context) (any, error) {
+			return &testRes{id: "veto", tryCloseFn: func(time.Duration) (bool, error) {
+				if vetoOnce.Swap(false) {
+					return false, errVeto
+				}
+				return true, nil
+			}}, nil
+		})
+		require.NoError(t, err)
+		_, _, err = c.Section(context.Background(), "k-panic", TryIfIdle, func(context.Context) (any, error) {
+			return &testRes{id: "panic", tryCloseFn: func(time.Duration) (bool, error) { panic("gc boom") }}, nil
+		})
+		require.NoError(t, err)
+		_, _, err = c.Section(context.Background(), "k-close", TryIfIdle, func(context.Context) (any, error) {
+			return &closeOnlyErrRes{err: errCloseOnly}, nil
+		})
+		require.NoError(t, err)
+
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+
+		entries := logs.All()
+		require.GreaterOrEqual(t, len(entries), 4)
+		gotByKey := make(map[string]string, len(entries))
+		for _, e := range entries {
+			ctxMap := e.ContextMap()
+			key, _ := ctxMap["key"].(string)
+			errStr, _ := ctxMap["error"].(string)
+			gotByKey[key] = errStr
+		}
+		assert.Contains(t, gotByKey["k-try"], errTry.Error())
+		assert.Contains(t, gotByKey["k-veto"], errVeto.Error())
+		assert.Contains(t, gotByKey["k-panic"], ErrCallbackPanic.Error())
+		assert.Contains(t, gotByKey["k-close"], errCloseOnly.Error())
+	})
+
+	t.Run("zero-value and panicking logger do not stop GC ticker", func(t *testing.T) {
+		for _, l := range []*zap.Logger{
+			{},
+			zap.New(&hookZapCore{onWrite: func(zapcore.Entry, []zapcore.Field) error { panic("gc core boom") }}),
+		} {
+			synctest.Test(t, func(t *testing.T) {
+				c := New[string, struct{}, *testRes](nil, Options{
+					TTL:      10 * time.Second,
+					GCPeriod: 5 * time.Second,
+					Logger:   l,
+				})
+				defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+				r1 := &testRes{id: "a", tryCloseFn: func(time.Duration) (bool, error) { return true, errors.New("fail-a") }}
+				_, _, err := c.Section(context.Background(), "a", TryIfIdle, func(context.Context) (*testRes, error) {
+					return r1, nil
+				})
+				require.NoError(t, err)
+				time.Sleep(15 * time.Second)
+				synctest.Wait()
+				assert.Equal(t, int32(1), r1.tryClosed.Load())
+
+				r2 := &testRes{id: "b"}
+				_, _, err = c.Section(context.Background(), "b", TryIfIdle, func(context.Context) (*testRes, error) {
+					return r2, nil
+				})
+				require.NoError(t, err)
+				time.Sleep(15 * time.Second)
+				synctest.Wait()
+				assert.Equal(t, int32(1), r2.tryClosed.Load())
+			})
+		}
+	})
+}
+
+func runPanicNilChecks(t *testing.T) {
+	t.Helper()
+
+	c1 := New[string, struct{}, *nilPanicTryRes](nil, Options{})
+	defer func() { require.NoError(t, c1.Close(context.Background())) }()
+	v := &nilPanicTryRes{}
+	_, _, err := c1.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*nilPanicTryRes, error) {
+		return v, nil
+	})
+	require.NoError(t, err)
+	removed, err := c1.TryRemove("k")
+	assert.True(t, removed)
+	require.ErrorIs(t, err, ErrCallbackPanic)
+	assert.True(t, v.consumed.Load())
+	assert.Equal(t, int32(0), v.closed.Load())
+	_, st := c1.Peek("k", false)
+	assert.Equal(t, Miss, st)
+
+	c2 := New[string, struct{}, *testRes](nil, Options{})
+	defer func() { require.NoError(t, c2.Close(context.Background())) }()
+	bad := &testRes{id: "bad", closeFn: func() error { panic(nil) }}
+	_, _, err = c2.Section(context.Background(), "k", TryIfIdle, func(context.Context) (*testRes, error) {
+		return bad, nil
+	})
+	require.NoError(t, err)
+	_, ran, err := c2.Section(context.Background(), "k", Exclusive, func(context.Context) (*testRes, error) {
+		assert.Fail(t, "fn must not run after panicking Close")
+		return nil, nil
+	})
+	assert.False(t, ran)
+	require.ErrorIs(t, err, ErrCallbackPanic)
+
+	c3 := New(func(context.Context, string, struct{}) (*testRes, error) {
+		panic(nil)
+	}, Options{})
+	defer func() { require.NoError(t, c3.Close(context.Background())) }()
+	_, err = c3.Get(context.Background(), "k", struct{}{})
+	require.ErrorIs(t, err, ErrLoadPanic)
+
+	scrubbed := scrubIncomplete(&callbackErr{
+		onIs: func(error) bool { panic(nil) },
+	})
+	require.ErrorIs(t, scrubbed, ErrCallbackPanic)
+	assert.NotErrorIs(t, scrubbed, ErrIncomplete)
+
+	assert.Equal(t, "<panic formatting panic value>", formatPanicValue(nestedPanicStringer{}))
+	_ = formatPanicValue(hostilePanicVal{onString: func() string { panic(nil) }})
+}
+
+func TestPanicNil_CallbacksAndLoader(t *testing.T) {
+	if os.Getenv("OCACHE2_TEST_PANICNIL") == "1" {
+		recovered := func() (r any) {
+			defer func() { r = recover() }()
+			panic(nil)
+		}()
+		require.Nil(t, recovered, "GODEBUG=panicnil=1 must yield recover()==nil")
+		runPanicNilChecks(t)
+		return
+	}
+
+	runPanicNilChecks(t)
+
+	t.Run("GODEBUG=panicnil=1", func(t *testing.T) {
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		cmd := exec.Command(exe, "-test.run=^TestPanicNil_CallbacksAndLoader$", "-test.count=1")
+		env := append([]string(nil), os.Environ()...)
+		godebugSet := false
+		for i, kv := range env {
+			if strings.HasPrefix(kv, "GODEBUG=") {
+				val := strings.TrimPrefix(kv, "GODEBUG=")
+				if val == "" {
+					env[i] = "GODEBUG=panicnil=1"
+				} else {
+					env[i] = "GODEBUG=" + val + ",panicnil=1"
+				}
+				godebugSet = true
+				break
+			}
+		}
+		if !godebugSet {
+			env = append(env, "GODEBUG=panicnil=1")
+		}
+		cmd.Env = append(env, "OCACHE2_TEST_PANICNIL=1")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "subprocess output:\n%s", string(out))
 	})
 }
 
@@ -169,6 +388,8 @@ func TestGC_NonTryCloserAndStopMidSweep(t *testing.T) {
 			// One entry was evicted by GC TryClose, the other by detached Close (never both).
 			assert.Equal(t, int32(1), rA.tryClosed.Load()+rB.tryClosed.Load())
 			assert.Equal(t, int32(1), rA.closed.Load()+rB.closed.Load())
+			assert.Equal(t, int32(1), rA.tryClosed.Load()+rA.closed.Load())
+			assert.Equal(t, int32(1), rB.tryClosed.Load()+rB.closed.Load())
 		})
 	})
 }
@@ -432,6 +653,50 @@ func TestTryRemove_DuringGCAndWithQueuedWriter(t *testing.T) {
 		assert.False(t, removed)
 		assert.Equal(t, int32(0), res2.tryClosed.Load())
 		c.releaseTicket("k2", tk)
+	})
+}
+
+func TestTryRemove_RefusesLoadingKeyAndLeavesFlightJoinable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		started := make(chan struct{})
+		release := make(chan struct{})
+		res := &testRes{id: "loading"}
+
+		c := New(func(context.Context, string, struct{}) (*testRes, error) {
+			calls.Add(1)
+			close(started)
+			<-release
+			return res, nil
+		}, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		g1 := make(chan resOut, 1)
+		go func() {
+			v, err := c.Get(context.Background(), "k", struct{}{})
+			g1 <- resOut{val: v, err: err}
+		}()
+		<-started
+
+		// TryRemove on a loading key must return (false, nil), never ErrMissing.
+		removed, err := c.TryRemove("k")
+		require.NoError(t, err)
+		assert.False(t, removed)
+
+		g2 := make(chan resOut, 1)
+		go func() {
+			v, err := c.Get(context.Background(), "k", struct{}{})
+			g2 <- resOut{val: v, err: err}
+		}()
+		synctest.Wait()
+
+		close(release)
+		o1, o2 := <-g1, <-g2
+		require.NoError(t, o1.err)
+		require.NoError(t, o2.err)
+		assert.Same(t, res, o1.val)
+		assert.Same(t, res, o2.val)
+		assert.Equal(t, int32(1), calls.Load())
 	})
 }
 

@@ -72,8 +72,10 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 
 		_, err := c1.Get(context.Background(), "k", struct{}{})
 		require.NoError(t, err)
+		assert.Equal(t, 2.0, counterVal(cols.Hit))
 		_, err = c1.Pick(context.Background(), "k")
 		require.NoError(t, err)
+		assert.Equal(t, 3.0, counterVal(cols.Hit))
 		_, st := c1.Peek("k", false)
 		assert.Equal(t, Hit, st)
 		assert.Equal(t, 3.0, counterVal(cols.Hit))
@@ -106,6 +108,15 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 		current.Store(c2)
 		require.NoError(t, c1.Close(context.Background()))
 
+		_, _, err = c2.Section(context.Background(), "z", TryIfIdle, func(context.Context) (*testRes, error) {
+			return &testRes{id: "z"}, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1.0, gaugeVal(cols.Size))
+		_, _, err = c2.Section(context.Background(), "z", Exclusive, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 0.0, gaugeVal(cols.Size))
+
 		_, err = c2.Get(context.Background(), "x", struct{}{})
 		require.ErrorIs(t, err, ErrMissing)
 		_, err = c2.Get(context.Background(), "y", struct{}{})
@@ -114,16 +125,23 @@ func TestMetrics_AccountingAndGenerationSwap(t *testing.T) {
 
 		mfs, err := reg.Gather()
 		require.NoError(t, err)
-		names := make([]string, 0, len(mfs))
+		values := make(map[string]float64, len(mfs))
 		for _, mf := range mfs {
-			names = append(names, mf.GetName())
+			require.Len(t, mf.GetMetric(), 1)
+			m := mf.GetMetric()[0]
+			switch {
+			case m.GetCounter() != nil:
+				values[mf.GetName()] = m.GetCounter().GetValue()
+			case m.GetGauge() != nil:
+				values[mf.GetName()] = m.GetGauge().GetValue()
+			}
 		}
-		assert.ElementsMatch(t, []string{
-			"net_pool_cache_hit",
-			"net_pool_cache_miss",
-			"net_pool_cache_gc",
-			"net_pool_cache_size",
-		}, names)
+		assert.Equal(t, map[string]float64{
+			"net_pool_cache_hit":  3.0,
+			"net_pool_cache_miss": 3.0,
+			"net_pool_cache_gc":   1.0,
+			"net_pool_cache_size": 0.0,
+		}, values)
 
 		require.NoError(t, c2.Close(context.Background()))
 	})
@@ -250,6 +268,44 @@ func TestMetrics_HostileCounterPanicUnregistersWaiter(t *testing.T) {
 			out := <-starterDone
 			require.NoError(t, out.err)
 			assert.Same(t, res, out.val)
+		})
+	})
+
+	t.Run("GC counter panic is recovered and ticker stays alive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var gcCalls atomic.Int32
+			gc := &hostileCounter{
+				onInc: func() {
+					gcCalls.Add(1)
+					panic("gc counter boom")
+				},
+			}
+			c := New[string, struct{}, *testRes](nil, Options{
+				TTL:      10 * time.Second,
+				GCPeriod: 5 * time.Second,
+				Metrics:  &PrometheusCollectors{GC: gc},
+			})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			a := &testRes{id: "a"}
+			_, _, err := c.Section(context.Background(), "a", TryIfIdle, func(context.Context) (*testRes, error) {
+				return a, nil
+			})
+			require.NoError(t, err)
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			assert.Equal(t, int32(1), a.tryClosed.Load())
+			assert.Equal(t, int32(1), gcCalls.Load())
+
+			b := &testRes{id: "b"}
+			_, _, err = c.Section(context.Background(), "b", TryIfIdle, func(context.Context) (*testRes, error) {
+				return b, nil
+			})
+			require.NoError(t, err)
+			time.Sleep(15 * time.Second)
+			synctest.Wait()
+			assert.Equal(t, int32(1), b.tryClosed.Load())
+			assert.Equal(t, int32(2), gcCalls.Load())
 		})
 	})
 }

@@ -13,6 +13,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestGet_SharedFlightAndError(t *testing.T) {
@@ -169,8 +172,10 @@ func TestGet_TypedInputFirstWinsAndNoCallerCtxValues(t *testing.T) {
 		gotCtxVal := make(chan any, 1)
 		release := make(chan struct{})
 		res := &testRes{id: "loaded"}
+		var loadCalls atomic.Int32
 
 		c := New(func(ctx context.Context, _ string, in loadInput) (*testRes, error) {
+			loadCalls.Add(1)
 			gotInput <- in
 			gotCtxVal <- ctx.Value(ctxKey{})
 			<-release
@@ -200,6 +205,7 @@ func TestGet_TypedInputFirstWinsAndNoCallerCtxValues(t *testing.T) {
 		require.NoError(t, o2.err)
 		assert.Same(t, res, o1.val)
 		assert.Same(t, res, o2.val)
+		assert.Equal(t, int32(1), loadCalls.Load())
 	})
 }
 
@@ -337,7 +343,9 @@ func TestGet_LoaderPanicAndGoexit(t *testing.T) {
 				close(started)
 				<-release
 				panic(hostilePanicVal{onString: func() string {
-					_, _ = c.Peek("k", false)
+					// Pick blocks if formatting happened while the flight still held "k".
+					_, pickErr := c.Pick(context.Background(), "k")
+					assert.ErrorIs(t, pickErr, ErrMissing)
 					return "hostile-detail"
 				}})
 			case 2:
@@ -375,6 +383,46 @@ func TestGet_LoaderPanicAndGoexit(t *testing.T) {
 		got, err := c.Get(context.Background(), "k", struct{}{})
 		require.NoError(t, err)
 		assert.Same(t, okRes, got)
+	})
+}
+
+func TestGet_SharedPanicErrorConcurrentFormatting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := 0
+		started := make(chan struct{})
+		release := make(chan struct{})
+		c := New(func(context.Context, string, struct{}) (*testRes, error) {
+			close(started)
+			<-release
+			panic(statefulStringer{n: &n})
+		}, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		e1 := make(chan error, 1)
+		e2 := make(chan error, 1)
+		go func() { _, e := c.Get(context.Background(), "k", struct{}{}); e1 <- e }()
+		<-started
+		go func() { _, e := c.Get(context.Background(), "k", struct{}{}); e2 <- e }()
+		synctest.Wait()
+		close(release)
+
+		err1, err2 := <-e1, <-e2
+		require.ErrorIs(t, err1, ErrLoadPanic)
+		assert.Same(t, err1, err2)
+
+		var wg sync.WaitGroup
+		msgs := make([]string, 2)
+		for i, e := range []error{err1, err2} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				msgs[i] = e.Error()
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, msgs[0], msgs[1])
+		assert.Contains(t, msgs[0], "stateful")
+		assert.Equal(t, 1, n)
 	})
 }
 
@@ -466,11 +514,39 @@ func TestGet_NilAndTypedNilValues(t *testing.T) {
 
 func TestGet_NilLoader(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := New[string, struct{}, *testRes](nil, Options{})
+		cols := NewPrometheusCollectors("nil", "loader", nil)
+		c := New[string, struct{}, *testRes](nil, Options{Metrics: &cols})
 		defer func() { require.NoError(t, c.Close(context.Background())) }()
 
 		_, err := c.Get(context.Background(), "absent", struct{}{})
 		require.ErrorIs(t, err, ErrMissing)
+		assert.Equal(t, 1.0, counterVal(cols.Miss))
+
+		// Cancelled ctx on a settled nil-loader absence returns ErrMissing and counts a miss.
+		canceled, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = c.Get(canceled, "absent", struct{}{})
+		require.ErrorIs(t, err, ErrMissing)
+		assert.Equal(t, 2.0, counterVal(cols.Miss))
+
+		// Cancelled ctx on a busy key refuses waiting with ctx.Err() without counting a miss.
+		secEntered := make(chan struct{})
+		secRelease := make(chan struct{})
+		secDone := make(chan error, 1)
+		go func() {
+			_, _, sErr := c.Section(context.Background(), "busy", Exclusive, func(context.Context) (*testRes, error) {
+				close(secEntered)
+				<-secRelease
+				return nil, nil
+			})
+			secDone <- sErr
+		}()
+		<-secEntered
+		_, err = c.Get(canceled, "busy", struct{}{})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, 2.0, counterVal(cols.Miss))
+		close(secRelease)
+		require.NoError(t, <-secDone)
 
 		tryEntered := make(chan struct{})
 		tryRelease := make(chan bool)
@@ -773,6 +849,344 @@ func TestGet_DelayedVerdict(t *testing.T) {
 		// Unblock Getter 2 while c.ready["k"] holds freshRes; it must still receive errOrig.
 		close(releaseHit)
 		require.ErrorIs(t, <-g2Err, errOrig)
+	})
+}
+
+func TestGet_RetiredFlightResultRetriesOrSeesReplacement(t *testing.T) {
+	t.Run("reloads when watcher removes flight result before joiner reads it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r1 := &testRes{id: "r1"}
+			r2 := &testRes{id: "r2"}
+			var attempts atomic.Int32
+			started := make(chan struct{})
+			releaseLoad := make(chan struct{})
+			hitEntered := make(chan struct{})
+			releaseHit := make(chan struct{})
+			var blockOnce atomic.Bool
+			blockOnce.Store(true)
+
+			hitCounter := &hostileCounter{
+				onInc: func() {
+					if blockOnce.Swap(false) {
+						close(hitEntered)
+						<-releaseHit
+					}
+				},
+			}
+
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				if attempts.Add(1) == 1 {
+					close(started)
+					<-releaseLoad
+					return r1, nil
+				}
+				return r2, nil
+			}, Options{Metrics: &PrometheusCollectors{Hit: hitCounter}})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			g1 := make(chan resOut, 1)
+			go func() { v, err := c.Get(context.Background(), "k", struct{}{}); g1 <- resOut{val: v, err: err} }()
+			<-started
+
+			g2 := make(chan resOut, 1)
+			go func() { v, err := c.Get(context.Background(), "k", struct{}{}); g2 <- resOut{val: v, err: err} }()
+			<-hitEntered
+
+			close(releaseLoad)
+			o1 := <-g1
+			require.NoError(t, o1.err)
+			require.Same(t, r1, o1.val)
+
+			// Watcher removes and closes r1 before g2 wakes in waitFlight.
+			require.NoError(t, c.RemoveSame(context.Background(), "k", r1))
+			assert.Equal(t, int32(1), r1.closed.Load())
+
+			close(releaseHit)
+			o2 := <-g2
+			require.NoError(t, o2.err)
+			assert.Same(t, r2, o2.val)
+			assert.Equal(t, int32(2), attempts.Load())
+		})
+	})
+
+	t.Run("returns replacement when flight result was removed and replaced", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			r1 := &testRes{id: "r1"}
+			rSeed := &testRes{id: "seed"}
+			var attempts atomic.Int32
+			started := make(chan struct{})
+			releaseLoad := make(chan struct{})
+			hitEntered := make(chan struct{})
+			releaseHit := make(chan struct{})
+			var blockOnce atomic.Bool
+			blockOnce.Store(true)
+
+			hitCounter := &hostileCounter{
+				onInc: func() {
+					if blockOnce.Swap(false) {
+						close(hitEntered)
+						<-releaseHit
+					}
+				},
+			}
+
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				attempts.Add(1)
+				close(started)
+				<-releaseLoad
+				return r1, nil
+			}, Options{Metrics: &PrometheusCollectors{Hit: hitCounter}})
+			defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+			g1 := make(chan resOut, 1)
+			go func() { v, err := c.Get(context.Background(), "k", struct{}{}); g1 <- resOut{val: v, err: err} }()
+			<-started
+
+			g2 := make(chan resOut, 1)
+			go func() { v, err := c.Get(context.Background(), "k", struct{}{}); g2 <- resOut{val: v, err: err} }()
+			<-hitEntered
+
+			close(releaseLoad)
+			o1 := <-g1
+			require.NoError(t, o1.err)
+			require.Same(t, r1, o1.val)
+
+			require.NoError(t, c.RemoveSame(context.Background(), "k", r1))
+			_, ran, err := c.Section(context.Background(), "k", IfAbsent, func(context.Context) (*testRes, error) {
+				return rSeed, nil
+			})
+			require.NoError(t, err)
+			require.True(t, ran)
+
+			close(releaseHit)
+			o2 := <-g2
+			require.NoError(t, o2.err)
+			assert.Same(t, rSeed, o2.val)
+			assert.Equal(t, int32(1), attempts.Load())
+		})
+	})
+}
+
+func TestGet_RevokedLoadKeepsKeyAndClearsSharing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		core, logs := observer.New(zap.WarnLevel)
+		errLate := errors.New("late revoked close fail")
+		lateVal := &testRes{id: "late", closeFn: func() error { return errLate }}
+		freshVal := &testRes{id: "fresh"}
+
+		var loadCalls atomic.Int32
+		started1 := make(chan struct{})
+		release1 := make(chan struct{})
+
+		c := New(func(context.Context, string, struct{}) (*testRes, error) {
+			if loadCalls.Add(1) == 1 {
+				close(started1)
+				<-release1
+				return lateVal, nil
+			}
+			return freshVal, nil
+		}, Options{Logger: zap.New(core)})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		g1Err := make(chan error, 1)
+		go func() { _, e := c.Get(ctx1, "k", struct{}{}); g1Err <- e }()
+		<-started1
+
+		cancel1()
+		require.ErrorIs(t, <-g1Err, context.Canceled)
+
+		// Abandoned flight must no longer be joinable, yet must still retain the key.
+		c.mu.Lock()
+		head := c.locks.front("k")
+		var shared *flight[*testRes]
+		if head != nil {
+			shared = head.shared
+		}
+		c.mu.Unlock()
+		require.NotNil(t, head)
+		assert.Nil(t, shared)
+
+		g2 := make(chan resOut, 1)
+		go func() { v, e := c.Get(context.Background(), "k", struct{}{}); g2 <- resOut{val: v, err: e} }()
+		synctest.Wait()
+		assert.Equal(t, int32(1), loadCalls.Load())
+
+		close(release1)
+		o2 := <-g2
+		require.NoError(t, o2.err)
+		assert.Same(t, freshVal, o2.val)
+		assert.Equal(t, int32(2), loadCalls.Load())
+		assert.Equal(t, int32(1), lateVal.closed.Load())
+
+		entries := logs.All()
+		require.Len(t, entries, 1)
+		assert.Equal(t, "k", entries[0].ContextMap()["key"])
+		assert.Contains(t, entries[0].ContextMap()["error"], errLate.Error())
+	})
+
+	t.Run("Close waits for open-cache revoked load warnClose and hostile logger does not crash", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			logEntered := make(chan struct{})
+			logRelease := make(chan struct{})
+			var logDone atomic.Bool
+			core := &hookZapCore{
+				onWrite: func(zapcore.Entry, []zapcore.Field) error {
+					close(logEntered)
+					<-logRelease
+					logDone.Store(true)
+					return nil
+				},
+			}
+			started := make(chan struct{})
+			release := make(chan struct{})
+			lateVal := &testRes{id: "late", closeFn: func() error { return errors.New("late err") }}
+			c := New(func(context.Context, string, struct{}) (*testRes, error) {
+				close(started)
+				<-release
+				return lateVal, nil
+			}, Options{Logger: zap.New(core)})
+
+			ctx1, cancel1 := context.WithCancel(context.Background())
+			g1Err := make(chan error, 1)
+			go func() { _, e := c.Get(ctx1, "k", struct{}{}); g1Err <- e }()
+			<-started
+			cancel1()
+			require.ErrorIs(t, <-g1Err, context.Canceled)
+
+			close(release)
+			<-logEntered
+
+			shortCtx, shortCancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+			defer shortCancel()
+			// Close must wait for warnClose while job.ticket is still held (no immediateDrain).
+			require.ErrorIs(t, c.Close(shortCtx), ErrIncomplete)
+			assert.False(t, logDone.Load())
+
+			close(logRelease)
+			require.Error(t, c.Close(context.Background()))
+			assert.True(t, logDone.Load())
+
+			// Zero-value &zap.Logger{} (nil core) and panicking zap.Core are safely handled.
+			for _, l := range []*zap.Logger{
+				{},
+				zap.New(&hookZapCore{onWrite: func(zapcore.Entry, []zapcore.Field) error { panic("core boom") }}),
+			} {
+				s2 := make(chan struct{})
+				r2 := make(chan struct{})
+				c2 := New(func(context.Context, string, struct{}) (*testRes, error) {
+					close(s2)
+					<-r2
+					return &testRes{id: "late2", closeFn: func() error { return errors.New("err2") }}, nil
+				}, Options{Logger: l})
+				ctx2, cancel2 := context.WithCancel(context.Background())
+				e2 := make(chan error, 1)
+				go func() { _, e := c2.Get(ctx2, "k", struct{}{}); e2 <- e }()
+				<-s2
+				cancel2()
+				require.ErrorIs(t, <-e2, context.Canceled)
+				close(r2)
+				synctest.Wait()
+				require.NoError(t, c2.Close(context.Background()))
+			}
+		})
+	})
+}
+
+func TestPick_DoesNotSustainLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan context.Context, 1)
+		c := New(func(ctx context.Context, _ string, _ struct{}) (*testRes, error) {
+			started <- ctx
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		g1Err := make(chan error, 1)
+		go func() { _, e := c.Get(ctx1, "k", struct{}{}); g1Err <- e }()
+		workCtx := <-started
+
+		pickErr := make(chan error, 1)
+		go func() { _, e := c.Pick(context.Background(), "k"); pickErr <- e }()
+		synctest.Wait()
+
+		cancel1()
+		require.ErrorIs(t, <-g1Err, context.Canceled)
+		require.ErrorIs(t, <-pickErr, ErrMissing)
+		require.ErrorIs(t, workCtx.Err(), context.Canceled)
+	})
+}
+
+func TestPublish_TimestampStampedUnderLock(t *testing.T) {
+	const stall = 80 * time.Millisecond
+
+	t.Run("section publication", func(t *testing.T) {
+		c := New[string, struct{}, *testRes](nil, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		returning := make(chan struct{})
+		locked := make(chan struct{})
+		v := &testRes{id: "sec"}
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := c.Section(context.Background(), "k", Exclusive, func(context.Context) (*testRes, error) {
+				close(returning)
+				<-locked
+				return v, nil
+			})
+			done <- err
+		}()
+		<-returning
+		c.mu.Lock()
+		close(locked)
+		time.Sleep(stall)
+		unlockAt := time.Now()
+		c.mu.Unlock()
+
+		require.NoError(t, <-done)
+		c.mu.Lock()
+		ent := c.ready["k"]
+		var used time.Time
+		if ent != nil {
+			used = ent.used
+		}
+		c.mu.Unlock()
+		require.NotNil(t, ent)
+		assert.False(t, used.Before(unlockAt))
+	})
+
+	t.Run("load publication", func(t *testing.T) {
+		returning := make(chan struct{})
+		locked := make(chan struct{})
+		v := &testRes{id: "load"}
+		c := New(func(context.Context, string, struct{}) (*testRes, error) {
+			close(returning)
+			<-locked
+			return v, nil
+		}, Options{})
+		defer func() { require.NoError(t, c.Close(context.Background())) }()
+
+		done := make(chan error, 1)
+		go func() { _, err := c.Get(context.Background(), "k", struct{}{}); done <- err }()
+		<-returning
+		c.mu.Lock()
+		close(locked)
+		time.Sleep(stall)
+		unlockAt := time.Now()
+		c.mu.Unlock()
+
+		require.NoError(t, <-done)
+		c.mu.Lock()
+		ent := c.ready["k"]
+		var used time.Time
+		if ent != nil {
+			used = ent.used
+		}
+		c.mu.Unlock()
+		require.NotNil(t, ent)
+		assert.False(t, used.Before(unlockAt))
 	})
 }
 

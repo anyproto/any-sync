@@ -11,17 +11,11 @@ type sectionAcquire[V any] struct {
 	hasValue bool
 }
 
-type ticketWaitReq[K comparable, V any] struct {
-	predDone   <-chan struct{}
-	callerDone <-chan struct{}
-	ticket     *ticket[flight[V]]
-	key        K
-}
-
 // Section owns key while fn runs on the caller's goroutine. A successful
 // non-zero result is published atomically as the key is released; a zero result
-// leaves the key empty. Conditional modes return an existing value with
-// ran=false. A nil fn is permitted only with Exclusive and performs removal.
+// leaves the key empty. If fn returns a non-nil error, the caller retains
+// ownership of any returned value. Conditional modes return an existing value
+// with ran=false. A nil fn is permitted only with Exclusive and performs removal.
 func (c *Cache[K, A, V]) Section(
 	ctx context.Context,
 	key K,
@@ -35,13 +29,12 @@ func (c *Cache[K, A, V]) Section(
 		return value, false, errNilSectionFn
 	}
 	ctx = normalizeCtx(ctx)
-	callerDone := ctx.Done()
 
 	var acq sectionAcquire[V]
 	if mode == TryIfIdle {
-		acq, err = c.acquireTrySection(ctx, key, callerDone)
+		acq, err = c.acquireTrySection(ctx, key)
 	} else {
-		acq, err = c.acquireSection(ctx, key, mode, callerDone)
+		acq, err = c.acquireSection(ctx, key, mode)
 	}
 	if err != nil {
 		return value, false, err
@@ -60,46 +53,11 @@ func (c *Cache[K, A, V]) Section(
 // value is the exact same non-nil pointer instance as want.
 func (c *Cache[K, A, V]) RemoveSame(ctx context.Context, key K, want V) (err error) {
 	ctx = normalizeCtx(ctx)
-	callerDone := ctx.Done()
-	tag := reentrantTagFrom(ctx)
-
-	c.mu.Lock()
-	if c.ready == nil {
-		c.mu.Unlock()
-		return ErrClosed
-	}
-	if head := c.locks.front(key); head != nil && c.isReentrant(tag, head.done) {
-		c.mu.Unlock()
-		return ErrReentrant
-	}
-	if isCanceled(callerDone) {
-		c.mu.Unlock()
-		return ctx.Err()
-	}
-	if c.locks.front(key) == nil {
-		e := c.ready[key]
-		if e == nil || !samePointer(e.value, want) {
-			c.mu.Unlock()
-			return nil
-		}
-	}
-	t, pred := c.locks.reserve(key)
-	c.work.Add(1)
-	if pred != nil {
-		predDone := pred.done
-		c.mu.Unlock()
-		ok, closed := c.waitTicketHead(ticketWaitReq[K, V]{
-			predDone:   predDone,
-			callerDone: callerDone,
-			ticket:     t,
-			key:        key,
-		})
-		if !ok {
-			if closed {
-				return ErrClosed
-			}
-			return ctx.Err()
-		}
+	t, skipped, err := c.lockKeyHead(ctx, key, false, func(e *entry[V]) bool {
+		return e == nil || !samePointer(e.value, want)
+	})
+	if err != nil || skipped {
+		return err
 	}
 
 	// c.mu is held here and t is at the head of c.locks[key].
@@ -114,26 +72,14 @@ func (c *Cache[K, A, V]) RemoveSame(ctx context.Context, key K, want V) (err err
 	oldVal := e.value
 	c.mu.Unlock()
 
-	var (
-		closeErr error
-		released bool
-	)
-	defer func() {
-		if !released {
-			c.releaseTicketWithErr(key, t, closeErr)
-		}
-	}()
-	closeErr = closeValue(oldVal)
-	released = true
-	c.releaseTicketWithErr(key, t, closeErr)
-	return closeErr
+	return c.closeWithTicket(key, t, oldVal, false)
 }
 
 func (c *Cache[K, A, V]) acquireTrySection(
 	ctx context.Context,
 	key K,
-	callerDone <-chan struct{},
 ) (acq sectionAcquire[V], err error) {
+	callerDone := ctx.Done()
 	c.mu.Lock()
 	if c.ready == nil {
 		c.mu.Unlock()
@@ -162,57 +108,20 @@ func (c *Cache[K, A, V]) acquireSection(
 	ctx context.Context,
 	key K,
 	mode Mode,
-	callerDone <-chan struct{},
 ) (acq sectionAcquire[V], err error) {
-	tag := reentrantTagFrom(ctx)
-
-	c.mu.Lock()
-	if c.ready == nil {
-		c.mu.Unlock()
-		return acq, ErrClosed
-	}
-	if head := c.locks.front(key); head != nil && c.isReentrant(tag, head.done) {
-		c.mu.Unlock()
-		return acq, ErrReentrant
-	}
-	if isCanceled(callerDone) {
-		c.mu.Unlock()
-		return acq, ctx.Err()
-	}
-	if c.locks.front(key) == nil && mode != Exclusive {
-		if e := c.ready[key]; e != nil {
-			v := e.value
-			c.mu.Unlock()
-			return sectionAcquire[V]{value: v, hasValue: true}, nil
+	var fastVal V
+	t, skipped, err := c.lockKeyHead(ctx, key, mode == Exclusive || mode == IfAbsent, func(e *entry[V]) bool {
+		if mode == Exclusive || e == nil {
+			return false
 		}
+		fastVal = e.value
+		return true
+	})
+	if err != nil {
+		return acq, err
 	}
-
-	t, pred := c.locks.reserve(key)
-	c.work.Add(1)
-	if pred != nil {
-		predDone := pred.done
-		var revokeCancel context.CancelFunc
-		if mode == Exclusive || mode == IfAbsent {
-			if f := c.locks.revoke(key); f != nil {
-				revokeCancel = f.cancel
-			}
-		}
-		c.mu.Unlock()
-		if revokeCancel != nil {
-			revokeCancel()
-		}
-		ok, closed := c.waitTicketHead(ticketWaitReq[K, V]{
-			predDone:   predDone,
-			callerDone: callerDone,
-			ticket:     t,
-			key:        key,
-		})
-		if !ok {
-			if closed {
-				return acq, ErrClosed
-			}
-			return acq, ctx.Err()
-		}
+	if skipped {
+		return sectionAcquire[V]{value: fastVal, hasValue: true}, nil
 	}
 
 	// c.mu is held here and t is at the head of c.locks[key].
@@ -228,54 +137,101 @@ func (c *Cache[K, A, V]) acquireSection(
 		oldVal := e.value
 		c.mu.Unlock()
 
-		var (
-			closeErr   error
-			keepTicket bool
-		)
-		defer func() {
-			if !keepTicket {
-				c.releaseTicketWithErr(key, t, closeErr)
-			}
-		}()
-		closeErr = closeValue(oldVal)
-		if closeErr != nil {
+		if closeErr := c.closeWithTicket(key, t, oldVal, true); closeErr != nil {
 			return acq, closeErr
 		}
-		keepTicket = true
 		return sectionAcquire[V]{ticket: t}, nil
 	}
 	c.mu.Unlock()
 	return sectionAcquire[V]{ticket: t}, nil
 }
 
-// waitTicketHead blocks until req.ticket is head of its queue and returns with
-// c.mu held when ok is true. On seal or cancellation it unlinks req.ticket and
-// returns with c.mu unlocked.
-func (c *Cache[K, A, V]) waitTicketHead(req ticketWaitReq[K, V]) (ok, closed bool) {
-	predDone := req.predDone
+// lockKeyHead reserves a ticket on key and waits until it reaches the queue
+// head, returning with c.mu held when err == nil and skipped is false.
+func (c *Cache[K, A, V]) lockKeyHead(
+	ctx context.Context,
+	key K,
+	revokeLoad bool,
+	fastSkip func(*entry[V]) bool,
+) (t *ticket[flight[V]], skipped bool, err error) {
+	callerDone := ctx.Done()
+	tag := reentrantTagFrom(ctx)
+
+	c.mu.Lock()
+	if c.ready == nil {
+		c.mu.Unlock()
+		return nil, false, ErrClosed
+	}
+	head := c.locks.front(key)
+	if head != nil && c.isReentrant(tag, head.done) {
+		c.mu.Unlock()
+		return nil, false, ErrReentrant
+	}
+	if isCanceled(callerDone) {
+		c.mu.Unlock()
+		return nil, false, ctx.Err()
+	}
+	if head == nil && fastSkip(c.ready[key]) {
+		c.mu.Unlock()
+		return nil, true, nil
+	}
+
+	t, pred := c.locks.reserve(key)
+	c.work.Add(1)
+	if pred != nil {
+		predDone := pred.done
+		var revokeCancel context.CancelFunc
+		if revokeLoad {
+			if f := c.locks.revoke(key); f != nil {
+				revokeCancel = f.cancel
+			}
+		}
+		c.mu.Unlock()
+		if revokeCancel != nil {
+			revokeCancel()
+		}
+		ok, closed := c.waitTicketHead(key, t, predDone, callerDone)
+		if !ok {
+			if closed {
+				return nil, false, ErrClosed
+			}
+			return nil, false, ctx.Err()
+		}
+	}
+	return t, false, nil
+}
+
+// waitTicketHead blocks until t is head of its queue and returns with c.mu held
+// when ok is true. On seal or cancellation it unlinks t and returns unlocked.
+func (c *Cache[K, A, V]) waitTicketHead(
+	key K,
+	t *ticket[flight[V]],
+	predDone <-chan struct{},
+	callerDone <-chan struct{},
+) (ok, closed bool) {
 	for {
 		select {
 		case <-predDone:
-		case <-req.callerDone:
+		case <-callerDone:
 		case <-c.stop:
 		}
 		c.mu.Lock()
 		if c.ready == nil {
-			c.locks.leave(req.key, req.ticket)
+			c.locks.leave(key, t)
 			c.work.Done()
 			c.mu.Unlock()
 			return false, true
 		}
-		if isCanceled(req.callerDone) {
-			c.locks.leave(req.key, req.ticket)
+		if isCanceled(callerDone) {
+			c.locks.leave(key, t)
 			c.work.Done()
 			c.mu.Unlock()
 			return false, false
 		}
-		if c.locks.front(req.key) == req.ticket {
+		if c.locks.front(key) == t {
 			return true, false
 		}
-		predDone = c.locks.predecessorDone(req.key, req.ticket)
+		predDone = c.locks.predecessorDone(key, t)
 		c.mu.Unlock()
 	}
 }
@@ -320,8 +276,6 @@ func (c *Cache[K, A, V]) runSectionFn(
 
 	ran = true
 	res, fnErr := fn(fnCtx)
-	stop()
-	cancel()
 
 	if fnErr != nil {
 		released = true
@@ -341,10 +295,9 @@ func (c *Cache[K, A, V]) runSectionFn(
 		return value, true, nil
 	}
 
-	ent := &entry[V]{used: time.Now(), value: res}
 	c.mu.Lock()
 	if c.ready != nil {
-		c.ready[key] = ent
+		c.ready[key] = &entry[V]{used: time.Now(), value: res}
 		released = true
 		c.locks.leave(key, t)
 		c.work.Done()
@@ -352,10 +305,9 @@ func (c *Cache[K, A, V]) runSectionFn(
 		return res, true, nil
 	}
 	// Cache sealed while fn ran: keep t until res is closed outside mu.
+	released = true
 	c.mu.Unlock()
 
-	closeErr := closeValue(res)
-	released = true
-	c.releaseTicketWithErr(key, t, closeErr)
+	closeErr := c.closeWithTicket(key, t, res, false)
 	return value, true, joinErrors(ErrClosed, closeErr)
 }
