@@ -34,18 +34,30 @@ func (h *historyTree) rebuild(params HistoryTreeParams) (err error) {
 		return err
 	case 1:
 		if params.Heads[0] == "" {
+			if params.FromRoot {
+				h.tree, err = h.treeBuilder.BuildFull()
+				return err
+			}
 			return h.rebuildCurrent()
 		}
 		if !params.IncludeBeforeId {
-			return h.rebuildFromPrevious(params.Heads[0])
+			return h.rebuildFromPrevious(params.Heads[0], params.FromRoot)
 		}
 		fallthrough
 	default:
-		return h.rebuildFromHeads(params.Heads)
+		return h.rebuildFromHeads(params.Heads, params.FromRoot)
 	}
 }
 
-func (h *historyTree) rebuildFromHeads(heads []string) (err error) {
+func (h *historyTree) rebuildFromHeads(heads []string, fromRoot bool) (err error) {
+	if fromRoot {
+		h.tree, err = h.treeBuilder.build(treeBuilderOpts{
+			full:        true,
+			trimToHeads: true,
+			ourHeads:    heads,
+		})
+		return
+	}
 	h.tree, err = h.treeBuilder.build(treeBuilderOpts{
 		useHeadsSnapshot: true,
 		ourHeads:         heads,
@@ -58,14 +70,13 @@ func (h *historyTree) rebuildCurrent() (err error) {
 	return
 }
 
-func (h *historyTree) rebuildFromPrevious(beforeId string) (err error) {
+func (h *historyTree) rebuildFromPrevious(beforeId string, fromRoot bool) (err error) {
 	change, err := h.storage.Get(context.Background(), beforeId)
 	if err != nil {
 		return err
 	}
-	h.tree, err = h.treeBuilder.build(treeBuilderOpts{
-		useHeadsSnapshot: true,
-		ourHeads:         change.PrevIds,
-	})
-	return err
+	if len(change.PrevIds) == 0 {
+		return ErrLoadBeforeRoot
+	}
+	return h.rebuildFromHeads(change.PrevIds, fromRoot)
 }

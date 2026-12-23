@@ -47,6 +47,7 @@ type HistoryTreeOpts struct {
 	Heads          []string
 	Include        bool
 	BuildEmptyData bool
+	FromRoot       bool
 }
 
 type TreeBuilder interface {
@@ -196,6 +197,7 @@ func (t *treeBuilder) BuildHistoryTree(ctx context.Context, id string, opts Hist
 		Heads:           opts.Heads,
 		IncludeBeforeId: opts.Include,
 		BuildEmptyData:  opts.BuildEmptyData,
+		FromRoot:        opts.FromRoot,
 	}
 	params.Storage, err = t.spaceStorage.TreeStorage(ctx, id)
 	if err != nil {

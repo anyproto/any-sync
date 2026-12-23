@@ -32,6 +32,7 @@ type treeBuilder struct {
 
 type treeBuilderOpts struct {
 	full              bool
+	trimToHeads       bool
 	useHeadsSnapshot  bool
 	theirHeads        []string
 	ourHeads          []string
@@ -111,6 +112,13 @@ func (tb *treeBuilder) buildWithAdded(opts treeBuilderOpts) (*Tree, []*Change, e
 		}
 	} else {
 		snapshot = tb.storage.Id()
+		if opts.trimToHeads {
+			var err error
+			order, err = tb.maxHeadsOrder(opts.ourHeads)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 	snapshotCh, err := tb.storage.Get(tb.ctx, snapshot)
 	if err != nil {
@@ -153,7 +161,12 @@ func (tb *treeBuilder) buildWithAdded(opts treeBuilderOpts) (*Tree, []*Change, e
 	tr := &Tree{}
 	changes = append(changes, newChanges...)
 	added := tr.AddFast(changes...)
-	if opts.useHeadsSnapshot {
+	if opts.useHeadsSnapshot || opts.trimToHeads {
+		for _, head := range opts.ourHeads {
+			if _, ok := tr.attached[head]; !ok {
+				return nil, nil, fmt.Errorf("%w: %s", ErrNoChangeInTree, head)
+			}
+		}
 		// this is important for history, because by default we get everything after the snapshot
 		tr.LeaveOnlyBefore(opts.ourHeads)
 	}
@@ -173,6 +186,22 @@ func (tb *treeBuilder) buildWithAdded(opts treeBuilderOpts) (*Tree, []*Change, e
 func (tb *treeBuilder) build(opts treeBuilderOpts) (tr *Tree, err error) {
 	tr, _, err = tb.buildWithAdded(opts)
 	return
+}
+
+func (tb *treeBuilder) maxHeadsOrder(heads []string) (maxOrder string, err error) {
+	if len(heads) == 0 {
+		return "", fmt.Errorf("empty heads")
+	}
+	for _, head := range heads {
+		ch, err := tb.storage.Get(tb.ctx, head)
+		if err != nil {
+			return "", err
+		}
+		if ch.OrderId > maxOrder {
+			maxOrder = ch.OrderId
+		}
+	}
+	return maxOrder, nil
 }
 
 func (tb *treeBuilder) lowestSnapshots(cache map[string]*Change, heads []string, ourSnapshot string) (maxOrder string, snapshots []string, err error) {
