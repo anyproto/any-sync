@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	anystore "github.com/anyproto/any-store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -50,6 +51,7 @@ func TestSyncHandler_HasHeadsBelowSnapshot(t *testing.T) {
 		fx.tree.EXPECT().Id().Return(objectId)
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), "oldHead").Return(true, nil)
+		storage.EXPECT().Get(gomock.Any(), "oldHead").Return(objecttree.StorageChange{OrderId: "1"}, nil)
 		fx.syncStatus.EXPECT().HeadsReceive(peerId, objectId, heads)
 		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, heads, true)
 
@@ -64,13 +66,13 @@ func TestSyncHandler_HasHeadsBelowSnapshot(t *testing.T) {
 		heads := []string{"inTreeHead", "belowSnapHead"}
 		storage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.tree.EXPECT().Heads().AnyTimes().Return([]string{"curHead"})
-		fx.tree.EXPECT().HasChanges("inTreeHead", "belowSnapHead").Return(false)
 		fx.tree.EXPECT().HasChanges("inTreeHead").Return(true)
 		fx.tree.EXPECT().HasChanges("belowSnapHead").Return(false)
 		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId"})
 		fx.tree.EXPECT().Id().Return(objectId)
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), "belowSnapHead").Return(true, nil)
+		storage.EXPECT().Get(gomock.Any(), "belowSnapHead").Return(objecttree.StorageChange{OrderId: "1"}, nil)
 		fx.syncStatus.EXPECT().HeadsReceive(peerId, objectId, heads)
 		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, heads, true)
 
@@ -117,6 +119,28 @@ func TestSyncHandler_HasHeadsBelowSnapshot(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, returnReq, req)
 	})
+
+	t.Run("unattached stored head with empty OrderId sends full sync request", func(t *testing.T) {
+		fx := newSyncHandlerFixture(t)
+		defer fx.finish()
+		heads := []string{"orphanHead"}
+		storage := mock_objecttree.NewMockStorage(fx.ctrl)
+		fx.tree.EXPECT().Heads().AnyTimes().Return([]string{"curHead"})
+		fx.tree.EXPECT().HasChanges("orphanHead").Return(false)
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId"})
+		fx.tree.EXPECT().Id().Return(objectId)
+		fx.tree.EXPECT().Storage().Return(storage)
+		storage.EXPECT().Has(gomock.Any(), "orphanHead").Return(true, nil)
+		storage.EXPECT().Get(gomock.Any(), "orphanHead").Return(objecttree.StorageChange{Id: "orphanHead", OrderId: ""}, nil)
+		fx.syncStatus.EXPECT().HeadsReceive(peerId, objectId, heads)
+		fx.syncStatus.EXPECT().HeadsApply(peerId, objectId, heads, false)
+		returnReq := &objectmessages.Request{Bytes: []byte("ask")}
+		fx.client.EXPECT().CreateFullSyncRequest(peerId, fx.tree).Return(returnReq, nil)
+
+		req, err := fx.syncHandler.HandleHeadUpdate(peerCtx, fx.syncStatus, makeEmptyUpdate(t, heads))
+		require.NoError(t, err)
+		assert.Equal(t, returnReq, req)
+	})
 }
 
 func TestSyncTree_AddRawChangesFromPeer_BelowSnapshot(t *testing.T) {
@@ -141,6 +165,7 @@ func TestSyncTree_AddRawChangesFromPeer_BelowSnapshot(t *testing.T) {
 	objTree.EXPECT().Id().AnyTimes().Return(treeId)
 	objTree.EXPECT().Storage().Return(storage)
 	storage.EXPECT().Has(gomock.Any(), "oldHead").Return(true, nil)
+	storage.EXPECT().Get(gomock.Any(), "oldHead").Return(objecttree.StorageChange{OrderId: "1"}, nil)
 	status.EXPECT().HeadsApply(peerId, treeId, []string{"curHead"}, true)
 
 	res, err := tr.AddRawChangesFromPeer(context.Background(), peerId, payload)
@@ -179,6 +204,59 @@ func TestSyncTree_RealSnapshottedLaggingPeer(t *testing.T) {
 
 	at.tree.Lock()
 	assert.Equal(t, snap.Id, at.tree.Root().Id)
+	assert.Equal(t, headsBefore, at.tree.Heads())
+	at.tree.Unlock()
+}
+
+func TestSyncTree_RealSnapshottedUnattachedRowNotTrusted(t *testing.T) {
+	const peerId = "peer"
+	fx := newLoadFixture(t, peerId)
+	fx.makeChanges(1) // fx.changes[1] is a snapshot
+	peerTree := newLoadStorage(t).putTree(t, fx, 3)
+	parent := fx.addChange(peerTree, false)
+	orphan := fx.addChange(peerTree, false)
+
+	at := fx.open(3)
+	at.status.EXPECT().HeadsChange(fx.treeId, gomock.Any()).AnyTimes()
+	at.tree.Lock()
+	require.Equal(t, fx.changes[1].Id, at.tree.Root().Id)
+	headsBefore := slices.Clone(at.tree.Heads())
+	require.NoError(t, at.tree.Storage().AddAll(context.Background(), []objecttree.StorageChange{{
+		Id:              orphan.Id,
+		TreeId:          fx.treeId,
+		RawChange:       orphan.RawChange,
+		SnapshotId:      fx.changes[1].Id,
+		SnapshotCounter: 3,
+		OrderId:         "",
+	}}, headsBefore, fx.changes[1].Id))
+	at.tree.Unlock()
+
+	makeUpdate := func(changes ...*treechangeproto.RawTreeChangeWithId) *objectmessages.HeadUpdate {
+		peerTree.Lock()
+		sent, err := fx.client.CreateHeadUpdate(peerTree, "", changes)
+		peerTree.Unlock()
+		require.NoError(t, err)
+		msg, err := sent.ProtoMessage()
+		require.NoError(t, err)
+		update := &objectmessages.HeadUpdate{}
+		require.NoError(t, update.SetProtoMessage(msg))
+		return update
+	}
+
+	// Empty head update referencing the unattached row must ask back instead of reporting applied.
+	req, err := at.tree.HandleHeadUpdate(peer.CtxWithPeerId(context.Background(), peerId), at.status, makeUpdate())
+	require.NoError(t, err)
+	assert.NotNil(t, req)
+	require.Len(t, at.applied, 1)
+	assert.False(t, at.applied[0].allAdded)
+
+	// Non-empty head update sending parent and orphan must not short-circuit as already applied.
+	req, err = at.tree.HandleHeadUpdate(peer.CtxWithPeerId(context.Background(), peerId), at.status, makeUpdate(parent, orphan))
+	require.ErrorIs(t, err, anystore.ErrDocExists)
+	assert.Nil(t, req)
+	assert.Len(t, at.applied, 1)
+
+	at.tree.Lock()
 	assert.Equal(t, headsBefore, at.tree.Heads())
 	at.tree.Unlock()
 }

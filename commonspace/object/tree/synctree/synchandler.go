@@ -315,47 +315,15 @@ func (r refusals) peerHeads(peerId string, tree objecttree.ObjectTree, heads []s
 	r.reads.PeerHeads(peerId, tree.Id(), heads)
 }
 
-// hasTreeHeads reports whether ot already has every head in heads, consulting
-// storage when ot is loaded from a post-genesis snapshot.
+// hasTreeHeads reports whether ot already has every head in heads.
 func hasTreeHeads(ctx context.Context, ot objecttree.ObjectTree, heads []string) bool {
-	if len(heads) == 0 {
-		return false
-	}
-	if slice.UnsortedEquals(ot.Heads(), heads) {
-		return true
-	}
-	if ot.HasChanges(heads...) {
-		return true
-	}
-	if root := ot.Root(); root == nil || root.Id == ot.Id() {
-		return false
-	}
-	st := ot.Storage()
-	if st == nil {
-		return false
-	}
-	if len(heads) == 1 {
-		has, err := st.Has(ctx, heads[0])
-		return err == nil && has
-	}
-	for _, id := range heads {
-		if ot.HasChanges(id) {
-			continue
-		}
-		has, err := st.Has(ctx, id)
-		if err != nil || !has {
-			return false
-		}
-	}
-	return true
+	return len(heads) != 0 && (slice.UnsortedEquals(ot.Heads(), heads) || hasTreeChanges(ctx, ot, heads))
 }
 
 // hasTreeChanges reports whether ot stores every change in ids. HasChanges sees
 // only the loaded tree, which starts at the latest common snapshot, so if that
 // snapshot is not the tree root, a change below it is looked up in storage.
-// On a storage error it reports false.
-// A store corrupted by unattached rows cannot trust storage when the tree is
-// loaded from its root, so storage is not consulted in that case.
+// A stored change with no order is not part of the tree: its parent is missing.
 func hasTreeChanges(ctx context.Context, ot objecttree.ObjectTree, ids []string) bool {
 	var st objecttree.Storage
 	for _, id := range ids {
@@ -371,8 +339,10 @@ func hasTreeChanges(ctx context.Context, ot objecttree.ObjectTree, ids []string)
 				return false
 			}
 		}
-		has, err := st.Has(ctx, id)
-		if err != nil || !has {
+		if has, err := st.Has(ctx, id); err != nil || !has {
+			return false
+		}
+		if ch, err := st.Get(ctx, id); err != nil || ch.OrderId == "" {
 			return false
 		}
 	}
