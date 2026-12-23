@@ -18,6 +18,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 var ctx = context.Background()
@@ -134,6 +135,133 @@ func TestHandshakeWithPreviousVersion(t *testing.T) {
 		})
 	}
 }
+
+// A daemon can start before the configuration that lists it is published. The peers that
+// know it as a node get in once it has applied that configuration, without a restart.
+func TestHandshakeInbound_ListedAfterStart(t *testing.T) {
+	nc := testnodeconf.GenNodeConfig(3)
+	// the network has a node before the daemon joins, and never lists the stranger
+	daemonAndNode := nc.GetNodeConf().Nodes[:2]
+	nodeOnly := daemonAndNode[1:]
+	source := confSource{confs: make(chan nodeconf.Configuration)}
+	conf := nodeconf.New()
+	daemon := New()
+	a := new(app.App)
+	a.Register(nc.GetAccountService(0)).
+		Register(daemonConf{nodeconf.Configuration{Id: "unlisted", Nodes: nodeOnly}}).
+		Register(source).
+		Register(confStore{}).
+		Register(conf).
+		Register(daemon)
+	require.NoError(t, a.Start(ctx))
+	defer func() { require.NoError(t, a.Close(ctx)) }()
+	applied := make(chan string, 1)
+	conf.ObserveChanges(func(_, cur nodeconf.NodeConf) { applied <- cur.Id() })
+	// observers run in the order they were added: when publish returns, the daemon's own has run
+	publish := func(c nodeconf.Configuration) {
+		timeout := time.After(10 * time.Second)
+		select {
+		case source.confs <- c:
+		case <-timeout:
+			require.FailNow(t, "the daemon does not ask for a configuration")
+		}
+		select {
+		case id := <-applied:
+			require.Equal(t, c.Id, id)
+		case <-timeout:
+			require.FailNow(t, "the daemon does not apply the configuration")
+		}
+	}
+
+	// has the configuration that lists the daemon
+	node := newFixture(t, nc, nc.GetAccountService(1), 0, nil)
+	defer node.Finish(t)
+	// does not know the daemon as a node, so it sends no identity
+	stranger := newFixtureParams(t, fixtureParams{conf: nc, acc: nc.GetAccountService(2)})
+	defer stranger.Finish(t)
+	nodeIdentity, err := nc.GetAccountService(1).Account().SignKey.GetPublic().Marshall()
+	require.NoError(t, err)
+
+	// dial returns the identity of the dialer that the daemon has got
+	dial := func(dialer *fixture) (identity []byte, err error) {
+		sc, cc := net.Pipe()
+		defer sc.Close()
+		defer cc.Close()
+		type acceptRes struct {
+			ctx context.Context
+			err error
+		}
+		resCh := make(chan acceptRes, 1)
+		go func() {
+			var ar acceptRes
+			ar.ctx, _, ar.err = daemon.SecureInbound(ctx, sc)
+			resCh <- ar
+		}()
+		_, _, err = dialer.SecureOutbound(ctx, cc, "")
+		res := <-resCh
+		assert.Equal(t, err, res.err, "both sides must end with the same result")
+		if err != nil {
+			return nil, err
+		}
+		return peer.CtxIdentity(res.ctx)
+	}
+	requireVerifies := func(t *testing.T) {
+		identity, err := dial(node)
+		require.NoError(t, err)
+		assert.Equal(t, nodeIdentity, identity)
+		_, err = dial(stranger)
+		require.Equal(t, handshake.ErrSkipVerifyNotAllowed, err)
+	}
+
+	_, err = dial(node)
+	require.Equal(t, handshake.ErrSkipVerifyNotAllowed, err)
+	identity, err := dial(stranger)
+	require.NoError(t, err)
+	assert.Empty(t, identity)
+
+	publish(nodeconf.Configuration{Id: "listed", Nodes: daemonAndNode})
+	requireVerifies(t)
+
+	// peers with an older configuration still dial a removed node as a node
+	publish(nodeconf.Configuration{Id: "removed", Nodes: nodeOnly})
+	requireVerifies(t)
+}
+
+// daemonConf is a config file with the network configuration that a daemon starts with.
+type daemonConf struct {
+	nodeConf nodeconf.Configuration
+}
+
+func (daemonConf) Init(*app.App) error                   { return nil }
+func (daemonConf) Name() string                          { return "config" }
+func (c daemonConf) GetNodeConf() nodeconf.Configuration { return c.nodeConf }
+func (daemonConf) GetNodeConfUpdateInterval() int        { return 1 }
+
+// confSource hands out the configurations that a test publishes.
+type confSource struct {
+	confs chan nodeconf.Configuration
+}
+
+func (s confSource) Init(*app.App) error { return nil }
+func (s confSource) Name() string        { return nodeconf.CNameSource }
+func (s confSource) GetLast(ctx context.Context, _ string) (c nodeconf.Configuration, err error) {
+	select {
+	case c = <-s.confs:
+		return c, nil
+	case <-ctx.Done():
+		return c, ctx.Err()
+	}
+}
+func (s confSource) IsNetworkNeedsUpdate(context.Context) (bool, error) { return false, nil }
+
+type confStore struct{}
+
+func (confStore) Init(*app.App) error { return nil }
+func (confStore) Name() string        { return nodeconf.CNameStore }
+func (confStore) GetLast(context.Context, string) (c nodeconf.Configuration, err error) {
+	return c, nodeconf.ErrConfigurationNotFound
+}
+func (confStore) SaveLast(context.Context, nodeconf.Configuration) error { return nil }
 
 func TestOutboundServerName(t *testing.T) {
 	nc := testnodeconf.GenNodeConfig(1)
@@ -263,6 +391,7 @@ func newFixtureParams(t *testing.T, p fixtureParams) *fixture {
 	fx.mockNodeConf.EXPECT().Run(ctx)
 	fx.mockNodeConf.EXPECT().Close(ctx)
 	fx.mockNodeConf.EXPECT().NodeTypes(gomock.Any()).Return(p.nodeTypes).AnyTimes()
+	fx.mockNodeConf.EXPECT().ObserveChanges(gomock.Any()).AnyTimes()
 	fx.a.Register(fx.acc).Register(conf).Register(fx.mockNodeConf).Register(fx.secureService)
 	require.NoError(t, fx.a.Start(ctx))
 	return fx
