@@ -9,11 +9,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree/mock_objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/mock_synctree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
+	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
 	"github.com/anyproto/any-sync/commonspace/syncstatus/mock_syncstatus"
 	"github.com/anyproto/any-sync/net/peer"
@@ -179,4 +181,51 @@ func TestSyncTree_RealSnapshottedLaggingPeer(t *testing.T) {
 	assert.Equal(t, snap.Id, at.tree.Root().Id)
 	assert.Equal(t, headsBefore, at.tree.Heads())
 	at.tree.Unlock()
+}
+
+func TestSyncHandler_HandleStreamRequest_EqualHeadsSkipsLoader(t *testing.T) {
+	const peerId = "peer-1"
+	fx := newLoadFixture(t, peerId)
+	at := fx.open(2)
+	at.status.EXPECT().HeadsChange(fx.treeId, gomock.Any()).AnyTimes()
+	_ = fx.addChange(at.tree, true)
+	_ = fx.addChange(at.tree, false)
+
+	forbidResponseProducer(t)
+
+	at.tree.Lock()
+	wantHeads := slices.Clone(at.tree.Heads())
+	wantSnapPath, err := at.tree.SnapshotPath()
+	require.NoError(t, err)
+	wantRoot := at.tree.Header()
+	at.tree.Unlock()
+
+	wrapped := treechangeproto.WrapFullRequest(&treechangeproto.TreeFullSyncRequest{
+		Heads:        wantHeads,
+		SnapshotPath: wantSnapPath,
+	}, nil)
+	marshaled, err := wrapped.MarshalVT()
+	require.NoError(t, err)
+	reqMsg := objectmessages.NewByteRequest(peerId, loadSpaceId, fx.treeId, marshaled)
+
+	var sent []*spacesyncproto.ObjectSyncMessage
+	returnReq, err := at.tree.HandleStreamRequest(context.Background(), reqMsg, testUpdater{}, func(resp proto.Message) error {
+		msg, ok := resp.(*spacesyncproto.ObjectSyncMessage)
+		require.True(t, ok)
+		sent = append(sent, msg)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Nil(t, returnReq)
+	require.Len(t, sent, 1)
+
+	treeMsg := &treechangeproto.TreeSyncMessage{}
+	require.NoError(t, treeMsg.UnmarshalVT(sent[0].Payload))
+	fullResp := treeMsg.GetContent().GetFullSyncResponse()
+	require.NotNil(t, fullResp)
+	assert.Equal(t, wantHeads, fullResp.Heads)
+	assert.Equal(t, wantSnapPath, fullResp.SnapshotPath)
+	assert.Empty(t, fullResp.Changes)
+	require.NotNil(t, treeMsg.RootChange)
+	assert.Equal(t, wantRoot.Id, treeMsg.RootChange.Id)
 }

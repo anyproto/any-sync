@@ -3,9 +3,10 @@ package synctree
 import (
 	"context"
 	"errors"
-	"google.golang.org/protobuf/proto"
+	"slices"
 
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
@@ -137,8 +138,7 @@ func (s *syncHandler) HandleStreamRequest(ctx context.Context, rq syncdeps.Reque
 		// A probe declares nothing about the requester's state, so no
 		// counter-request — just root + current heads, no change bodies.
 		s.tree.Lock()
-		heads := make([]string, len(s.tree.Heads()))
-		copy(heads, s.tree.Heads())
+		heads := slices.Clone(s.tree.Heads())
 		snapshotPath, err := s.tree.SnapshotPath()
 		root := s.tree.Header()
 		s.tree.Unlock()
@@ -159,51 +159,60 @@ func (s *syncHandler) HandleStreamRequest(ctx context.Context, rq syncdeps.Reque
 		return nil, send(protoResp)
 	}
 	s.tree.Lock()
-	curHeads := s.tree.Heads()
+	curHeads := slices.Clone(s.tree.Heads())
 	log.Debug("got stream request",
 		zap.String("objectId", req.ObjectId()),
 		zap.String("peerId", rq.PeerId()),
 		zap.Strings("theirHeads", request.Heads),
 		zap.Strings("ourHeads", curHeads))
-	producer, err := createResponseProducer(s.spaceId, s.tree, request.Heads, request.SnapshotPath)
-	if err != nil {
-		s.tree.Unlock()
-		return nil, err
-	}
 	var returnReq syncdeps.Request
-	if slice.UnsortedEquals(curHeads, request.Heads) || slice.ContainsSorted(request.Heads, curHeads) {
+	sameHeads := slice.UnsortedEquals(curHeads, request.Heads)
+	if sameHeads || (len(request.Heads) > len(curHeads) && slice.ContainsSorted(slices.Clone(request.Heads), slices.Clone(curHeads))) {
 		// ask back unless every extra head is a duplicate or still attached in
 		// the loaded tree; a redundant head below our snapshot still gets asked
-		if len(curHeads) != len(request.Heads) && !s.tree.HasChanges(request.Heads...) {
+		if !sameHeads && !s.tree.HasChanges(request.Heads...) {
 			returnReq, err = s.syncClient.CreateFullSyncRequest(rq.PeerId(), s.tree)
 			if err != nil {
 				s.tree.Unlock()
 				return nil, err
 			}
 		}
-		resp, err := producer.EmptyResponse()
-		s.tree.Unlock()
+		snapshotPath, err := s.tree.SnapshotPath()
 		if err != nil {
+			s.tree.Unlock()
 			return nil, err
+		}
+		root := s.tree.Header()
+		s.tree.Unlock()
+		resp := &response.Response{
+			SpaceId:      s.spaceId,
+			ObjectId:     req.ObjectId(),
+			Heads:        curHeads,
+			SnapshotPath: snapshotPath,
+			Root:         root,
 		}
 		protoResp, err := resp.ProtoMessage()
 		if err != nil {
 			return nil, err
 		}
 		return returnReq, send(protoResp)
-	} else {
-		// Ask back only if the requester may hold changes we lack. If we have
-		// every head it sent, asking gains nothing, and a requester that cannot
-		// apply our changes would answer with the same request at once, forever.
-		if len(request.Heads) != 0 && !s.hasChanges(ctx, request.Heads) {
-			returnReq, err = s.syncClient.CreateFullSyncRequest(rq.PeerId(), s.tree)
-			if err != nil {
-				s.tree.Unlock()
-				return nil, err
-			}
-		}
-		s.tree.Unlock()
 	}
+	producer, err := createResponseProducer(s.spaceId, s.tree, request.Heads, request.SnapshotPath)
+	if err != nil {
+		s.tree.Unlock()
+		return nil, err
+	}
+	// Ask back only if the requester may hold changes we lack. If we have
+	// every head it sent, asking gains nothing, and a requester that cannot
+	// apply our changes would answer with the same request at once, forever.
+	if len(request.Heads) != 0 && !s.hasChanges(ctx, request.Heads) {
+		returnReq, err = s.syncClient.CreateFullSyncRequest(rq.PeerId(), s.tree)
+		if err != nil {
+			s.tree.Unlock()
+			return nil, err
+		}
+	}
+	s.tree.Unlock()
 	for {
 		batch, err := producer.NewResponse(batchSize)
 		if err != nil {
