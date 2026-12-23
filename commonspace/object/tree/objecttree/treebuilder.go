@@ -1,12 +1,13 @@
 package objecttree
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"go.uber.org/zap"
-	"golang.org/x/exp/slices"
 	"golang.org/x/tools/container/intsets"
 
 	"github.com/anyproto/any-sync/app/logger"
@@ -279,15 +280,25 @@ func (tb *treeBuilder) commonSnapshot(snapshots []string) (snapshot string, err 
 			lowestCounter = ch.SnapshotCounter
 		}
 	}
+	if len(current) == 0 {
+		return "", fmt.Errorf("no common snapshot: none of %d snapshots found", len(snapshots))
+	}
 	// Equalizing depths for each snapshot branch
 	// The result of this operation for example tree is [sn 5, sn 6, sn 7]
 	for i, ch := range current {
 		// Go down the tree to the older snapshots until all current snapshot branches don't have the same level
 		for ch.SnapshotCounter > lowestCounter {
-			ch, err = tb.storage.Get(tb.ctx, ch.SnapshotId)
+			if ch.SnapshotId == "" {
+				return "", fmt.Errorf("snapshot %s has empty parent snapshot id", ch.Id)
+			}
+			next, err := tb.storage.Get(tb.ctx, ch.SnapshotId)
 			if err != nil {
 				return "", fmt.Errorf("failed to get snapshot: %w", err)
 			}
+			if next.SnapshotCounter >= ch.SnapshotCounter {
+				return "", fmt.Errorf("non-decreasing snapshot counter from %s (%d) to %s (%d)", ch.Id, ch.SnapshotCounter, next.Id, next.SnapshotCounter)
+			}
+			ch = next
 		}
 		current[i] = ch
 	}
@@ -303,17 +314,11 @@ func (tb *treeBuilder) commonSnapshot(snapshots []string) (snapshot string, err 
 	// 6. sn 2 is the only snapshot left, it's the common snapshot
 	for {
 		slices.SortFunc(current, func(a, b StorageChange) int {
-			if a.SnapshotId < b.SnapshotId {
-				return -1
-			}
-			if a.SnapshotId > b.SnapshotId {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.Id, b.Id)
 		})
 		// Remove duplicated snapshots. Duplicated snapshots mean that multiple branches converged to a single branch
 		current = slice.DiscardDuplicatesSortedFunc(current, func(a, b StorageChange) bool {
-			return a.SnapshotId == b.SnapshotId
+			return a.Id == b.Id
 		})
 		// if there is only one snapshot left - return it
 		if len(current) == 1 {
@@ -321,11 +326,17 @@ func (tb *treeBuilder) commonSnapshot(snapshots []string) (snapshot string, err 
 		}
 		// go down one level
 		for i, ch := range current {
-			ch, err = tb.storage.Get(tb.ctx, ch.SnapshotId)
+			if ch.SnapshotId == "" {
+				return "", fmt.Errorf("snapshot %s has empty parent snapshot id", ch.Id)
+			}
+			next, err := tb.storage.Get(tb.ctx, ch.SnapshotId)
 			if err != nil {
 				return "", fmt.Errorf("failed to get snapshot: %w", err)
 			}
-			current[i] = ch
+			if next.SnapshotCounter >= ch.SnapshotCounter {
+				return "", fmt.Errorf("non-decreasing snapshot counter from %s (%d) to %s (%d)", ch.Id, ch.SnapshotCounter, next.Id, next.SnapshotCounter)
+			}
+			current[i] = next
 		}
 	}
 }
