@@ -175,6 +175,8 @@ func TestSyncHandler_HeadUpdate(t *testing.T) {
 		ctx = peer.CtxWithPeerId(ctx, "peerId")
 		fx.tree.EXPECT().Heads().AnyTimes().Return([]string{"otherIds"})
 		fx.tree.EXPECT().HasChanges(gomock.Any()).Return(false)
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "objectId"})
+		fx.tree.EXPECT().Id().Return("objectId")
 		fx.syncStatus.EXPECT().HeadsReceive("peerId", "objectId", heads)
 		fx.syncStatus.EXPECT().HeadsApply("peerId", "objectId", heads, false)
 		returnReq := &objectmessages.Request{
@@ -234,6 +236,8 @@ func TestSyncHandler_HeadUpdate_PushGate(t *testing.T) {
 		fx, headUpdate := gated(t, false, []string{"local"})
 		defer fx.finish()
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(false)
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: objectId})
+		fx.tree.EXPECT().Id().Return(objectId)
 		returnReq := &objectmessages.Request{Bytes: []byte("abcd")}
 		fx.client.EXPECT().CreateFullSyncRequest(peerId, fx.tree).Return(returnReq, nil)
 
@@ -1063,6 +1067,7 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		update := headUpdate(t, fx, true)
 		added(fx, []string{"local"})
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(false)
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: objectId})
 		returnReq := &objectmessages.Request{Bytes: []byte("abcd")}
 		fx.client.EXPECT().CreateFullSyncRequest(peerId, fx.tree).Return(returnReq, nil)
 

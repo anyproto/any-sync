@@ -81,7 +81,7 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 		zap.Strings("theirHeads", contentUpdate.Heads),
 		zap.Strings("ourHeads", s.tree.Heads()))
 	if len(contentUpdate.Changes) == 0 {
-		if s.hasHeads(s.tree, contentUpdate.Heads) {
+		if s.hasHeads(ctx, contentUpdate.Heads) {
 			// the gate is asked once: a peer that refuses has all of the tree only at the
 			// same heads, and its heads are noted where reads are kept
 			refuses := s.refusals.refuses(peerId)
@@ -105,7 +105,7 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 	if err != nil {
 		return nil, err
 	}
-	if s.refusals.refuses(peerId) && s.hasHeads(s.tree, contentUpdate.Heads) {
+	if s.refusals.refuses(peerId) && s.hasHeads(ctx, contentUpdate.Heads) {
 		// the peer has nothing more to give and would refuse what this side has
 		if s.refusals.reads != nil {
 			s.refusals.peerHeads(peerId, s.tree, contentUpdate.Heads)
@@ -261,32 +261,12 @@ func (s *syncHandler) ResponseCollector() syncdeps.ResponseCollector {
 	return newResponseCollector(s, s.spaceId, s.tree.Id())
 }
 
-func (s *syncHandler) hasHeads(ot objecttree.ObjectTree, heads []string) bool {
-	return slice.UnsortedEquals(ot.Heads(), heads) || ot.HasChanges(heads...)
+func (s *syncHandler) hasHeads(ctx context.Context, heads []string) bool {
+	return hasTreeHeads(ctx, s.tree, heads)
 }
 
-// hasChanges reports whether this tree stores every change in ids. HasChanges
-// sees only the loaded tree, which starts at the latest common snapshot, so if
-// that snapshot is not the tree root, a change below it is looked up in storage.
-// On a storage error it reports false.
-// A store corrupted by the old write bug can hold unattached rows (a change
-// without its parent). With the tree loaded from its root, a change found only
-// in storage is such a row, so storage is not consulted then. For the same
-// reason the branch for superset heads does not use this.
 func (s *syncHandler) hasChanges(ctx context.Context, ids []string) bool {
-	for _, id := range ids {
-		if s.tree.HasChanges(id) {
-			continue
-		}
-		if root := s.tree.Root(); root == nil || root.Id == s.tree.Id() {
-			return false
-		}
-		has, err := s.tree.Storage().Has(ctx, id)
-		if err != nil || !has {
-			return false
-		}
-	}
-	return true
+	return hasTreeChanges(ctx, s.tree, ids)
 }
 
 // refusals tell a tree which peers would refuse the changes of this account, and keep
@@ -324,4 +304,68 @@ func (r refusals) peerHeads(peerId string, tree objecttree.ObjectTree, heads []s
 		return
 	}
 	r.reads.PeerHeads(peerId, tree.Id(), heads)
+}
+
+// hasTreeHeads reports whether ot already has every head in heads, consulting
+// storage when ot is loaded from a post-genesis snapshot.
+func hasTreeHeads(ctx context.Context, ot objecttree.ObjectTree, heads []string) bool {
+	if len(heads) == 0 {
+		return false
+	}
+	if slice.UnsortedEquals(ot.Heads(), heads) {
+		return true
+	}
+	if ot.HasChanges(heads...) {
+		return true
+	}
+	if root := ot.Root(); root == nil || root.Id == ot.Id() {
+		return false
+	}
+	st := ot.Storage()
+	if st == nil {
+		return false
+	}
+	if len(heads) == 1 {
+		has, err := st.Has(ctx, heads[0])
+		return err == nil && has
+	}
+	for _, id := range heads {
+		if ot.HasChanges(id) {
+			continue
+		}
+		has, err := st.Has(ctx, id)
+		if err != nil || !has {
+			return false
+		}
+	}
+	return true
+}
+
+// hasTreeChanges reports whether ot stores every change in ids. HasChanges sees
+// only the loaded tree, which starts at the latest common snapshot, so if that
+// snapshot is not the tree root, a change below it is looked up in storage.
+// On a storage error it reports false.
+// A store corrupted by unattached rows cannot trust storage when the tree is
+// loaded from its root, so storage is not consulted in that case.
+func hasTreeChanges(ctx context.Context, ot objecttree.ObjectTree, ids []string) bool {
+	var st objecttree.Storage
+	for _, id := range ids {
+		if ot.HasChanges(id) {
+			continue
+		}
+		if st == nil {
+			if root := ot.Root(); root == nil || root.Id == ot.Id() {
+				return false
+			}
+			st = ot.Storage()
+			if st == nil {
+				return false
+			}
+		}
+		has, err := st.Has(ctx, id)
+		if err != nil || !has {
+			return false
+		}
+	}
+	return true
 }
