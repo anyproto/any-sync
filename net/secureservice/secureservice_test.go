@@ -227,6 +227,26 @@ func TestHandshakeInbound_ListedAfterStart(t *testing.T) {
 	requireVerifies(t)
 }
 
+// The nodeconf of a parent app runs already when a child app starts, so the configuration
+// can change after Init has looked at it and before its observer is there.
+func TestInit_ListedBeforeObserving(t *testing.T) {
+	nc := testnodeconf.GenNodeConfig(1)
+	conf := mock_nodeconf.NewMockService(gomock.NewController(t))
+	var types []nodeconf.NodeType
+	conf.EXPECT().Name().Return(nodeconf.CName).AnyTimes()
+	conf.EXPECT().NodeTypes(nc.GetAccountService(0).Account().PeerId).DoAndReturn(func(string) []nodeconf.NodeType {
+		return types
+	}).AnyTimes()
+	conf.EXPECT().ObserveChanges(gomock.Any()).Do(func(nodeconf.ChangeObserver) {
+		types = []nodeconf.NodeType{nodeconf.NodeTypeTree}
+	})
+	a := new(app.App)
+	a.Register(nc.GetAccountService(0)).Register(conf)
+	s := New().(*secureService)
+	require.NoError(t, s.Init(a))
+	assert.True(t, s.verifyInbound.Load())
+}
+
 // daemonConf is a config file with the network configuration that a daemon starts with.
 type daemonConf struct {
 	nodeConf nodeconf.Configuration

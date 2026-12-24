@@ -136,6 +136,10 @@ func (s *secureService) Init(a *app.App) (err error) {
 				s.verifyInbound.Store(true)
 			}
 		})
+		// the nodeconf of a parent app runs already: it can have changed before the observer was there
+		if len(s.nodeconf.NodeTypes(peerId)) > 0 {
+			s.verifyInbound.Store(true)
+		}
 	}
 
 	if s.p2pTr, err = libp2ptls.New(libp2ptls.ID, s.key, nil); err != nil {
