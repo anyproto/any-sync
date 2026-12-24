@@ -228,13 +228,23 @@ func (s *syncTree) AddContentWithValidator(ctx context.Context, content objecttr
 }
 
 func (s *syncTree) AddRawChangesFromPeer(ctx context.Context, peerId string, changesPayload objecttree.RawChangesPayload) (res objecttree.AddResult, err error) {
-	if s.hasHeads(ctx, changesPayload.NewHeads) {
+	if hasInMemoryHeads(s, changesPayload.NewHeads) {
 		heads := s.Heads()
 		s.syncStatus.HeadsApply(peerId, s.Id(), heads, s.refusals.hasAll(peerId, heads, changesPayload.NewHeads))
 		log.Debug("heads already applied", zap.String("treeId", s.Id()), zap.Strings("heads", changesPayload.NewHeads))
 		return objecttree.AddResult{
 			OldHeads: changesPayload.NewHeads,
 			Heads:    changesPayload.NewHeads,
+			Mode:     objecttree.Nothing,
+		}, nil
+	}
+	if len(changesPayload.NewHeads) != 0 && hasTreeChanges(ctx, s, changesPayload.NewHeads) {
+		heads := s.Heads()
+		s.syncStatus.HeadsApply(peerId, s.Id(), heads, false)
+		log.Debug("heads already stored below snapshot", zap.String("treeId", s.Id()), zap.Strings("heads", changesPayload.NewHeads))
+		return objecttree.AddResult{
+			OldHeads: heads,
+			Heads:    heads,
 			Mode:     objecttree.Nothing,
 		}, nil
 	}
@@ -264,10 +274,6 @@ func (s *syncTree) AddRawChangesFromPeer(ctx context.Context, peerId string, cha
 		s.syncStatus.HeadsApply(peerId, s.Id(), curHeads, allAdded)
 	}
 	return
-}
-
-func (s *syncTree) hasHeads(ctx context.Context, heads []string) bool {
-	return hasTreeHeads(ctx, s, heads)
 }
 
 func (s *syncTree) AddRawChanges(ctx context.Context, changesPayload objecttree.RawChangesPayload) (res objecttree.AddResult, err error) {

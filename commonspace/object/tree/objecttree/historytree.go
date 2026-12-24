@@ -3,6 +3,7 @@ package objecttree
 import (
 	"context"
 	"errors"
+	"fmt"
 )
 
 var ErrLoadBeforeRoot = errors.New("can't load before root")
@@ -71,11 +72,20 @@ func (h *historyTree) rebuildCurrent() (err error) {
 }
 
 func (h *historyTree) rebuildFromPrevious(beforeId string, fromRoot bool) (err error) {
-	change, err := h.storage.Get(context.Background(), beforeId)
+	ctx := context.Background()
+	change, err := h.storage.Get(ctx, beforeId)
 	if err != nil {
 		return err
 	}
+	if has, err := h.storage.Has(ctx, beforeId); err != nil {
+		return err
+	} else if !has {
+		return fmt.Errorf("%w: %s", ErrNoChangeInTree, beforeId)
+	}
 	if len(change.PrevIds) == 0 {
+		if change.Id != h.storage.Id() {
+			return fmt.Errorf("%w: %s", ErrNoChangeInTree, beforeId)
+		}
 		return ErrLoadBeforeRoot
 	}
 	return h.rebuildFromHeads(change.PrevIds, fromRoot)

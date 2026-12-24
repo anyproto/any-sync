@@ -234,22 +234,24 @@ func TestHistoryTree_FromRoot(t *testing.T) {
 		require.NoError(t, stA.AddAll(ctx, []StorageChange{orphanChange}, liveA.Heads(), resA1.Heads[0]))
 
 		for _, tc := range []struct {
-			name     string
-			heads    []string
-			fromRoot bool
+			name            string
+			heads           []string
+			includeBeforeId bool
+			fromRoot        bool
 		}{
-			{name: "foreign head alone with FromRoot", heads: []string{foreignHead}, fromRoot: true},
-			{name: "valid plus foreign head with FromRoot", heads: []string{validHead, foreignHead}, fromRoot: true},
-			{name: "foreign head alone without FromRoot", heads: []string{foreignHead}, fromRoot: false},
-			{name: "unattached row with FromRoot", heads: []string{orphanChange.Id}, fromRoot: true},
-			{name: "valid plus unattached row with FromRoot", heads: []string{validHead, orphanChange.Id}, fromRoot: true},
+			{name: "foreign head alone with FromRoot", heads: []string{foreignHead}, includeBeforeId: true, fromRoot: true},
+			{name: "valid plus foreign head with FromRoot", heads: []string{validHead, foreignHead}, includeBeforeId: true, fromRoot: true},
+			{name: "foreign head alone without FromRoot", heads: []string{foreignHead}, includeBeforeId: true, fromRoot: false},
+			{name: "foreign root with IncludeBeforeId false", heads: []string{rootB.Id}, includeBeforeId: false, fromRoot: true},
+			{name: "unattached row with FromRoot", heads: []string{orphanChange.Id}, includeBeforeId: true, fromRoot: true},
+			{name: "valid plus unattached row with FromRoot", heads: []string{validHead, orphanChange.Id}, includeBeforeId: true, fromRoot: true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := BuildNonVerifiableHistoryTree(HistoryTreeParams{
 					Storage:         stA,
 					AclList:         aclList,
 					Heads:           tc.heads,
-					IncludeBeforeId: true,
+					IncludeBeforeId: tc.includeBeforeId,
 					FromRoot:        tc.fromRoot,
 				})
 				require.ErrorIs(t, err, ErrNoChangeInTree)

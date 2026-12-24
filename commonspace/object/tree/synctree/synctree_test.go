@@ -464,6 +464,7 @@ func Test_SyncTree_HeadsApply_PushGate(t *testing.T) {
 			payload := objecttree.RawChangesPayload{NewHeads: tc.theirHeads}
 			fx.objTree.EXPECT().Heads().Return([]string{"prev"}).Times(2)
 			fx.objTree.EXPECT().Heads().Return(tc.ourHeads)
+			fx.objTree.EXPECT().HasChanges(tc.theirHeads).Return(false)
 			fx.objTree.EXPECT().HasChanges(tc.theirHeads[0]).Return(false)
 			fx.objTree.EXPECT().Root().Return(&objecttree.Change{Id: treeId})
 			fx.objTree.EXPECT().AddRawChangesWithUpdater(gomock.Any(), payload, gomock.Any()).

@@ -82,10 +82,10 @@ func (s *syncHandler) HandleHeadUpdate(ctx context.Context, statusUpdater syncst
 		zap.Strings("theirHeads", contentUpdate.Heads),
 		zap.Strings("ourHeads", s.tree.Heads()))
 	if len(contentUpdate.Changes) == 0 {
-		if s.hasHeads(ctx, contentUpdate.Heads) {
+		refuses := s.refusals.refuses(peerId)
+		if hasInMemoryHeads(s.tree, contentUpdate.Heads) || (refuses && len(contentUpdate.Heads) != 0 && s.hasChanges(ctx, contentUpdate.Heads)) {
 			// the gate is asked once: a peer that refuses has all of the tree only at the
 			// same heads, and its heads are noted where reads are kept
-			refuses := s.refusals.refuses(peerId)
 			allAdded := !refuses || slice.UnsortedEquals(s.tree.Heads(), contentUpdate.Heads)
 			statusUpdater.HeadsApply(peerId, update.ObjectId(), contentUpdate.Heads, allAdded)
 			if refuses && s.refusals.reads != nil {
@@ -315,6 +315,11 @@ func (r refusals) peerHeads(peerId string, tree objecttree.ObjectTree, heads []s
 	r.reads.PeerHeads(peerId, tree.Id(), heads)
 }
 
+// hasInMemoryHeads reports whether ot already has every head in heads inside the loaded tree.
+func hasInMemoryHeads(ot objecttree.ObjectTree, heads []string) bool {
+	return len(heads) != 0 && (slice.UnsortedEquals(ot.Heads(), heads) || ot.HasChanges(heads...))
+}
+
 // hasTreeHeads reports whether ot already has every head in heads.
 func hasTreeHeads(ctx context.Context, ot objecttree.ObjectTree, heads []string) bool {
 	return len(heads) != 0 && (slice.UnsortedEquals(ot.Heads(), heads) || hasTreeChanges(ctx, ot, heads))
@@ -323,17 +328,23 @@ func hasTreeHeads(ctx context.Context, ot objecttree.ObjectTree, heads []string)
 // hasTreeChanges reports whether ot stores every change in ids. HasChanges sees
 // only the loaded tree, which starts at the latest common snapshot, so if that
 // snapshot is not the tree root, a change below it is looked up in storage.
-// A stored change with no order is not part of the tree: its parent is missing.
+// Everything below the snapshot has a lower order than it: a change with a higher one
+// that is not in the loaded tree was stored without its parent.
 func hasTreeChanges(ctx context.Context, ot objecttree.ObjectTree, ids []string) bool {
-	var st objecttree.Storage
+	var (
+		st        objecttree.Storage
+		rootOrder string
+	)
 	for _, id := range ids {
 		if ot.HasChanges(id) {
 			continue
 		}
 		if st == nil {
-			if root := ot.Root(); root == nil || root.Id == ot.Id() {
+			root := ot.Root()
+			if root == nil || root.Id == ot.Id() {
 				return false
 			}
+			rootOrder = root.OrderId
 			st = ot.Storage()
 			if st == nil {
 				return false
@@ -342,7 +353,7 @@ func hasTreeChanges(ctx context.Context, ot objecttree.ObjectTree, ids []string)
 		if has, err := st.Has(ctx, id); err != nil || !has {
 			return false
 		}
-		if ch, err := st.Get(ctx, id); err != nil || ch.OrderId == "" {
+		if ch, err := st.Get(ctx, id); err != nil || ch.OrderId == "" || ch.OrderId >= rootOrder {
 			return false
 		}
 	}
