@@ -341,6 +341,7 @@ func TestNewSyncHandler_Refusals(t *testing.T) {
 }
 
 func TestSyncHandler_HandleStreamRequest(t *testing.T) {
+	t.Cleanup(func() { createResponseProducer = response.NewResponseProducer })
 	t.Run("heads are different, we send request", func(t *testing.T) {
 		fx := newSyncHandlerFixture(t)
 		defer fx.finish()
@@ -675,20 +676,16 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		marshaled, err := wrapped.MarshalVT()
 		require.NoError(t, err)
 		request := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", marshaled)
-		producer := mock_response.NewMockResponseProducer(fx.ctrl)
-		createResponseProducer = func(spaceId string, tree objecttree.ObjectTree, theirHeads, theirSnapshotPath []string) (response.ResponseProducer, error) {
-			return producer, nil
-		}
+		forbidResponseProducer(t)
+		root := &treechangeproto.RawTreeChangeWithId{Id: "objectId", RawChange: []byte("root")}
 		fx.tree.EXPECT().HasChanges(gomock.InAnyOrder(heads)).Return(false)
 		fx.tree.EXPECT().Heads().Return([]string{"curHead"})
-		resp := &response.Response{
-			Heads: heads,
-		}
+		fx.tree.EXPECT().SnapshotPath().Return([]string{"root"}, nil)
+		fx.tree.EXPECT().Header().Return(root)
 		returnReq := &objectmessages.Request{
 			Bytes: []byte("abcde"),
 		}
 		fx.client.EXPECT().CreateFullSyncRequest("peerId", fx.tree).Return(returnReq, nil)
-		producer.EXPECT().EmptyResponse().Return(resp, nil)
 		ctx = peer.CtxWithPeerId(ctx, "peerId")
 		callCount := 0
 		req, err := fx.syncHandler.HandleStreamRequest(ctx, request, testUpdater{}, func(resp proto.Message) error {
@@ -712,14 +709,12 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		marshaled, err := wrapped.MarshalVT()
 		require.NoError(t, err)
 		request := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", marshaled)
-		producer := mock_response.NewMockResponseProducer(fx.ctrl)
-		setResponseProducer(t, producer, heads, fullRequest.SnapshotPath)
+		forbidResponseProducer(t)
+		root := &treechangeproto.RawTreeChangeWithId{Id: "objectId", RawChange: []byte("root")}
 		fx.tree.EXPECT().HasChanges(gomock.InAnyOrder(heads)).Return(true)
 		fx.tree.EXPECT().Heads().Return([]string{"curHead"})
-		producer.EXPECT().EmptyResponse().Return(&response.Response{
-			Heads:    []string{"curHead"},
-			ObjectId: "objectId",
-		}, nil)
+		fx.tree.EXPECT().SnapshotPath().Return([]string{"root"}, nil)
+		fx.tree.EXPECT().Header().Return(root)
 		ctx = peer.CtxWithPeerId(ctx, "peerId")
 		var sent []*treechangeproto.TreeFullSyncResponse
 		req, err := fx.syncHandler.HandleStreamRequest(ctx, request, testUpdater{}, func(resp proto.Message) error {
@@ -730,6 +725,7 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		require.Nil(t, req)
 		require.Len(t, sent, 1)
 		assert.Equal(t, []string{"curHead"}, sent[0].Heads)
+		assert.Equal(t, []string{"root"}, sent[0].SnapshotPath)
 		assert.Empty(t, sent[0].Changes)
 	})
 	t.Run("they have our heads and a head only in our storage, we send request", func(t *testing.T) {
@@ -744,19 +740,17 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		marshaled, err := wrapped.MarshalVT()
 		require.NoError(t, err)
 		request := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", marshaled)
-		producer := mock_response.NewMockResponseProducer(fx.ctrl)
-		setResponseProducer(t, producer, heads, fullRequest.SnapshotPath)
+		forbidResponseProducer(t)
+		root := &treechangeproto.RawTreeChangeWithId{Id: "objectId", RawChange: []byte("root")}
 		// no Storage() expectation: a stored head may be an orphan whose parent we lack
 		fx.tree.EXPECT().HasChanges(gomock.InAnyOrder(heads)).Return(false)
 		fx.tree.EXPECT().Heads().Return([]string{"curHead"})
+		fx.tree.EXPECT().SnapshotPath().Return([]string{"root"}, nil)
+		fx.tree.EXPECT().Header().Return(root)
 		returnReq := &objectmessages.Request{
 			Bytes: []byte("abcde"),
 		}
 		fx.client.EXPECT().CreateFullSyncRequest("peerId", fx.tree).Return(returnReq, nil)
-		producer.EXPECT().EmptyResponse().Return(&response.Response{
-			Heads:    []string{"curHead"},
-			ObjectId: "objectId",
-		}, nil)
 		ctx = peer.CtxWithPeerId(ctx, "peerId")
 		req, err := fx.syncHandler.HandleStreamRequest(ctx, request, testUpdater{}, func(resp proto.Message) error {
 			return nil
@@ -775,26 +769,56 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		marshaled, err := wrapped.MarshalVT()
 		require.NoError(t, err)
 		request := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", marshaled)
-		producer := mock_response.NewMockResponseProducer(fx.ctrl)
-		createResponseProducer = func(spaceId string, tree objecttree.ObjectTree, theirHeads, theirSnapshotPath []string) (response.ResponseProducer, error) {
-			return producer, nil
-		}
+		forbidResponseProducer(t)
+		root := &treechangeproto.RawTreeChangeWithId{Id: "objectId", RawChange: []byte("root")}
 		fx.tree.EXPECT().Heads().Return([]string{"curHead"})
-		resp := &response.Response{
-			Heads: heads,
-		}
-		producer.EXPECT().EmptyResponse().Return(resp, nil)
+		fx.tree.EXPECT().SnapshotPath().Return([]string{"root"}, nil)
+		fx.tree.EXPECT().Header().Return(root)
 		ctx = peer.CtxWithPeerId(ctx, "peerId")
-		callCount := 0
+		var sent []*treechangeproto.TreeFullSyncResponse
 		req, err := fx.syncHandler.HandleStreamRequest(ctx, request, testUpdater{}, func(resp proto.Message) error {
-			require.NotNil(t, resp)
-			callCount++
+			sent = append(sent, decodeFullSyncResponse(t, resp))
 			return nil
 		})
 		require.NoError(t, err)
 		require.Nil(t, req)
-		require.Equal(t, 1, callCount)
+		require.Len(t, sent, 1)
+		assert.Equal(t, heads, sent[0].Heads)
+		assert.Equal(t, []string{"root"}, sent[0].SnapshotPath)
+		assert.Empty(t, sent[0].Changes)
 	})
+	t.Run("same heads returns error when SnapshotPath fails", func(t *testing.T) {
+		fx := newSyncHandlerFixture(t)
+		defer fx.finish()
+		heads := []string{"curHead"}
+		fullRequest := &treechangeproto.TreeFullSyncRequest{
+			Heads: heads,
+		}
+		wrapped := treechangeproto.WrapFullRequest(fullRequest, nil)
+		marshaled, err := wrapped.MarshalVT()
+		require.NoError(t, err)
+		request := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", marshaled)
+		forbidResponseProducer(t)
+		snapErr := errors.New("snapshot path failed")
+		fx.tree.EXPECT().Heads().Return([]string{"curHead"})
+		fx.tree.EXPECT().SnapshotPath().Return(nil, snapErr)
+		ctx = peer.CtxWithPeerId(ctx, "peerId")
+		req, err := fx.syncHandler.HandleStreamRequest(ctx, request, testUpdater{}, func(resp proto.Message) error {
+			require.Fail(t, "send must not be called on SnapshotPath error")
+			return nil
+		})
+		require.ErrorIs(t, err, snapErr)
+		assert.Nil(t, req)
+	})
+}
+
+func forbidResponseProducer(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { createResponseProducer = response.NewResponseProducer })
+	createResponseProducer = func(spaceId string, tree objecttree.ObjectTree, theirHeads, theirSnapshotPath []string) (response.ResponseProducer, error) {
+		require.Fail(t, "createResponseProducer must not be called when heads match or are a subset")
+		return nil, nil
+	}
 }
 
 // setResponseProducer makes the handler use producer and checks that it is built

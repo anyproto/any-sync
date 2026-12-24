@@ -33,6 +33,8 @@ type HistoryTreeParams struct {
 	Heads           []string
 	IncludeBeforeId bool
 	BuildEmptyData  bool
+	// FromRoot builds the history tree from the storage root instead of the heads' common snapshot.
+	FromRoot bool
 }
 
 type objectTreeDeps struct {
