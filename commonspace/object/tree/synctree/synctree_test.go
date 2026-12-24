@@ -249,7 +249,6 @@ func Test_SyncTree(t *testing.T) {
 	syncClientMock := mock_synctree.NewMockSyncClient(ctrl)
 	objTreeMock := newTestObjMock(mock_objecttree.NewMockObjectTree(ctrl))
 	objTreeMock.EXPECT().Id().AnyTimes().Return("id")
-	objTreeMock.EXPECT().Root().AnyTimes().Return(&objecttree.Change{Id: "id"})
 	syncStatusMock := mock_syncstatus.NewMockStatusUpdater(ctrl)
 
 	tr := &syncTree{
@@ -465,8 +464,6 @@ func Test_SyncTree_HeadsApply_PushGate(t *testing.T) {
 			fx.objTree.EXPECT().Heads().Return([]string{"prev"}).Times(2)
 			fx.objTree.EXPECT().Heads().Return(tc.ourHeads)
 			fx.objTree.EXPECT().HasChanges(tc.theirHeads).Return(false)
-			fx.objTree.EXPECT().HasChanges(tc.theirHeads[0]).Return(false)
-			fx.objTree.EXPECT().Root().Return(&objecttree.Change{Id: treeId})
 			fx.objTree.EXPECT().AddRawChangesWithUpdater(gomock.Any(), payload, gomock.Any()).
 				Return(objecttree.AddResult{Heads: tc.ourHeads, Mode: objecttree.Append}, nil)
 			headUpdate := &objectmessages.HeadUpdate{}

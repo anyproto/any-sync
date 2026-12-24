@@ -234,8 +234,6 @@ func TestSyncHandler_HeadUpdate_PushGate(t *testing.T) {
 		fx, headUpdate := gated(t, false, []string{"local"})
 		defer fx.finish()
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: objectId})
-		fx.tree.EXPECT().Id().Return(objectId)
 		returnReq := &objectmessages.Request{Bytes: []byte("abcd")}
 		fx.client.EXPECT().CreateFullSyncRequest(peerId, fx.tree).Return(returnReq, nil)
 
@@ -369,7 +367,7 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		}
 		storage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.tree.EXPECT().HasChanges("peerHead").Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId", OrderId: "2"})
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId"})
 		fx.tree.EXPECT().Id().Return("objectId")
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), "peerHead").Return(false, nil)
@@ -457,7 +455,7 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		storage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.tree.EXPECT().HasChanges("inTreeHead").Return(true)
 		fx.tree.EXPECT().HasChanges("belowRootHead").Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId", OrderId: "2"})
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId"})
 		fx.tree.EXPECT().Id().Return("objectId")
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), "belowRootHead").Return(true, nil)
@@ -500,7 +498,7 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		storage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.tree.EXPECT().HasChanges("storedEdit").Return(false)
 		fx.tree.EXPECT().HasChanges("unknownEdit").Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId", OrderId: "2"}).AnyTimes()
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId"}).AnyTimes()
 		fx.tree.EXPECT().Id().Return("objectId").AnyTimes()
 		fx.tree.EXPECT().Storage().Return(storage).AnyTimes()
 		storage.EXPECT().Has(gomock.Any(), "storedEdit").Return(true, nil)
@@ -534,7 +532,7 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		}
 		storage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.tree.EXPECT().HasChanges("peerHead").Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId", OrderId: "2"})
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshotId"})
 		fx.tree.EXPECT().Id().Return("objectId")
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), "peerHead").Return(false, errors.New("storage failed"))
@@ -1089,7 +1087,6 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		update := headUpdate(t, fx, true)
 		added(fx, []string{"local"})
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: objectId})
 		returnReq := &objectmessages.Request{Bytes: []byte("abcd")}
 		fx.client.EXPECT().CreateFullSyncRequest(peerId, fx.tree).Return(returnReq, nil)
 
@@ -1143,10 +1140,9 @@ func TestSyncHandler_PeerReads(t *testing.T) {
 		defer fx.finish()
 		storage := mock_objecttree.NewMockStorage(fx.ctrl)
 		fx.tree.EXPECT().HasChanges(rawCh.Id).Return(false)
-		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshot", OrderId: "2"})
+		fx.tree.EXPECT().Root().Return(&objecttree.Change{Id: "snapshot"})
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), rawCh.Id).Return(true, nil)
-		storage.EXPECT().Get(gomock.Any(), rawCh.Id).Return(objecttree.StorageChange{OrderId: "1"}, nil)
 		reads.EXPECT().PeerHeads(peerId, objectId, theirHeads)
 
 		require.NoError(t, fx.syncHandler.HandleResponse(ctx, peerId, objectId, &response.Response{Heads: theirHeads}))
