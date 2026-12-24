@@ -36,8 +36,11 @@ func (h *historyTree) rebuild(params HistoryTreeParams) (err error) {
 	case 1:
 		if params.Heads[0] == "" {
 			if params.FromRoot {
-				h.tree, err = h.treeBuilder.BuildFull()
-				return err
+				heads, err := h.storage.Heads(context.Background())
+				if err != nil {
+					return err
+				}
+				return h.rebuildFromHeads(heads, true)
 			}
 			return h.rebuildCurrent()
 		}

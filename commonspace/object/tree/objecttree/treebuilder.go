@@ -197,6 +197,11 @@ func (tb *treeBuilder) maxHeadsOrder(heads []string) (maxOrder string, err error
 		if err != nil {
 			return "", err
 		}
+		if has, err := tb.storage.Has(tb.ctx, head); err != nil {
+			return "", err
+		} else if !has {
+			return "", fmt.Errorf("%w: %s", ErrNoChangeInTree, head)
+		}
 		if ch.OrderId > maxOrder {
 			maxOrder = ch.OrderId
 		}
@@ -225,6 +230,11 @@ func (tb *treeBuilder) lowestSnapshots(cache map[string]*Change, heads []string,
 			ch, err := tb.storage.Get(tb.ctx, head)
 			if err != nil {
 				return "", nil, err
+			}
+			if has, err := tb.storage.Has(tb.ctx, head); err != nil {
+				return "", nil, err
+			} else if !has {
+				return "", nil, fmt.Errorf("%w: %s", ErrNoChangeInTree, head)
 			}
 			if ch.OrderId > maxOrder {
 				maxOrder = ch.OrderId

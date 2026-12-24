@@ -171,6 +171,45 @@ func TestHistoryTree_FromRoot(t *testing.T) {
 		assert.NotContains(t, counting.visited, "c4")
 	})
 
+	t.Run("current version with a missing parent returns ErrNoChangeInTree", func(t *testing.T) {
+		prevDeps := defaultObjectTreeDeps
+		defaultObjectTreeDeps = verifiableTreeDeps
+		t.Cleanup(func() { defaultObjectTreeDeps = prevDeps })
+
+		aclList, keys := prepareAclList(t)
+		db := createStore(ctx, t)
+		hs, err := headstorage.New(ctx, db)
+		require.NoError(t, err)
+		root, err := CreateObjectTreeRoot(ObjectTreeCreatePayload{
+			PrivKey:    keys.SignKey,
+			ChangeType: "test",
+			SpaceId:    "spaceId",
+			Seed:       []byte("tree"),
+		}, aclList)
+		require.NoError(t, err)
+		st, err := CreateStorage(ctx, root, hs, db)
+		require.NoError(t, err)
+		initTestAddSeq(st)
+		live, err := BuildObjectTree(st, aclList)
+		require.NoError(t, err)
+		var ids []string
+		for i, isSnapshot := range []bool{false, false, true} {
+			res, err := live.AddContent(ctx, SignableChangeContent{Data: []byte{byte(i)}, Key: keys.SignKey, IsSnapshot: isSnapshot})
+			require.NoError(t, err)
+			ids = append(ids, res.Heads[0])
+		}
+		current := HistoryTreeParams{Storage: st, AclList: aclList, Heads: []string{""}, FromRoot: true}
+		ht, err := BuildNonVerifiableHistoryTree(current)
+		require.NoError(t, err)
+		assert.Equal(t, append([]string{root.Id}, ids...), collectTreeIds(t, ht))
+
+		changesColl, err := db.Collection(ctx, CollName)
+		require.NoError(t, err)
+		require.NoError(t, changesColl.DeleteId(ctx, ids[0]))
+		_, err = BuildNonVerifiableHistoryTree(current)
+		require.ErrorIs(t, err, ErrNoChangeInTree)
+	})
+
 	t.Run("foreign or unattached head in storage returns ErrNoChangeInTree", func(t *testing.T) {
 		prevDeps := defaultObjectTreeDeps
 		defaultObjectTreeDeps = verifiableTreeDeps
@@ -242,6 +281,7 @@ func TestHistoryTree_FromRoot(t *testing.T) {
 			{name: "foreign head alone with FromRoot", heads: []string{foreignHead}, includeBeforeId: true, fromRoot: true},
 			{name: "valid plus foreign head with FromRoot", heads: []string{validHead, foreignHead}, includeBeforeId: true, fromRoot: true},
 			{name: "foreign head alone without FromRoot", heads: []string{foreignHead}, includeBeforeId: true, fromRoot: false},
+			{name: "valid plus foreign head without FromRoot", heads: []string{validHead, foreignHead}, includeBeforeId: true, fromRoot: false},
 			{name: "foreign root with IncludeBeforeId false", heads: []string{rootB.Id}, includeBeforeId: false, fromRoot: true},
 			{name: "unattached row with FromRoot", heads: []string{orphanChange.Id}, includeBeforeId: true, fromRoot: true},
 			{name: "valid plus unattached row with FromRoot", heads: []string{validHead, orphanChange.Id}, includeBeforeId: true, fromRoot: true},

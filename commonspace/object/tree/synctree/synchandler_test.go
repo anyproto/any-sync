@@ -461,7 +461,6 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		fx.tree.EXPECT().Id().Return("objectId")
 		fx.tree.EXPECT().Storage().Return(storage)
 		storage.EXPECT().Has(gomock.Any(), "belowRootHead").Return(true, nil)
-		storage.EXPECT().Get(gomock.Any(), "belowRootHead").Return(objecttree.StorageChange{OrderId: "1"}, nil)
 		fx.tree.EXPECT().Heads().Return([]string{"curHead"})
 		resp := &response.Response{
 			Heads:    []string{"curHead"},
@@ -505,7 +504,6 @@ func TestSyncHandler_HandleStreamRequest(t *testing.T) {
 		fx.tree.EXPECT().Id().Return("objectId").AnyTimes()
 		fx.tree.EXPECT().Storage().Return(storage).AnyTimes()
 		storage.EXPECT().Has(gomock.Any(), "storedEdit").Return(true, nil)
-		storage.EXPECT().Get(gomock.Any(), "storedEdit").Return(objecttree.StorageChange{OrderId: "1"}, nil)
 		storage.EXPECT().Has(gomock.Any(), "unknownEdit").Return(false, nil)
 		fx.client.EXPECT().CreateFullSyncRequest("peerId", fx.tree).Return(returnReq, nil)
 		fx.tree.EXPECT().Heads().Return([]string{"curHead"})

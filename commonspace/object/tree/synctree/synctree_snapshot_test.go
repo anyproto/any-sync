@@ -15,9 +15,11 @@ import (
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/objecttree/mock_objecttree"
 	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/mock_synctree"
+	"github.com/anyproto/any-sync/commonspace/object/tree/synctree/response"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/commonspace/spacesyncproto"
 	"github.com/anyproto/any-sync/commonspace/sync/objectsync/objectmessages"
+	"github.com/anyproto/any-sync/commonspace/sync/syncdeps"
 	"github.com/anyproto/any-sync/commonspace/sync/syncdeps/mock_syncdeps"
 	"github.com/anyproto/any-sync/commonspace/syncstatus/mock_syncstatus"
 	"github.com/anyproto/any-sync/net/peer"
@@ -442,4 +444,150 @@ func TestSyncHandler_HandleStreamRequest_EqualHeadsSkipsLoader(t *testing.T) {
 	assert.Empty(t, fullResp.Changes)
 	require.NotNil(t, treeMsg.RootChange)
 	assert.Equal(t, wantRoot.Id, treeMsg.RootChange.Id)
+}
+
+func regressionOrderIndex(t *testing.T, s *loadStorage) {
+	coll, err := s.store.Collection(context.Background(), objecttree.CollName)
+	require.NoError(t, err)
+	require.NoError(t, coll.EnsureIndex(context.Background(), anystore.IndexInfo{
+		Fields: []string{objecttree.TreeKey, objecttree.OrderKey},
+		Unique: true,
+	}))
+}
+
+func regressionRow(t *testing.T, tr objecttree.ObjectTree, ch *treechangeproto.RawTreeChangeWithId) objecttree.StorageChange {
+	row, err := tr.Storage().Get(context.Background(), ch.Id)
+	require.NoError(t, err)
+	row.RawChange = slices.Clone(ch.RawChange)
+	return row
+}
+
+// When a change is missing its parent below the loaded snapshot, the peer holding the parent must
+// still be asked so the tree repairs.
+func TestSyncTree_OrphanBelowSnapshotIsRepaired(t *testing.T) {
+	const node = "node"
+	ctx := context.Background()
+	for name, refuses := range map[string]bool{"node accepts writes": false, "node refuses writes": true} {
+		t.Run(name, func(t *testing.T) {
+			fx := newLoadFixture(t, node)
+			if refuses {
+				fx.refuse(node)
+			}
+			regressionOrderIndex(t, fx.storage)
+			nodeTree := newLoadStorage(t).putTree(t, fx, 1)
+			fx.nextSize = 100
+			parent := fx.addChange(nodeTree, false)
+			fx.nextSize = 100
+			orphan := fx.addChange(nodeTree, false)
+			fx.serves(node, nodeTree, loadServe{})
+
+			// a tree with all changes gives the orders that this side stored
+			full := newLoadStorage(t).putTree(t, fx, 1)
+			full.Lock()
+			_, err := full.AddRawChanges(ctx, objecttree.RawChangesPayload{
+				NewHeads:   []string{orphan.Id},
+				RawChanges: []*treechangeproto.RawTreeChangeWithId{parent, orphan},
+			})
+			full.Unlock()
+			require.NoError(t, err)
+			fx.nextSize = 100
+			snap := fx.addChange(full, true)
+			rows := []objecttree.StorageChange{regressionRow(t, full, orphan), regressionRow(t, full, snap)}
+			require.Less(t, rows[0].OrderId, rows[1].OrderId)
+			local := fx.storage.putTree(t, fx, 1)
+			require.NoError(t, local.Storage().AddAll(ctx, rows, []string{snap.Id}, snap.Id))
+
+			at := openStored(fx)
+			require.Equal(t, []string{snap.Id}, at.tree.Heads())
+			req := at.headUpdate(node, nodeTree)
+			require.NotNil(t, req, "the parent is missing: the node must be asked")
+			require.NoError(t, fx.client.SendTreeRequest(ctx, req, at.tree.ResponseCollector()))
+			has, err := at.tree.Storage().Has(ctx, parent.Id)
+			require.NoError(t, err)
+			assert.True(t, has, "the node sent the missing parent")
+		})
+	}
+}
+
+// A peer that asks back whenever heads differ must not enter an endless request loop when this
+// side stores an unattached change on the loaded snapshot.
+func TestSyncTree_StoredOrphanDoesNotLoopWithOldPeer(t *testing.T) {
+	const old = "old"
+	ctx := context.Background()
+	fx := newLoadFixture(t, old)
+	regressionOrderIndex(t, fx.storage)
+	oldTree := newLoadStorage(t).putTree(t, fx, 1)
+	fx.nextSize = 100
+	snap := fx.addChange(oldTree, true)
+	fx.nextSize = 100
+	fx.addChange(oldTree, false)
+	fx.nextSize = 100
+	orphan := fx.addChange(oldTree, false)
+
+	local := fx.storage.putTree(t, fx, 1)
+	local.Lock()
+	_, err := local.AddRawChanges(ctx, objecttree.RawChangesPayload{
+		NewHeads:   []string{snap.Id},
+		RawChanges: []*treechangeproto.RawTreeChangeWithId{snap},
+	})
+	local.Unlock()
+	require.NoError(t, err)
+	require.NoError(t, local.Storage().AddAll(ctx, []objecttree.StorageChange{regressionRow(t, oldTree, orphan)}, []string{orphan.Id}, snap.Id))
+	at := openStored(fx)
+	require.Equal(t, []string{snap.Id}, at.tree.Heads())
+
+	oldHandler := &syncHandler{tree: &syncTree{ObjectTree: oldTree}, syncClient: fx.client, spaceId: loadSpaceId}
+	incoming := func(req syncdeps.Request, from string) *objectmessages.Request {
+		msg, err := req.(*objectmessages.Request).Proto()
+		require.NoError(t, err)
+		return objectmessages.NewByteRequest(from, loadSpaceId, fx.treeId, msg.(*spacesyncproto.ObjectSyncMessage).Payload)
+	}
+	const limit = 5
+	rounds := 0
+	for ; rounds < limit; rounds++ {
+		oldTree.Lock()
+		req, err := fx.client.CreateFullSyncRequest("us", oldTree)
+		oldTree.Unlock()
+		require.NoError(t, err)
+		back, err := at.tree.HandleStreamRequest(ctx, incoming(req, old), noQueueSize{}, func(proto.Message) error { return nil })
+		require.NoError(t, err)
+		if back == nil {
+			break
+		}
+		_, err = oldHandler.HandleStreamRequest(ctx, incoming(back, "us"), noQueueSize{}, func(msg proto.Message) error {
+			resp := &response.Response{}
+			if err := resp.SetProtoMessage(msg.(*spacesyncproto.ObjectSyncMessage)); err != nil {
+				return err
+			}
+			// the add can fail: the peer asks again in any case
+			_ = at.tree.HandleResponse(ctx, old, fx.treeId, resp)
+			return nil
+		})
+		require.NoError(t, err)
+	}
+	assert.Less(t, rounds, limit, "the requests do not end")
+}
+
+func TestSyncTree_OldChangeBelowSnapshot(t *testing.T) {
+	ctx := context.Background()
+	fx := newLoadFixture(t, "node")
+	fx.getter.deps.OnClose = func(string) {}
+	fx.storage.putTree(t, fx, 1)
+	at := openStored(fx)
+	snap := fx.addChange(at.tree, true)
+	payload := objecttree.RawChangesPayload{NewHeads: fx.head(1), RawChanges: fx.changes[:1]}
+
+	at.tree.Lock()
+	res, err := at.tree.AddRawChangesFromPeer(ctx, "node", payload)
+	require.NoError(t, err)
+	res.OldHeads[0] = "changed by the caller"
+	assert.Equal(t, []string{snap.Id}, slices.Clone(at.tree.Heads()), "the result must not share the heads of the tree")
+	res.OldHeads[0] = snap.Id
+	at.tree.Unlock()
+
+	require.NoError(t, at.tree.Close())
+	at.tree.Lock()
+	defer at.tree.Unlock()
+	_, err = at.tree.AddRawChangesFromPeer(ctx, "node", payload)
+	require.ErrorIs(t, err, ErrSyncTreeClosed)
 }

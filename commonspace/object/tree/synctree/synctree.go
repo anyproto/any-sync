@@ -228,6 +228,9 @@ func (s *syncTree) AddContentWithValidator(ctx context.Context, content objecttr
 }
 
 func (s *syncTree) AddRawChangesFromPeer(ctx context.Context, peerId string, changesPayload objecttree.RawChangesPayload) (res objecttree.AddResult, err error) {
+	if err = s.checkAlive(); err != nil {
+		return
+	}
 	if hasInMemoryHeads(s, changesPayload.NewHeads) {
 		heads := s.Heads()
 		s.syncStatus.HeadsApply(peerId, s.Id(), heads, s.refusals.hasAll(peerId, heads, changesPayload.NewHeads))
@@ -238,13 +241,13 @@ func (s *syncTree) AddRawChangesFromPeer(ctx context.Context, peerId string, cha
 			Mode:     objecttree.Nothing,
 		}, nil
 	}
-	if len(changesPayload.NewHeads) != 0 && hasTreeChanges(ctx, s, changesPayload.NewHeads) {
-		heads := s.Heads()
+	if len(changesPayload.NewHeads) != 0 && hasTreeChanges(ctx, s, payloadIds(changesPayload)) {
+		heads := slices.Clone(s.Heads())
 		s.syncStatus.HeadsApply(peerId, s.Id(), heads, false)
 		log.Debug("heads already stored below snapshot", zap.String("treeId", s.Id()), zap.Strings("heads", changesPayload.NewHeads))
 		return objecttree.AddResult{
 			OldHeads: heads,
-			Heads:    heads,
+			Heads:    slices.Clone(heads),
 			Mode:     objecttree.Nothing,
 		}, nil
 	}
@@ -384,4 +387,15 @@ func checkTreeDeleted(ctx context.Context, treeId string, spaceStorage spacestor
 		return spacestorage.ErrTreeStorageAlreadyDeleted
 	}
 	return nil
+}
+
+// payloadIds returns the heads and the changes of the payload. A batch is skipped only if all of
+// them are stored: a stored head can come with the parent that this side lacks.
+func payloadIds(payload objecttree.RawChangesPayload) []string {
+	ids := make([]string, 0, len(payload.NewHeads)+len(payload.RawChanges))
+	ids = append(ids, payload.NewHeads...)
+	for _, ch := range payload.RawChanges {
+		ids = append(ids, ch.Id)
+	}
+	return ids
 }
