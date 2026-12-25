@@ -8,16 +8,30 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
-	"testing"
 
 	anystore "github.com/anyproto/any-store"
 	libcrypto "github.com/libp2p/go-libp2p/core/crypto"
-	"github.com/stretchr/testify/require"
 
 	"github.com/anyproto/any-sync/commonspace/headsync/headstorage"
 	"github.com/anyproto/any-sync/commonspace/object/tree/treechangeproto"
 	"github.com/anyproto/any-sync/util/crypto"
 )
+
+// testingT is the part of *testing.T the helpers use. This file compiles into
+// product binaries, so it must not import testing or testify.
+type testingT interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Cleanup(f func())
+	TempDir() string
+}
+
+func requireNoError(t testingT, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("unexpected error: %+v", err)
+	}
+}
 
 type mockPubKey struct {
 }
@@ -193,7 +207,7 @@ func (c *MockChangeCreator) CreateRawWithData(id, aclId, snapshotId string, isSn
 	}
 }
 
-func (c *MockChangeCreator) CreateNewTreeStorage(t *testing.T, treeId, aclHeadId string, isDerived bool) Storage {
+func (c *MockChangeCreator) CreateNewTreeStorage(t testingT, treeId, aclHeadId string, isDerived bool) Storage {
 	root := c.CreateRoot(treeId, aclHeadId)
 	StorageChangeBuilder = func(keys crypto.KeyStorage, rootChange *treechangeproto.RawTreeChangeWithId) ChangeBuilder {
 		return &nonVerifiableChangeBuilder{
@@ -203,9 +217,9 @@ func (c *MockChangeCreator) CreateNewTreeStorage(t *testing.T, treeId, aclHeadId
 	ctx := context.Background()
 	store := c.storeCreator()
 	headStorage, err := headstorage.New(ctx, store)
-	require.NoError(t, err)
+	requireNoError(t, err)
 	storage, err := CreateStorage(ctx, root, headStorage, store)
-	require.NoError(t, err)
+	requireNoError(t, err)
 	initTestAddSeq(storage)
 	return &testStorage{
 		Storage: storage,
@@ -262,17 +276,17 @@ type TestStore struct {
 	errAdd bool
 }
 
-func CopyStore(ctx context.Context, t *testing.T, store TestStore, name string) anystore.DB {
+func CopyStore(ctx context.Context, t testingT, store TestStore, name string) anystore.DB {
 	err := store.Flush(ctx, 0, anystore.FlushModeCheckpointFull)
-	require.NoError(t, err)
+	requireNoError(t, err)
 	newPath := filepath.Join(t.TempDir(), name)
 	err = copyFolder(store.Path, newPath)
-	require.NoError(t, err)
+	requireNoError(t, err)
 	db, err := anystore.Open(ctx, newPath, nil)
-	require.NoError(t, err)
+	requireNoError(t, err)
 	t.Cleanup(func() {
 		err := db.Close()
-		require.NoError(t, err)
+		requireNoError(t, err)
 	})
 	return TestStore{
 		DB:   db,
