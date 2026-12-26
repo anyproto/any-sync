@@ -387,6 +387,7 @@ func startFixture(t *testing.T, conf Config, filter func(string) bool, opts ...f
 	fx.mockNodeConf.EXPECT().Run(ctx).AnyTimes()
 	fx.mockNodeConf.EXPECT().Close(ctx).AnyTimes()
 	fx.mockNodeConf.EXPECT().NodeTypes(gomock.Any()).Return(o.nodeTypes).AnyTimes()
+	fx.mockNodeConf.EXPECT().ObserveChanges(gomock.Any()).AnyTimes()
 	if filter != nil {
 		fx.SetIncomingFilter(filter)
 	}

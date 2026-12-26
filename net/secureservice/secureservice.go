@@ -85,7 +85,8 @@ type secureService struct {
 
 	noVerifyChecker  handshake.CredentialChecker
 	peerSignVerifier handshake.CredentialChecker
-	inboundChecker   handshake.CredentialChecker
+	// verifyInbound tells that whoever connects must prove its identity
+	verifyInbound atomic.Bool
 }
 
 func (s *secureService) Init(a *app.App) (err error) {
@@ -122,11 +123,23 @@ func (s *secureService) Init(a *app.App) (err error) {
 
 	s.nodeconf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 
-	s.inboundChecker = s.noVerifyChecker
-	confTypes := s.nodeconf.NodeTypes(account.Account().PeerId)
-	if conf.RequireClientAuth || len(confTypes) > 0 {
+	peerId := account.Account().PeerId
+	if conf.RequireClientAuth || len(s.nodeconf.NodeTypes(peerId)) > 0 {
 		// require identity verification if we are node
-		s.inboundChecker = s.peerSignVerifier
+		s.verifyInbound.Store(true)
+	} else {
+		// a node can start before the configuration that lists it is published. A later one
+		// without it does not turn the verification off: the node is still running, and
+		// peers with an older configuration dial it as a node.
+		s.nodeconf.ObserveChanges(func(_, cur nodeconf.NodeConf) {
+			if len(cur.NodeTypes(peerId)) > 0 {
+				s.verifyInbound.Store(true)
+			}
+		})
+		// the nodeconf of a parent app runs already: it can have changed before the observer was there
+		if len(s.nodeconf.NodeTypes(peerId)) > 0 {
+			s.verifyInbound.Store(true)
+		}
 	}
 
 	if s.p2pTr, err = libp2ptls.New(libp2ptls.ID, s.key, nil); err != nil {
@@ -136,7 +149,7 @@ func (s *secureService) Init(a *app.App) (err error) {
 		return
 	}
 
-	log.Info("secure service init", zap.String("peerId", account.Account().PeerId))
+	log.Info("secure service init", zap.String("peerId", peerId))
 	return nil
 }
 
@@ -175,8 +188,8 @@ func (s *secureService) SecureInbound(ctx context.Context, conn net.Conn) (cctx 
 // service default is not to (a client that accepts internet-reachable
 // connections), so the resulting context always names a proven identity.
 func (s *secureService) HandshakeInbound(ctx context.Context, conn io.ReadWriteCloser, peerId string) (cctx context.Context, err error) {
-	checker := s.inboundChecker
-	if CtxIsAccountCheckAllowed(ctx) {
+	checker := s.noVerifyChecker
+	if s.verifyInbound.Load() || CtxIsAccountCheckAllowed(ctx) {
 		checker = s.peerSignVerifier
 	}
 	res, err := handshake.IncomingHandshake(ctx, conn, peerId, checker)
