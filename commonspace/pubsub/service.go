@@ -167,17 +167,32 @@ func (s *service) Run(ctx context.Context) error {
 // streams lazily and never re-sends interest on a fresh stream, so without this a
 // subscriber goes silent after its stream drops (a routine event: idle pool GC
 // reaps quiet streams). The loop re-pushes all local interest periodically, and
-// immediately when a client-side stream closes. Re-sends are idempotent
-// (handleSubscribe dedups per stream) and bounded by the local subscription set.
+// when a client-side stream closes: immediately, but not again and again. Re-sends
+// are idempotent (handleSubscribe dedups per stream) and bounded by the local
+// subscription set.
 func (s *service) resyncLoop() {
 	ticker := time.NewTicker(s.cfg.ResyncInterval)
 	defer ticker.Stop()
+	// a peer that refuses the stream, like one without pubsub, closes it after every
+	// resync, and would be asked in a tight loop
+	pause := min(peer.StreamRetryInterval, s.cfg.ResyncInterval)
+	var (
+		last  time.Time // resync after a stream closed
+		retry <-chan time.Time
+	)
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
 		case <-s.resyncNow:
+			if wait := pause - time.Since(last); wait > 0 {
+				retry = time.After(wait)
+				continue
+			}
+			last, retry = time.Now(), nil
+		case <-retry:
+			last = time.Now()
 		}
 		s.localMu.Lock()
 		spaces := make([]string, 0, len(s.localSubs))
@@ -450,7 +465,7 @@ func (s *service) OpenStream(ctx context.Context, p peer.Peer) (stream drpc.Stre
 	// hold the peer so idle pool GC (default ~1m TTL) does not silently reap a
 	// quiet pubsub stream out from under a subscriber
 	p.SetTTL(s.cfg.PeerTTL)
-	conn, err := p.AcquireDrpcConn(ctx)
+	conn, err := peer.AcquireStreamConn(ctx, p)
 	if err != nil {
 		return nil, nil, 0, err
 	}
