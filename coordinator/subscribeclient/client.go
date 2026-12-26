@@ -10,6 +10,7 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/coordinator/coordinatorproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/nodeconf"
@@ -69,13 +70,14 @@ func (s *subscribeClient) Run(ctx context.Context) error {
 }
 
 func (s *subscribeClient) Close(_ context.Context) (err error) {
+	// first, so that streamWatcher doesn't open the closed stream again
+	s.ctxCancel()
 	s.mu.Lock()
 	running := s.running
 	if s.stream != nil {
 		_ = s.stream.Close()
 	}
 	s.mu.Unlock()
-	s.ctxCancel()
 	// s.close is closed by streamWatcher, which only exists after Run: app.Start
 	// closes components it never ran
 	if running {
@@ -105,7 +107,7 @@ func (s *subscribeClient) openStream(ctx context.Context) (st *stream, err error
 		return nil, err
 	}
 	pr.SetTTL(time.Hour * 24)
-	dc, err := pr.AcquireDrpcConn(ctx)
+	dc, err := peer.AcquireStreamConn(ctx, pr)
 	if err != nil {
 		log.Warn("streamWatcher: drpc conn error")
 		return nil, err
@@ -123,41 +125,37 @@ func (s *subscribeClient) openStream(ctx context.Context) (st *stream, err error
 
 func (s *subscribeClient) streamWatcher() {
 	defer close(s.close)
-	var (
-		err error
-		st  *stream
-		i   int
-	)
-	for {
+	var i int
+	for s.ctx.Err() == nil {
 		log.Info("streamWatcher: open inbox stream")
-		if st, err = s.openStream(s.ctx); err != nil {
-			// can't open stream, we will retry until success connection or close
-			if i < 60 {
-				i++
-			}
-			sleepTime := time.Second * time.Duration(i)
-
-			select {
-			case <-time.After(sleepTime):
-				log.Error("streamWatcher: subscribe watch error, retry", zap.Error(err), zap.Duration("waitTime", sleepTime))
-				continue
-			case <-s.ctx.Done():
-				log.Info("streamWatcher: ctx.Done, closing", zap.Error(err))
-				return
-			}
-		}
-		i = 0
-
-		s.mu.Lock()
-		s.stream = st
-		s.mu.Unlock()
-		err = s.streamReader()
-		if err != nil {
+		started := time.Now()
+		st, err := s.openStream(s.ctx)
+		if err == nil {
+			s.mu.Lock()
+			s.stream = st
+			s.mu.Unlock()
 			// if stream is error or shutdown, we continue to retry via openStream
 			// we exit only in case of s.close, i.e. client component close
+			err = s.streamReader()
 			log.Error("streamWatcher: error, continue", zap.Error(err))
+			if time.Since(started) >= peer.StreamRetryInterval {
+				i = 0
+				continue
+			}
 		}
+		// can't open stream or it ended too soon, we will retry until success connection or close
+		if i < 60 {
+			i++
+		}
+		sleepTime := time.Second * time.Duration(i)
 
+		select {
+		case <-time.After(sleepTime):
+			log.Error("streamWatcher: subscribe watch error, retry", zap.Error(err), zap.Duration("waitTime", sleepTime))
+		case <-s.ctx.Done():
+			log.Info("streamWatcher: ctx.Done, closing", zap.Error(err))
+			return
+		}
 	}
 }
 
