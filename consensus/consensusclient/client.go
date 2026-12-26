@@ -12,12 +12,16 @@ import (
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/consensus/consensusproto"
+	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/pool"
 	"github.com/anyproto/any-sync/net/rpc/rpcerr"
 	"github.com/anyproto/any-sync/nodeconf"
 )
 
 const CName = "consensus.consensusclient"
+
+// closeTimeout is how long Close waits for the stream watcher
+const closeTimeout = 10 * time.Second
 
 var log = logger.NewNamed(CName)
 
@@ -56,15 +60,18 @@ type service struct {
 
 	watchers map[string]Watcher
 	stream   *stream
-	close    chan struct{}
 	mu       sync.Mutex
+
+	ctx       context.Context
+	ctxCancel context.CancelFunc
+	done      chan struct{} // closed when streamWatcher returns
 }
 
 func (s *service) Init(a *app.App) (err error) {
 	s.pool = a.MustComponent(pool.CName).(pool.Pool)
 	s.nodeconf = a.MustComponent(nodeconf.CName).(nodeconf.Service)
 	s.watchers = make(map[string]Watcher)
-	s.close = make(chan struct{})
+	s.ctx, s.ctxCancel = context.WithCancel(context.Background())
 	return nil
 }
 
@@ -73,6 +80,7 @@ func (s *service) Name() (name string) {
 }
 
 func (s *service) Run(_ context.Context) error {
+	s.done = make(chan struct{})
 	go s.streamWatcher()
 	return nil
 }
@@ -162,7 +170,7 @@ func (s *service) openStream(ctx context.Context) (st *stream, err error) {
 		return nil, err
 	}
 	pr.SetTTL(time.Hour * 24)
-	dc, err := pr.AcquireDrpcConn(ctx)
+	dc, err := peer.AcquireStreamConn(ctx, pr)
 	if err != nil {
 		return nil, err
 	}
@@ -174,53 +182,61 @@ func (s *service) openStream(ctx context.Context) (st *stream, err error) {
 }
 
 func (s *service) streamWatcher() {
-	var (
-		err error
-		st  *stream
-		i   int
-	)
-	for {
+	defer close(s.done)
+	var i int
+	for s.ctx.Err() == nil {
+		started := time.Now()
+		maxWait := 60
 		// open stream
-		if st, err = s.openStream(context.Background()); err != nil {
-			// can't open stream, we will retry until success connection or close
-			if i < 60 {
-				i++
-			}
-			sleepTime := time.Second * time.Duration(i)
-			log.Error("watch log error", zap.Error(err), zap.Duration("waitTime", sleepTime))
-			select {
-			case <-time.After(sleepTime):
-				continue
-			case <-s.close:
-				return
-			}
-		}
-		i = 0
-
-		// collect ids and setup stream
-		s.mu.Lock()
-		var logIds = make([]string, 0, len(s.watchers))
-		for id := range s.watchers {
-			logIds = append(logIds, id)
-		}
-		s.stream = st
-		s.mu.Unlock()
-
-		// restore subscriptions
-		if len(logIds) > 0 {
-			if err = s.stream.WatchIds(logIds); err != nil {
-				log.Error("watch ids error", zap.Error(err))
+		st, err := s.openStream(s.ctx)
+		if err == nil {
+			err = s.watchStream(st)
+			if time.Since(started) >= peer.StreamRetryInterval {
+				i = 0
 				continue
 			}
+			// the server is up, and spaces wait for their logs
+			maxWait = 5
 		}
-
-		// read stream
-		if err = s.streamReader(); err != nil {
-			log.Error("stream read error", zap.Error(err))
-			continue
+		if s.ctx.Err() != nil {
+			return
 		}
-		return
+		// can't open stream or it ended too soon, we will retry until success connection or close
+		i = min(i+1, maxWait)
+		sleepTime := time.Second * time.Duration(i)
+		log.Error("watch log error", zap.Error(err), zap.Duration("waitTime", sleepTime))
+		select {
+		case <-time.After(sleepTime):
+		case <-s.ctx.Done():
+		}
 	}
+}
+
+// watchStream reads the stream until it ends
+func (s *service) watchStream(st *stream) (err error) {
+	// collect ids and setup stream
+	s.mu.Lock()
+	var logIds = make([]string, 0, len(s.watchers))
+	for id := range s.watchers {
+		logIds = append(logIds, id)
+	}
+	s.stream = st
+	s.mu.Unlock()
+
+	// restore subscriptions
+	if len(logIds) > 0 {
+		if err = st.WatchIds(logIds); err != nil {
+			log.Error("watch ids error", zap.Error(err))
+			_ = st.Close()
+			return err
+		}
+	}
+
+	// read stream
+	if err = s.streamReader(); err != nil && s.ctx.Err() == nil {
+		log.Error("stream read error", zap.Error(err))
+	}
+	return err
 }
 
 func (s *service) streamReader() error {
@@ -231,6 +247,11 @@ func (s *service) streamReader() error {
 		}
 		s.mu.Lock()
 		for _, e := range events {
+			if err := s.ctx.Err(); err != nil {
+				// closed: the events left in the queue aren't handled anymore
+				s.mu.Unlock()
+				return err
+			}
 			if w, ok := s.watchers[e.LogId]; ok {
 				if e.Error == nil {
 					w.AddConsensusRecords(e.Records)
@@ -245,16 +266,22 @@ func (s *service) streamReader() error {
 	}
 }
 
-func (s *service) Close(_ context.Context) error {
-	s.mu.Lock()
-	if s.stream != nil {
-		_ = s.stream.Close()
+func (s *service) Close(ctx context.Context) error {
+	// ends the stream, too
+	s.ctxCancel()
+	if s.done == nil {
+		// app.Start closes components it never ran
+		return nil
 	}
-	s.mu.Unlock()
+	// not for longer, because app.Close panics after a minute: a watcher can be busy with the
+	// records, and the name lookup of a dial can't be canceled
+	ctx, cancel := context.WithTimeout(ctx, closeTimeout)
+	defer cancel()
 	select {
-	case <-s.close:
-	default:
-		close(s.close)
+	case <-s.done:
+	case <-ctx.Done():
+		// not an error: that would make the whole app.Close fail
+		log.Warn("stream watcher still runs after close", zap.Error(ctx.Err()))
 	}
 	return nil
 }
