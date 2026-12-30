@@ -168,6 +168,40 @@ func TestStreamPool_Send(t *testing.T) {
 
 }
 
+// noPeerIdHandler opens a stream whose ctx has no peer id, which AddStream refuses.
+type noPeerIdHandler struct {
+	*testHandler
+	stream *fakeStream
+	opened atomic.Int32
+}
+
+func (h *noPeerIdHandler) OpenStream(context.Context, peer.Peer) (drpc.Stream, []string, int, error) {
+	h.opened.Add(1)
+	return h.stream, nil, 100, nil
+}
+
+func TestStreamPool_OpenStreamAddFails(t *testing.T) {
+	fx := newFixture(t)
+	defer fx.Finish(t)
+	st := newFakeStream("")
+	st.ctx.Context = context.Background()
+	h := &noPeerIdHandler{testHandler: fx.th, stream: st}
+	pool := fx.StreamPool.(*streamPool)
+	pool.handler = h
+	pS, _ := makePeerPair(t, fx, "p1")
+
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err := pool.getStreams(ctx, pS)
+	require.ErrorIs(t, err, peer.ErrPeerIdNotFoundInContext)
+	assert.Equal(t, int32(1), h.opened.Load(), "the waiter must not open again")
+	select {
+	case <-st.closed:
+	default:
+		assert.Fail(t, "the refused stream is left open")
+	}
+}
+
 func TestStreamPool_SendById(t *testing.T) {
 	fx := newFixture(t)
 	defer fx.Finish(t)

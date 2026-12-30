@@ -405,7 +405,8 @@ func (s *streamPool) openStream(ctx context.Context, p peer.Peer) *openingProces
 			return
 		}
 		if err = s.AddStream(st, queueSize, tags...); err != nil {
-			op.err = nil
+			_ = st.Close()
+			op.err = err
 			return
 		}
 	}()
