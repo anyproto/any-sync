@@ -11,6 +11,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/anyproto/any-sync/app/logger"
 )
 
 func TestAppServiceRegistry(t *testing.T) {
@@ -445,6 +450,10 @@ func (s *slowRunnable) Close(context.Context) error {
 func TestWatchdogsReadStatsDuringStartAndClose(t *testing.T) {
 	const components = 200
 	setWatchdogs(t, 5*time.Millisecond, 5*time.Millisecond, time.Minute)
+	core, logs := observer.New(zapcore.WarnLevel)
+	origLog := log
+	log = logger.CtxLogger{Logger: zap.New(core)}
+	t.Cleanup(func() { log = origLog })
 
 	a := new(App)
 	for i := range components {
@@ -454,6 +463,8 @@ func TestWatchdogsReadStatsDuringStartAndClose(t *testing.T) {
 	assert.Len(t, a.StartStat().SpentMsPerComp, components)
 	require.NoError(t, a.Close(context.Background()))
 	assert.Len(t, a.StopStat().SpentMsPerComp, components)
+	assert.Equal(t, 1, logs.FilterMessage("components start in progress").Len())
+	assert.Equal(t, 1, logs.FilterMessage("components close in progress").Len())
 }
 
 type panicOnClose struct {
@@ -466,12 +477,49 @@ func (p *panicOnClose) Close(context.Context) error {
 
 // An armed deadline would panic in its own goroutine and kill the test binary.
 func TestClosePanicStopsDeadline(t *testing.T) {
-	const deadline = 50 * time.Millisecond
+	const deadline = 500 * time.Millisecond
 	setWatchdogs(t, time.Minute, time.Minute, deadline)
 
 	a := new(App)
 	a.Register(&panicOnClose{slowRunnable{name: "c"}})
 	require.NoError(t, a.Start(context.Background()))
 	require.PanicsWithValue(t, "close boom", func() { _ = a.Close(context.Background()) })
-	time.Sleep(3 * deadline)
+	time.Sleep(2 * deadline)
+}
+
+// statReader reads the app's stats from its own lifecycle calls.
+type statReader struct {
+	slowRunnable
+	app *App
+}
+
+func (s *statReader) Init(a *App) error {
+	s.app = a
+	return nil
+}
+
+func (s *statReader) Run(context.Context) error {
+	s.app.StartStat()
+	return nil
+}
+
+func (s *statReader) Close(context.Context) error {
+	s.app.StopStat()
+	return nil
+}
+
+func TestStatsAreReadableDuringStartAndClose(t *testing.T) {
+	a := new(App)
+	a.Register(&statReader{slowRunnable: slowRunnable{name: "c"}})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		assert.NoError(t, a.Start(context.Background()))
+		assert.NoError(t, a.Close(context.Background()))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "reading the stats deadlocked")
+	}
 }

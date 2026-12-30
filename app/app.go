@@ -118,55 +118,16 @@ type Stat struct {
 	SpentMsTotal   int64
 }
 
-// statRecorder collects a Stat while a watchdog may read it.
-type statRecorder struct {
-	mu         sync.Mutex
-	stat       Stat
-	inProgress string
-}
-
-func (r *statRecorder) reset() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.stat = Stat{SpentMsPerComp: make(map[string]int64)}
-	r.inProgress = ""
-}
-
-func (r *statRecorder) begin(component string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.inProgress = component
-}
-
-func (r *statRecorder) spent(component string, ms int64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.stat.SpentMsTotal += ms
-	r.stat.SpentMsPerComp[component] = ms
-}
-
-// snapshot returns a copy of the stat and the component in progress.
-func (r *statRecorder) snapshot() (stat Stat, inProgress string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return Stat{
-		SpentMsPerComp: maps.Clone(r.stat.SpentMsPerComp),
-		SpentMsTotal:   r.stat.SpentMsTotal,
-	}, r.inProgress
-}
-
-// StartStat returns total time spent per comp for the last Start
+// StartStat returns total time spent per comp for the last Start, or so far
+// while it runs
 func (app *App) StartStat() Stat {
-	app.mu.Lock()
-	defer app.mu.Unlock()
 	stat, _ := app.startStat.snapshot()
 	return stat
 }
 
-// StopStat returns total time spent per comp for the last Close
+// StopStat returns total time spent per comp for the last Close, or so far
+// while it runs
 func (app *App) StopStat() Stat {
-	app.mu.Lock()
-	defer app.mu.Unlock()
 	stat, _ := app.stopStat.snapshot()
 	return stat
 }
@@ -474,4 +435,41 @@ func (app *App) onComponent(s Component) {
 	if app.componentListener != nil {
 		app.componentListener(s)
 	}
+}
+
+// statRecorder collects a Stat while a watchdog may read it.
+type statRecorder struct {
+	mu         sync.Mutex
+	stat       Stat
+	inProgress string
+}
+
+func (r *statRecorder) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stat = Stat{SpentMsPerComp: make(map[string]int64)}
+	r.inProgress = ""
+}
+
+func (r *statRecorder) begin(component string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.inProgress = component
+}
+
+func (r *statRecorder) spent(component string, ms int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stat.SpentMsTotal += ms
+	r.stat.SpentMsPerComp[component] = ms
+}
+
+// snapshot returns a copy of the stat and the component in progress.
+func (r *statRecorder) snapshot() (stat Stat, inProgress string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Stat{
+		SpentMsPerComp: maps.Clone(r.stat.SpentMsPerComp),
+		SpentMsTotal:   r.stat.SpentMsTotal,
+	}, r.inProgress
 }
