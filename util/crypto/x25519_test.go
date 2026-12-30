@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/rand"
 	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -70,5 +71,131 @@ func TestGenerateSharedKey(t *testing.T) {
 		require.NoError(t, err)
 		_, err = sharedSkC.Decrypt(encryptedA)
 		require.Error(t, err)
+	})
+}
+
+func TestEncryptDecryptX25519_EmptyMessage(t *testing.T) {
+	priv, pub, err := GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		msg  []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			encrypted, err := pub.Encrypt(tc.msg)
+			require.NoError(t, err)
+			assert.Len(t, encrypted, X25519Overhead)
+
+			decrypted, err := priv.Decrypt(encrypted)
+			require.NoError(t, err)
+			assert.Empty(t, decrypted)
+		})
+	}
+}
+
+func TestDecryptX25519_ShortAndInvalidInputs(t *testing.T) {
+	priv, pub, err := GenerateEd25519Key(rand.Reader)
+	require.NoError(t, err)
+
+	rawPriv, err := priv.Raw()
+	require.NoError(t, err)
+	rawPub, err := pub.Raw()
+	require.NoError(t, err)
+	privCurve := (*[32]byte)(Ed25519PrivateKeyToCurve25519(rawPriv))
+	pubCurveBytes, err := Ed25519PublicKeyToCurve25519(rawPub)
+	require.NoError(t, err)
+	pubCurve := (*[32]byte)(pubCurveBytes)
+
+	valid, err := pub.Encrypt([]byte("payload"))
+	require.NoError(t, err)
+
+	t.Run("nil ciphertext", func(t *testing.T) {
+		_, err := DecryptX25519(privCurve, pubCurve, nil)
+		require.ErrorIs(t, err, ErrX25519DecryptionFailed)
+
+		_, err = priv.Decrypt(nil)
+		require.ErrorIs(t, err, ErrX25519DecryptionFailed)
+	})
+
+	t.Run("lengths below overhead", func(t *testing.T) {
+		for n := range X25519Overhead {
+			in := make([]byte, n)
+			_, err := DecryptX25519(privCurve, pubCurve, in)
+			require.ErrorIs(t, err, ErrX25519DecryptionFailed, "length %d", n)
+
+			_, err = priv.Decrypt(in)
+			require.ErrorIs(t, err, ErrX25519DecryptionFailed, "length %d", n)
+		}
+	})
+
+	t.Run("zero ciphertext at overhead length", func(t *testing.T) {
+		in := make([]byte, X25519Overhead)
+		_, err := DecryptX25519(privCurve, pubCurve, in)
+		require.ErrorIs(t, err, ErrX25519DecryptionFailed)
+
+		_, err = priv.Decrypt(in)
+		require.ErrorIs(t, err, ErrX25519DecryptionFailed)
+	})
+
+	t.Run("truncated valid ciphertext", func(t *testing.T) {
+		for n := range len(valid) {
+			_, err := DecryptX25519(privCurve, pubCurve, valid[:n])
+			require.ErrorIs(t, err, ErrX25519DecryptionFailed, "prefix %d", n)
+
+			_, err = priv.Decrypt(valid[:n])
+			require.ErrorIs(t, err, ErrX25519DecryptionFailed, "prefix %d", n)
+		}
+	})
+
+	t.Run("nil keys", func(t *testing.T) {
+		_, err := DecryptX25519(nil, pubCurve, valid)
+		require.ErrorIs(t, err, ErrX25519DecryptionFailed)
+
+		_, err = DecryptX25519(privCurve, nil, valid)
+		require.ErrorIs(t, err, ErrX25519DecryptionFailed)
+	})
+
+	t.Run("malformed ed25519 private key", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{
+			{"nil", nil},
+			{"short", []byte{1, 2, 3}},
+			{"63 bytes", make([]byte, 63)},
+			{"65 bytes", make([]byte, 65)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				badPriv := NewEd25519PrivKey(tc.raw)
+				_, err1 := badPriv.Decrypt(valid)
+				require.ErrorContains(t, err1, "expected ed25519 private key size")
+				_, err2 := badPriv.Decrypt(valid)
+				assert.Equal(t, err1, err2)
+			})
+		}
+	})
+
+	t.Run("concurrent decrypt", func(t *testing.T) {
+		freshPriv := NewEd25519PrivKey(rawPriv)
+		freshBadPriv := NewEd25519PrivKey([]byte{1, 2, 3})
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dec, err := freshPriv.Decrypt(valid)
+				assert.NoError(t, err)
+				assert.Equal(t, []byte("payload"), dec)
+				_, err = freshPriv.Decrypt([]byte("short"))
+				assert.ErrorIs(t, err, ErrX25519DecryptionFailed)
+				_, err = freshBadPriv.Decrypt(valid)
+				assert.ErrorContains(t, err, "expected ed25519 private key size")
+			}()
+		}
+		wg.Wait()
 	})
 }

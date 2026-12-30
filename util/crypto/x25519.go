@@ -18,6 +18,12 @@ import (
 	"golang.org/x/crypto/nacl/box"
 )
 
+const (
+	x25519EphemeralKeySize = 32
+	// X25519Overhead is the byte overhead of EncryptX25519 (32-byte ephemeral public key + box.Overhead).
+	X25519Overhead = x25519EphemeralKeySize + box.Overhead
+)
+
 var ErrX25519DecryptionFailed = errors.New("failed decryption with x25519 key")
 
 // Ed25519PublicKeyToCurve25519 converts an Ed25519 public key to a Curve25519 public key
@@ -79,15 +85,18 @@ func EncryptX25519(pubKey *[32]byte, msg []byte) []byte {
 
 // DecryptX25519 takes a x25519 private and public key and decrypts the message
 func DecryptX25519(privKey, pubKey *[32]byte, encrypted []byte) ([]byte, error) {
-	var epk [32]byte
+	if privKey == nil || pubKey == nil || len(encrypted) < X25519Overhead {
+		return nil, ErrX25519DecryptionFailed
+	}
+	var epk [x25519EphemeralKeySize]byte
 	var nonce [24]byte
-	copy(epk[:], encrypted[:32])
+	copy(epk[:], encrypted[:x25519EphemeralKeySize])
 
 	nonceWriter, _ := blake2b.New(24, nil)
 	nonceSlice := nonceWriter.Sum(append(epk[:], pubKey[:]...))
 	copy(nonce[:], nonceSlice)
 
-	decrypted, ok := box.Open(nil, encrypted[32:], &nonce, &epk, privKey)
+	decrypted, ok := box.Open(nil, encrypted[x25519EphemeralKeySize:], &nonce, &epk, privKey)
 	if !ok {
 		return nil, ErrX25519DecryptionFailed
 	}
