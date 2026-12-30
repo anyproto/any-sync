@@ -2,7 +2,7 @@ package syncqueues
 
 import (
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -85,10 +85,10 @@ func TestLimit_CounterMatchesTotal(t *testing.T) {
 	const operations = 5000
 	steps := []int{3, 6, 6, 9}
 	l := NewLimit([]int{5, 4, 3, 2, 1}, []int{3, 6, 6, 9}, nil, 0)
-	rnd := rand.New(rand.NewSource(1))
+	rnd := rand.New(rand.NewPCG(1, 1))
 	for range operations {
-		id := fmt.Sprint(rnd.Intn(8))
-		if rnd.Intn(2) == 0 {
+		id := fmt.Sprint(rnd.IntN(8))
+		if rnd.IntN(2) == 0 {
 			l.Take(id)
 		} else {
 			l.Release(id)

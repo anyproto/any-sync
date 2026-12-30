@@ -292,8 +292,13 @@ func TestSyncAclHandler_CounterRequestDuringAddRawRecords(t *testing.T) {
 	require.NoError(t, err)
 
 	var wg sync.WaitGroup
+	defer wg.Wait()
+	started := make(chan struct{})
 	wg.Go(func() {
-		for range records {
+		for i := range records {
+			if i == 1 {
+				close(started)
+			}
 			aclList.Lock()
 			invite, err := aclList.RecordBuilder().BuildInvite()
 			if assert.NoError(t, err) {
@@ -303,11 +308,11 @@ func TestSyncAclHandler_CounterRequestDuringAddRawRecords(t *testing.T) {
 			aclList.Unlock()
 		}
 	})
+	<-started
 	for range requests {
 		request := objectmessages.NewByteRequest("peerId", "spaceId", aclList.Id(), marshaled)
 		req, err := handler.HandleStreamRequest(ctx, request, testQueueUpdater{}, func(proto.Message) error { return nil })
-		assert.ErrorIs(t, err, ErrUnknownHead)
-		assert.NotNil(t, req)
+		require.ErrorIs(t, err, ErrUnknownHead)
+		require.NotNil(t, req)
 	}
-	wg.Wait()
 }

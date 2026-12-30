@@ -1,10 +1,10 @@
 package syncqueues
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sync"
-
-	"golang.org/x/exp/slices"
 )
 
 type Limit struct {
@@ -23,15 +23,7 @@ func NewLimit(peerStep, totalStep []int, excludeIds []string, excludedLimit int)
 	if len(peerStep) == 0 || len(totalStep) == 0 || len(peerStep) != len(totalStep)+1 {
 		panic("incorrect limit configuration")
 	}
-	slices.SortFunc(peerStep, func(a, b int) int {
-		if a < b {
-			return 1
-		} else if a > b {
-			return -1
-		} else {
-			return 0
-		}
-	})
+	slices.SortFunc(peerStep, func(a, b int) int { return cmp.Compare(b, a) })
 	slices.Sort(totalStep)
 	// so here we would have something like
 	// peerStep = [3, 2, 1]
@@ -94,12 +86,7 @@ func (l *Limit) updateStep() {
 }
 
 func (l *Limit) isExcluded(id string) bool {
-	for _, excludeId := range l.excludeIds {
-		if id == excludeId {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(l.excludeIds, id)
 }
 
 func (l *Limit) Stats(id string) string {
