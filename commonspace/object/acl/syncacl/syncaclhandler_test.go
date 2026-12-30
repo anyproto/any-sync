@@ -152,7 +152,13 @@ func TestSyncAclHandler_HandleStreamRequest(t *testing.T) {
 		returnReq := &objectmessages.Request{Bytes: []byte("bytes")}
 		request := objectmessages.NewByteRequest("peerId", "spaceId", "objectId", marshaled)
 		fx.aclMock.EXPECT().HasHead("h1").Return(false)
-		fx.syncClientMock.EXPECT().CreateFullSyncRequest("peerId", fx.aclMock).Return(returnReq)
+		fx.syncClientMock.EXPECT().CreateFullSyncRequest("peerId", fx.aclMock).DoAndReturn(func(string, list.AclList) *objectmessages.Request {
+			if fx.aclMock.TryLock() {
+				fx.aclMock.Unlock()
+				assert.Fail(t, "the counter-request is built without the acl lock")
+			}
+			return returnReq
+		})
 		req, err := fx.syncHandler.HandleStreamRequest(ctx, request, testQueueUpdater{}, func(resp proto.Message) error {
 			return nil
 		})
