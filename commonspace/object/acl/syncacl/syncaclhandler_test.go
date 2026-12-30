@@ -5,10 +5,13 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/anyproto/any-sync/commonspace/object/accountdata"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
+	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/mock_list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl/mock_syncacl"
 	"github.com/anyproto/any-sync/commonspace/object/acl/syncacl/response"
@@ -270,4 +273,41 @@ func newSyncHandlerFixture(t *testing.T) *syncHandlerFixture {
 
 func (fx *syncHandlerFixture) stop() {
 	fx.ctrl.Finish()
+}
+
+// A counter-request reads the head of the list, so it must not run next to
+// AddRawRecords, which appends to it.
+func TestSyncAclHandler_CounterRequestDuringAddRawRecords(t *testing.T) {
+	const (
+		requests = 200
+		records  = 50
+	)
+	keys, err := accountdata.NewRandom()
+	require.NoError(t, err)
+	aclList, err := list.NewInMemoryDerivedAcl("spaceId", keys)
+	require.NoError(t, err)
+	handler := newSyncAclHandler("spaceId", aclList, NewSyncClient("spaceId", nil))
+
+	marshaled, err := consensusproto.WrapFullRequest(&consensusproto.LogFullSyncRequest{Head: "unknown"}, aclList.Root()).MarshalVT()
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range records {
+			aclList.Lock()
+			invite, err := aclList.RecordBuilder().BuildInvite()
+			if assert.NoError(t, err) {
+				err = aclList.AddRawRecords([]*consensusproto.RawRecordWithId{listtest.WrapAclRecord(invite.InviteRec)})
+				assert.NoError(t, err)
+			}
+			aclList.Unlock()
+		}
+	})
+	for range requests {
+		request := objectmessages.NewByteRequest("peerId", "spaceId", aclList.Id(), marshaled)
+		req, err := handler.HandleStreamRequest(ctx, request, testQueueUpdater{}, func(proto.Message) error { return nil })
+		assert.ErrorIs(t, err, ErrUnknownHead)
+		assert.NotNil(t, req)
+	}
+	wg.Wait()
 }
