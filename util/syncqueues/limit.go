@@ -62,9 +62,7 @@ func (l *Limit) Take(id string) bool {
 	}
 	l.tokens[id]++
 	l.total++
-	if l.total >= l.totalStep[l.counter] && l.counter < len(l.totalStep)-1 {
-		l.counter++
-	}
+	l.updateStep()
 	return true
 }
 
@@ -81,13 +79,17 @@ func (l *Limit) Release(id string) {
 		return
 	}
 	l.total--
-	if l.total < l.totalStep[l.counter] {
-		if l.counter == len(l.totalStep)-1 {
-			l.counter--
-		}
-		if l.counter > 0 {
-			l.counter--
-		}
+	l.updateStep()
+}
+
+// updateStep sets counter to the number of total steps that total has reached.
+// The last element of totalStep repeats the one before it and is not a step.
+func (l *Limit) updateStep() {
+	for l.counter < len(l.totalStep)-1 && l.total >= l.totalStep[l.counter] {
+		l.counter++
+	}
+	for l.counter > 0 && l.total < l.totalStep[l.counter-1] {
+		l.counter--
 	}
 }
 
