@@ -523,3 +523,43 @@ func TestStatsAreReadableDuringStartAndClose(t *testing.T) {
 		require.Fail(t, "reading the stats deadlocked")
 	}
 }
+
+// slowFinalLog is slow to write the entry Close logs after the last component.
+type slowFinalLog struct {
+	zapcore.Core
+	delay time.Duration
+	wrote *atomic.Bool
+}
+
+func (c slowFinalLog) Enabled(zapcore.Level) bool { return true }
+
+func (c slowFinalLog) With([]zapcore.Field) zapcore.Core { return c }
+
+func (c slowFinalLog) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return ce.AddCore(e, c)
+}
+
+func (c slowFinalLog) Write(e zapcore.Entry, _ []zapcore.Field) error {
+	if e.Message == "all components have been closed" {
+		time.Sleep(c.delay)
+		c.wrote.Store(true)
+	}
+	return nil
+}
+
+// The deadline covers the components only: a panic during the final logging
+// would kill the test binary.
+func TestDeadlineEndsWithTheLastComponent(t *testing.T) {
+	const deadline = 500 * time.Millisecond
+	setWatchdogs(t, time.Minute, time.Minute, deadline)
+	a := new(App)
+	a.Register(&slowRunnable{name: "c"})
+	require.NoError(t, a.Start(context.Background()))
+
+	core := slowFinalLog{Core: zapcore.NewNopCore(), delay: 2 * deadline, wrote: new(atomic.Bool)}
+	origLog := log
+	log = logger.CtxLogger{Logger: zap.New(core)}
+	t.Cleanup(func() { log = origLog })
+	require.NoError(t, a.Close(context.Background()))
+	assert.True(t, core.wrote.Load())
+}

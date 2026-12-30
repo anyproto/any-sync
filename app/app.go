@@ -363,17 +363,19 @@ func (app *App) Close(ctx context.Context) error {
 	app.stopStat.reset()
 	// The watchdogs stop even when a component's Close panics: a caller that
 	// recovers must not be killed by the deadline later.
-	defer time.AfterFunc(StopWarningAfter, func() {
+	warning := time.AfterFunc(StopWarningAfter, func() {
 		stat, inProgress := app.stopStat.snapshot()
 		statLogger(stat, log).
 			With(zap.String("in_progress", inProgress)).
 			Warn("components close in progress")
-	}).Stop()
-	defer time.AfterFunc(StopDeadline, func() {
+	})
+	defer warning.Stop()
+	deadline := time.AfterFunc(StopDeadline, func() {
 		_, _ = os.Stderr.Write([]byte("app.Close timeout\n"))
 		_, _ = os.Stderr.Write(stackAllGoroutines())
 		panic("app.Close timeout")
-	}).Stop()
+	})
+	defer deadline.Stop()
 
 	var errs []string
 	for i := app.initialized - 1; i >= app.closedUpTo; i-- {
@@ -386,6 +388,9 @@ func (app *App) Close(ctx context.Context) error {
 			app.stopStat.spent(serviceClose.Name(), time.Since(start).Milliseconds())
 		}
 	}
+	// the deadline is for the components, not for the logging below
+	warning.Stop()
+	deadline.Stop()
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
 	}
