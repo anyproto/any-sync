@@ -2,9 +2,9 @@ package list
 
 import (
 	"errors"
+	"slices"
 
 	"go.uber.org/zap"
-	"golang.org/x/exp/slices"
 
 	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
@@ -36,14 +36,20 @@ var (
 	ErrIncorrectRoot             = errors.New("incorrect root")
 	ErrIncorrectRecordSequence   = errors.New("incorrect prev id of a record")
 	ErrMetadataTooLarge          = errors.New("metadata size too large")
-	ErrOwnerNotFound             = errors.New("owner not found")
-	ErrAddRecordOneToOne         = errors.New("adding a record to one-to-one space is forbidden")
-	ErrEmptyAclRecordData        = errors.New("acl record has neither model nor data")
-	ErrNoAclContent              = errors.New("acl record has no content")
-	ErrReadKeyChangeNotAlone     = errors.New("a batch read key change can only accompany invite revokes and declines")
+	// ErrMetadataTooShort is returned when an encrypted metadata payload is shorter than MinMetadataLen.
+	ErrMetadataTooShort      = errors.New("metadata size too short")
+	ErrOwnerNotFound         = errors.New("owner not found")
+	ErrAddRecordOneToOne     = errors.New("adding a record to one-to-one space is forbidden")
+	ErrEmptyAclRecordData    = errors.New("acl record has neither model nor data")
+	ErrNoAclContent          = errors.New("acl record has no content")
+	ErrReadKeyChangeNotAlone = errors.New("a batch read key change can only accompany invite revokes and declines")
 )
 
-const MaxMetadataLen = 1024
+const (
+	// MinMetadataLen is the minimum byte length of an X25519-encrypted metadata payload.
+	MinMetadataLen = crypto.X25519Overhead
+	MaxMetadataLen = 1024
+)
 
 type UserPermissionPair struct {
 	Identity   crypto.PubKey

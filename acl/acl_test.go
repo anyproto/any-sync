@@ -12,6 +12,7 @@ import (
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/commonspace/object/accountdata"
+	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list"
 	"github.com/anyproto/any-sync/commonspace/object/acl/list/listtest"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
@@ -143,6 +144,115 @@ func TestAclService_AddRecord(t *testing.T) {
 		gotOwner, err := fx.OwnerPubKey(ctx, spaceId)
 		require.NoError(t, err)
 		assert.Equal(t, bobPub.Account(), gotOwner.Account())
+	})
+	t.Run("short request join metadata refused before consensus", func(t *testing.T) {
+		fx := newFixture(t)
+		defer fx.finish(t)
+
+		aliceKeys, err := accountdata.NewRandom()
+		require.NoError(t, err)
+		joinerKeys, err := accountdata.NewRandom()
+		require.NoError(t, err)
+
+		aliceAcl, err := list.NewInMemoryDerivedAcl(spaceId, aliceKeys)
+		require.NoError(t, err)
+		inv, err := aliceAcl.RecordBuilder().BuildInvite()
+		require.NoError(t, err)
+		acceptedInv := fx.accept(t, inv.InviteRec)
+		require.NoError(t, aliceAcl.AddRawRecord(acceptedInv))
+
+		joinerStorage, err := list.NewInMemoryStorage(spaceId, []*consensusproto.RawRecordWithId{aliceAcl.Root(), acceptedInv})
+		require.NoError(t, err)
+		joinerAcl, err := list.BuildAclListWithIdentity(joinerKeys, joinerStorage, recordverifier.New(fx.netKey.GetPublic()))
+		require.NoError(t, err)
+		joinRec, err := joinerAcl.RecordBuilder().BuildRequestJoin(list.RequestJoinPayload{
+			InviteKey: inv.InviteKey,
+			Metadata:  []byte("metadata"),
+		})
+		require.NoError(t, err)
+
+		rec := &consensusproto.Record{}
+		require.NoError(t, rec.UnmarshalVT(joinRec.Payload))
+		aclData := &aclrecordproto.AclData{}
+		require.NoError(t, aclData.UnmarshalVT(rec.Data))
+		aclData.AclContent[0].GetRequestJoin().Metadata = []byte("short")
+		rec.Data, err = aclData.MarshalVT()
+		require.NoError(t, err)
+		payload, err := rec.MarshalVT()
+		require.NoError(t, err)
+		sig, err := joinerKeys.SignKey.Sign(payload)
+		require.NoError(t, err)
+		badJoin := &consensusproto.RawRecord{Payload: payload, Signature: sig}
+
+		fx.watch(spaceId, aliceAcl.Root(), acceptedInv)
+		res, err := fx.AddRecord(ctx, spaceId, badJoin, Limits{ReadMembers: 10, WriteMembers: 10})
+		assert.Nil(t, res)
+		require.ErrorIs(t, err, list.ErrMetadataTooShort)
+	})
+	t.Run("accepted log with short request join metadata loads across verifier modes", func(t *testing.T) {
+		for _, hasNetworkId := range []bool{true, false} {
+			name := "without network id"
+			if hasNetworkId {
+				name = "with network id"
+			}
+			t.Run(name, func(t *testing.T) {
+				fx := newFixtureOfNetwork(t, hasNetworkId)
+				defer fx.finish(t)
+
+				aliceKeys, err := accountdata.NewRandom()
+				require.NoError(t, err)
+				joinerKeys, err := accountdata.NewRandom()
+				require.NoError(t, err)
+
+				aliceAcl, err := list.NewInMemoryDerivedAcl(spaceId, aliceKeys)
+				require.NoError(t, err)
+				inv, err := aliceAcl.RecordBuilder().BuildInvite()
+				require.NoError(t, err)
+				acceptedInv := fx.accept(t, inv.InviteRec)
+				require.NoError(t, aliceAcl.AddRawRecord(acceptedInv))
+
+				joinerStorage, err := list.NewInMemoryStorage(spaceId, []*consensusproto.RawRecordWithId{aliceAcl.Root(), acceptedInv})
+				require.NoError(t, err)
+				joinerAcl, err := list.BuildAclListWithIdentity(joinerKeys, joinerStorage, recordverifier.New(fx.netKey.GetPublic()))
+				require.NoError(t, err)
+				joinRec, err := joinerAcl.RecordBuilder().BuildRequestJoin(list.RequestJoinPayload{
+					InviteKey: inv.InviteKey,
+					Metadata:  []byte("metadata"),
+				})
+				require.NoError(t, err)
+
+				rec := &consensusproto.Record{}
+				require.NoError(t, rec.UnmarshalVT(joinRec.Payload))
+				aclData := &aclrecordproto.AclData{}
+				require.NoError(t, aclData.UnmarshalVT(rec.Data))
+				aclData.AclContent[0].GetRequestJoin().Metadata = []byte("short")
+				rec.Data, err = aclData.MarshalVT()
+				require.NoError(t, err)
+				payload, err := rec.MarshalVT()
+				require.NoError(t, err)
+				sig, err := joinerKeys.SignKey.Sign(payload)
+				require.NoError(t, err)
+				acceptedBadJoin := fx.accept(t, &consensusproto.RawRecord{Payload: payload, Signature: sig})
+
+				var watcher consensusclient.Watcher
+				fx.consCl.EXPECT().Watch(spaceId, gomock.Any()).DoAndReturn(func(_ string, w consensusclient.Watcher) error {
+					watcher = w
+					go w.AddConsensusRecords([]*consensusproto.RawRecordWithId{acceptedInv, aliceAcl.Root()})
+					return nil
+				})
+				fx.consCl.EXPECT().UnWatch(spaceId)
+
+				has, err := fx.HasRecord(ctx, spaceId, acceptedInv.Id)
+				require.NoError(t, err)
+				assert.True(t, has)
+
+				// Live consensus ingest after initial load exercises the post-build verifier path too.
+				watcher.AddConsensusRecords([]*consensusproto.RawRecordWithId{acceptedBadJoin})
+				has, err = fx.HasRecord(ctx, spaceId, acceptedBadJoin.Id)
+				require.NoError(t, err)
+				assert.True(t, has)
+			})
+		}
 	})
 }
 

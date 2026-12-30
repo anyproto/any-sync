@@ -1,7 +1,7 @@
 package list
 
 import (
-	"golang.org/x/exp/slices"
+	"slices"
 
 	"github.com/anyproto/any-sync/commonspace/object/acl/aclrecordproto"
 	"github.com/anyproto/any-sync/commonspace/object/acl/recordverifier"
@@ -180,6 +180,12 @@ func (c *contentValidator) ValidateAccountsAdd(ch *aclrecordproto.AclAccountsAdd
 			// only the owner can add an account at Admin level (FR1)
 			return ErrInsufficientPermissions
 		}
+		if err = c.validateMetadata(ch.Metadata); err != nil {
+			return err
+		}
+		if err = c.validateEncryptedReadKey(ch.EncryptedReadKey); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -222,13 +228,13 @@ func (c *contentValidator) ValidateInviteJoin(ch *aclrecordproto.AclAccountInvit
 	if !ok {
 		return ErrInvalidSignature
 	}
-	if len(ch.Metadata) > MaxMetadataLen {
-		return ErrMetadataTooLarge
+	if err = c.validateMetadata(ch.Metadata); err != nil {
+		return err
 	}
 	if ch.EncryptedReadKey == nil {
 		return ErrIncorrectReadKey
 	}
-	return nil
+	return c.validateEncryptedReadKey(ch.EncryptedReadKey)
 }
 
 func (c *contentValidator) ValidateAclRecordContents(ch *AclRecord) (err error) {
@@ -384,6 +390,9 @@ func (c *contentValidator) ValidateInvite(ch *aclrecordproto.AclAccountInvite, a
 		if ch.EncryptedReadKey == nil {
 			return ErrIncorrectReadKey
 		}
+		if err = c.validateEncryptedReadKey(ch.EncryptedReadKey); err != nil {
+			return err
+		}
 	}
 	_, err = c.keyStore.PubKeyFromProto(ch.InviteKey)
 	return
@@ -467,10 +476,7 @@ func (c *contentValidator) ValidateRequestJoin(ch *aclrecordproto.AclAccountRequ
 	if !ok {
 		return ErrInvalidSignature
 	}
-	if len(ch.Metadata) > MaxMetadataLen {
-		return ErrMetadataTooLarge
-	}
-	return
+	return c.validateMetadata(ch.Metadata)
 }
 
 func (c *contentValidator) ValidateRequestAccept(ch *aclrecordproto.AclAccountRequestAccept, authorIdentity crypto.PubKey) (err error) {
@@ -499,7 +505,7 @@ func (c *contentValidator) ValidateRequestAccept(ch *aclrecordproto.AclAccountRe
 		// only the owner can approve a join request at Admin level (FR1)
 		return ErrInsufficientPermissions
 	}
-	return
+	return c.validateEncryptedReadKey(ch.EncryptedReadKey)
 }
 
 func (c *contentValidator) ValidateRequestDecline(ch *aclrecordproto.AclAccountRequestDecline, authorIdentity crypto.PubKey) (err error) {
@@ -702,5 +708,35 @@ func (c *contentValidator) validateReadKeyChange(ch *aclrecordproto.AclReadKeyCh
 	if !slices.Equal(activeUsers, updatedUsers) || !slices.Equal(activeInvites, updatedInvites) {
 		return ErrIncorrectNumberOfAccounts
 	}
-	return
+	for _, encKeys := range ch.AccountKeys {
+		if err = c.validateEncryptedReadKey(encKeys.EncryptedReadKey); err != nil {
+			return err
+		}
+	}
+	for _, invKeys := range ch.InviteKeys {
+		if err = c.validateEncryptedReadKey(invKeys.EncryptedReadKey); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *contentValidator) validateMetadata(metadata []byte) error {
+	if c.acceptedLog {
+		return nil
+	}
+	if len(metadata) < MinMetadataLen {
+		return ErrMetadataTooShort
+	}
+	if len(metadata) > MaxMetadataLen {
+		return ErrMetadataTooLarge
+	}
+	return nil
+}
+
+func (c *contentValidator) validateEncryptedReadKey(encrypted []byte) error {
+	if !c.acceptedLog && len(encrypted) < crypto.X25519Overhead {
+		return ErrIncorrectReadKey
+	}
+	return nil
 }

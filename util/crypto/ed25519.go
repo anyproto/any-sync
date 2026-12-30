@@ -140,6 +140,10 @@ func (k *Ed25519PrivKey) Marshall() ([]byte, error) {
 // Decrypt decrypts the message
 func (k *Ed25519PrivKey) Decrypt(msg []byte) ([]byte, error) {
 	k.once.Do(func() {
+		if len(k.privKey) != ed25519.PrivateKeySize {
+			k.err = fmt.Errorf("expected ed25519 private key size %d, got %d", ed25519.PrivateKeySize, len(k.privKey))
+			return
+		}
 		pubKey := k.pubKeyBytes()
 		privCurve := Ed25519PrivateKeyToCurve25519(k.privKey)
 		pubCurve, err := Ed25519PublicKeyToCurve25519(pubKey)
