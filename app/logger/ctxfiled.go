@@ -2,6 +2,8 @@ package logger
 
 import (
 	"context"
+	"slices"
+
 	"go.uber.org/zap"
 )
 
@@ -15,17 +17,16 @@ func WithCtx(ctx context.Context, l *zap.Logger) *zap.Logger {
 	return l.With(CtxGetFields(ctx)...)
 }
 
+// CtxWithFields returns a ctx that carries the fields of ctx followed by the given ones.
 func CtxWithFields(ctx context.Context, fields ...zap.Field) context.Context {
-	existingFields := CtxGetFields(ctx)
-	if existingFields != nil {
-		existingFields = append(existingFields, fields...)
-	}
-	return context.WithValue(ctx, ctxKeyFields, fields)
+	return context.WithValue(ctx, ctxKeyFields, slices.Concat(CtxGetFields(ctx), fields))
 }
 
+// CtxGetFields returns the fields ctx carries. The slice is shared by every user
+// of ctx, so it has no spare capacity: an append to it allocates.
 func CtxGetFields(ctx context.Context) (fields []zap.Field) {
 	if v := ctx.Value(ctxKeyFields); v != nil {
-		return v.([]zap.Field)
+		return slices.Clip(v.([]zap.Field))
 	}
 	return
 }
