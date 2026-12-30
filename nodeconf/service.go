@@ -159,6 +159,10 @@ func (s *service) Init(a *app.App) (err error) {
 		return
 	}, log)
 	s.networkProtoVersionChecker = app.MustComponent[NetworkProtoVersionChecker](a)
+	if s.last != nil {
+		// the merged configuration is already applied
+		return nil
+	}
 	return s.setLastConfiguration(lastStored)
 }
 
