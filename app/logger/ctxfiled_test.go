@@ -35,8 +35,14 @@ func TestCtxWithFields(t *testing.T) {
 		assert.Equal(t, []zap.Field{zap.String("a", "1")}, CtxGetFields(ctx))
 	})
 	t.Run("no fields", func(t *testing.T) {
-		assert.Empty(t, CtxGetFields(context.Background()))
-		assert.Empty(t, CtxGetFields(CtxWithFields(context.Background())))
+		assert.Nil(t, CtxGetFields(context.Background()))
+		assert.Nil(t, CtxGetFields(CtxWithFields(context.Background())))
+	})
+	t.Run("CtxWithoutFields drops the inherited fields", func(t *testing.T) {
+		parent := CtxWithFields(context.Background(), zap.String("a", "1"))
+
+		assert.Empty(t, CtxGetFields(CtxWithoutFields(parent)))
+		assert.Len(t, CtxGetFields(parent), 1)
 	})
 }
 
