@@ -410,3 +410,68 @@ func TestConcurrentStartRunsOnce(t *testing.T) {
 		}
 	}
 }
+
+// setWatchdogs overrides the watchdog delays until the end of the test.
+func setWatchdogs(t *testing.T, startWarning, stopWarning, stopDeadline time.Duration) {
+	t.Helper()
+	origStart, origStop, origDeadline := StartWarningAfter, StopWarningAfter, StopDeadline
+	StartWarningAfter, StopWarningAfter, StopDeadline = startWarning, stopWarning, stopDeadline
+	t.Cleanup(func() {
+		StartWarningAfter, StopWarningAfter, StopDeadline = origStart, origStop, origDeadline
+	})
+}
+
+// slowRunnable spends a moment in Run and Close.
+type slowRunnable struct {
+	name string
+}
+
+func (s *slowRunnable) Init(*App) error { return nil }
+
+func (s *slowRunnable) Name() string { return s.name }
+
+func (s *slowRunnable) Run(context.Context) error {
+	time.Sleep(100 * time.Microsecond)
+	return nil
+}
+
+func (s *slowRunnable) Close(context.Context) error {
+	time.Sleep(100 * time.Microsecond)
+	return nil
+}
+
+// The watchdogs fire while the components are still starting and closing; the
+// race detector checks that they read a copy of the stats.
+func TestWatchdogsReadStatsDuringStartAndClose(t *testing.T) {
+	const components = 200
+	setWatchdogs(t, 5*time.Millisecond, 5*time.Millisecond, time.Minute)
+
+	a := new(App)
+	for i := range components {
+		a.Register(&slowRunnable{name: fmt.Sprintf("c%d", i)})
+	}
+	require.NoError(t, a.Start(context.Background()))
+	assert.Len(t, a.StartStat().SpentMsPerComp, components)
+	require.NoError(t, a.Close(context.Background()))
+	assert.Len(t, a.StopStat().SpentMsPerComp, components)
+}
+
+type panicOnClose struct {
+	slowRunnable
+}
+
+func (p *panicOnClose) Close(context.Context) error {
+	panic("close boom")
+}
+
+// An armed deadline would panic in its own goroutine and kill the test binary.
+func TestClosePanicStopsDeadline(t *testing.T) {
+	const deadline = 50 * time.Millisecond
+	setWatchdogs(t, time.Minute, time.Minute, deadline)
+
+	a := new(App)
+	a.Register(&panicOnClose{slowRunnable{name: "c"}})
+	require.NoError(t, a.Start(context.Background()))
+	require.PanicsWithValue(t, "close boom", func() { _ = a.Close(context.Background()) })
+	time.Sleep(3 * deadline)
+}
