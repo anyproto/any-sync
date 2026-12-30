@@ -18,7 +18,7 @@ func WithCtx(ctx context.Context, l *zap.Logger) *zap.Logger {
 }
 
 // CtxWithFields returns a ctx that carries the fields of ctx and the given ones.
-// A given field replaces the inherited one with the same key.
+// A given field replaces the inherited one with the same non-empty key.
 func CtxWithFields(ctx context.Context, fields ...zap.Field) context.Context {
 	if len(fields) == 0 {
 		return ctx
@@ -26,7 +26,7 @@ func CtxWithFields(ctx context.Context, fields ...zap.Field) context.Context {
 	inherited := CtxGetFields(ctx)
 	merged := make([]zap.Field, 0, len(inherited)+len(fields))
 	for _, f := range inherited {
-		if !slices.ContainsFunc(fields, func(n zap.Field) bool { return n.Key == f.Key }) {
+		if f.Key == "" || !slices.ContainsFunc(fields, func(n zap.Field) bool { return n.Key == f.Key }) {
 			merged = append(merged, f)
 		}
 	}

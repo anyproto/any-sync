@@ -27,6 +27,12 @@ func TestCtxWithFields(t *testing.T) {
 		assert.Equal(t, []zap.Field{zap.String("rootOp", "op"), zap.String("peerId", "b")}, CtxGetFields(child))
 		assert.Equal(t, []zap.Field{zap.String("rootOp", "op"), zap.String("peerId", "a")}, CtxGetFields(parent))
 	})
+	t.Run("fields without a key are all kept", func(t *testing.T) {
+		first, second := zap.Inline(zapcore.ObjectMarshalerFunc(nil)), zap.Inline(zapcore.ObjectMarshalerFunc(nil))
+		ctx := CtxWithFields(CtxWithFields(context.Background(), first), second)
+
+		assert.Len(t, CtxGetFields(ctx), 2)
+	})
 	t.Run("the ctx does not keep the caller's slice", func(t *testing.T) {
 		fields := []zap.Field{zap.String("a", "1")}
 		ctx := CtxWithFields(context.Background(), fields...)
