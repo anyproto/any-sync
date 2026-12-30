@@ -39,7 +39,7 @@ const (
 )
 
 func New() Service {
-	return new(service)
+	return &service{convert: сonfigurationToNodeConf}
 }
 
 type Service interface {
@@ -69,6 +69,8 @@ type service struct {
 	mu        sync.RWMutex
 	sync      periodicsync.PeriodicSync
 	observers []ChangeObserver
+	// convert builds the nodeConf of a configuration and fails on an invalid one.
+	convert func(c Configuration) (*nodeConf, error)
 
 	compatibilityStatus        NetworkCompatibilityStatus
 	networkProtoVersionChecker NetworkProtoVersionChecker
@@ -157,6 +159,10 @@ func (s *service) Init(a *app.App) (err error) {
 		return
 	}, log)
 	s.networkProtoVersionChecker = app.MustComponent[NetworkProtoVersionChecker](a)
+	if s.last != nil {
+		// the merged configuration is already applied
+		return nil
+	}
 	return s.setLastConfiguration(lastStored)
 }
 
@@ -210,15 +216,17 @@ func (s *service) updateCompatibilityStatus(ctx context.Context) error {
 	return nil
 }
 
+// saveAndSetLastConfiguration saves only a configuration that can be applied:
+// Init fails on an invalid stored one.
 func (s *service) saveAndSetLastConfiguration(ctx context.Context, last Configuration) error {
-	if err := s.store.SaveLast(ctx, last); err != nil {
+	nc, err := s.newNodeConf(last)
+	if err != nil {
 		return err
 	}
-
-	if err := s.setLastConfiguration(last); err != nil {
+	if err = s.store.SaveLast(ctx, last); err != nil {
 		return err
 	}
-
+	s.setLastNodeConf(nc)
 	return nil
 }
 
@@ -245,19 +253,31 @@ func (s *service) setCompatibilityStatusByErr(err error) {
 	s.setCompatibilityStatus(status)
 }
 
-func (s *service) setLastConfiguration(c Configuration) (err error) {
-	s.mu.Lock()
-	if s.last != nil && s.last.Id() == c.Id {
-		s.mu.Unlock()
-		return
-	}
-
-	nc, err := сonfigurationToNodeConf(c)
+func (s *service) setLastConfiguration(c Configuration) error {
+	nc, err := s.newNodeConf(c)
 	if err != nil {
-		s.mu.Unlock()
-		return
+		return err
+	}
+	s.setLastNodeConf(nc)
+	return nil
+}
+
+func (s *service) newNodeConf(c Configuration) (*nodeConf, error) {
+	nc, err := s.convert(c)
+	if err != nil {
+		return nil, err
 	}
 	nc.accountId = s.accountId
+	return nc, nil
+}
+
+// setLastNodeConf makes nc the active configuration unless its id already is.
+func (s *service) setLastNodeConf(nc *nodeConf) {
+	s.mu.Lock()
+	if s.last != nil && s.last.Id() == nc.Id() {
+		s.mu.Unlock()
+		return
+	}
 
 	prev := s.last
 	if prev != nil {
@@ -279,7 +299,6 @@ func (s *service) setLastConfiguration(c Configuration) (err error) {
 			observer(prev, nc)
 		}
 	}
-	return
 }
 
 func (s *service) ObserveChanges(observer ChangeObserver) {

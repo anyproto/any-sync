@@ -2,8 +2,10 @@ package syncqueues
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,5 +63,42 @@ func TestLimitExcluded(t *testing.T) {
 			}
 		}
 		require.Equal(t, 0, l.excludedTotal)
+	}
+}
+
+func TestLimit_ReleaseInMiddleStep(t *testing.T) {
+	l := NewLimit([]int{3, 2, 1}, []int{2, 4}, nil, 0)
+	require.True(t, l.Take("p1"))
+	require.True(t, l.Take("p1"))
+	require.True(t, l.Take("p2"))
+	require.Equal(t, 1, l.counter)
+
+	l.Release("p1")
+	assert.Equal(t, 2, l.total)
+	assert.Equal(t, 1, l.counter, "a total of 2 is still in the second step")
+
+	l.Release("p1")
+	assert.Equal(t, 0, l.counter)
+}
+
+func TestLimit_CounterMatchesTotal(t *testing.T) {
+	const operations = 5000
+	steps := []int{3, 6, 6, 9}
+	l := NewLimit([]int{5, 4, 3, 2, 1}, []int{3, 6, 6, 9}, nil, 0)
+	rnd := rand.New(rand.NewPCG(1, 1))
+	for range operations {
+		id := fmt.Sprint(rnd.IntN(8))
+		if rnd.IntN(2) == 0 {
+			l.Take(id)
+		} else {
+			l.Release(id)
+		}
+		want := 0
+		for _, step := range steps {
+			if l.total >= step {
+				want++
+			}
+		}
+		require.Equal(t, want, l.counter, "total %d", l.total)
 	}
 }

@@ -12,11 +12,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"golang.org/x/net/context"
 	"storj.io/drpc"
 
 	"github.com/anyproto/any-sync/app"
 	"github.com/anyproto/any-sync/app/debugstat"
+	"github.com/anyproto/any-sync/app/logger"
 	"github.com/anyproto/any-sync/net/peer"
 	"github.com/anyproto/any-sync/net/rpc/rpctest"
 	"github.com/anyproto/any-sync/net/streampool/streamhandler"
@@ -166,6 +168,92 @@ func TestStreamPool_Send(t *testing.T) {
 		wg.Wait()
 	})
 
+}
+
+// noPeerIdHandler opens a stream whose ctx has no peer id, which AddStream refuses.
+type noPeerIdHandler struct {
+	*testHandler
+	stream *fakeStream
+	onOpen func()
+	opened atomic.Int32
+}
+
+func (h *noPeerIdHandler) OpenStream(context.Context, peer.Peer) (stream drpc.Stream, tags []string, queueSize int, err error) {
+	h.opened.Add(1)
+	if h.onOpen != nil {
+		h.onOpen()
+	}
+	return h.stream, nil, 100, nil
+}
+
+func newNoPeerIdFixture(t *testing.T) (pool *streamPool, h *noPeerIdHandler, p peer.Peer) {
+	fx := newFixture(t)
+	t.Cleanup(func() { fx.Finish(t) })
+	st := newFakeStream("")
+	st.ctx.Context = context.Background()
+	h = &noPeerIdHandler{testHandler: fx.th, stream: st}
+	pool = fx.StreamPool.(*streamPool)
+	pool.handler = h
+	pS, pC := makePeerPair(t, fx, "p1")
+	t.Cleanup(func() {
+		_ = pS.Close()
+		_ = pC.Close()
+	})
+	return pool, h, pS
+}
+
+func (h *noPeerIdHandler) assertRefusedOnce(t *testing.T) {
+	t.Helper()
+	assert.Equal(t, int32(1), h.opened.Load(), "the waiter must not open again")
+	select {
+	case <-h.stream.closed:
+	default:
+		assert.Fail(t, "the refused stream is left open")
+	}
+}
+
+func TestStreamPool_OpenStreamAddFails(t *testing.T) {
+	t.Run("the waiter gets the error", func(t *testing.T) {
+		pool, h, p := newNoPeerIdFixture(t)
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+
+		_, err := pool.getStreams(ctx, p)
+		require.ErrorIs(t, err, peer.ErrPeerIdNotFoundInContext)
+		h.assertRefusedOnce(t)
+	})
+	// A handler that finds a live stream of the peer returns a stream the pool
+	// refuses, and the waiters use the live one.
+	t.Run("the waiter gets the stream added meanwhile", func(t *testing.T) {
+		pool, h, p := newNoPeerIdFixture(t)
+		live := newFakeStream(p.Id())
+		defer live.Close()
+		h.onOpen = func() { assert.NoError(t, pool.AddStream(live, 100)) }
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+
+		streams, err := pool.getStreams(ctx, p)
+		require.NoError(t, err)
+		require.Len(t, streams, 1)
+		assert.Same(t, live, streams[0].stream)
+		h.assertRefusedOnce(t)
+	})
+}
+
+// A stream serves every later message of the peer, so its ctx has no log
+// fields of the call that opened it.
+func TestStreamPool_MessageCtxHasNoOpenerFields(t *testing.T) {
+	fx := newFixture(t)
+	defer fx.Finish(t)
+	h := &ctxHandler{testHandler: fx.th, ctxs: make(chan context.Context, 1)}
+	fx.StreamPool.(*streamPool).handler = h
+	st := newFakeStream("p1")
+	defer st.Close()
+	st.ctx.Context = logger.CtxWithFields(st.ctx.Context, zap.String("rootOp", "periodicCall"), zap.String("peerId", "opener"))
+	require.NoError(t, fx.AddStream(st, 100))
+
+	msgCtx := nextMessageCtx(t, st, h)
+	assert.Equal(t, []zap.Field{zap.String("peerId", "p1")}, logger.CtxGetFields(msgCtx))
 }
 
 func TestStreamPool_SendById(t *testing.T) {

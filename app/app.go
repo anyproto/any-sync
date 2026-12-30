@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -65,8 +66,8 @@ type App struct {
 	parent      *App
 	components  []Component
 	mu          sync.RWMutex
-	startStat   Stat
-	stopStat    Stat
+	startStat   statRecorder
+	stopStat    statRecorder
 	deviceState int
 	// lifecycleMu makes Start and Close mutually exclusive and guards the
 	// four fields below. It is NOT mu: a component's Init calls
@@ -117,18 +118,18 @@ type Stat struct {
 	SpentMsTotal   int64
 }
 
-// StartStat returns total time spent per comp for the last Start
+// StartStat returns total time spent per comp for the last Start, or so far
+// while it runs
 func (app *App) StartStat() Stat {
-	app.mu.Lock()
-	defer app.mu.Unlock()
-	return app.startStat
+	stat, _ := app.startStat.snapshot()
+	return stat
 }
 
-// StopStat returns total time spent per comp for the last Close
+// StopStat returns total time spent per comp for the last Close, or so far
+// while it runs
 func (app *App) StopStat() Stat {
-	app.mu.Lock()
-	defer app.mu.Unlock()
-	return app.stopStat
+	stat, _ := app.stopStat.snapshot()
+	return stat
 }
 
 // VersionDescription return the full info about the build
@@ -257,22 +258,14 @@ func (app *App) Start(ctx context.Context) (err error) {
 
 	app.mu.RLock()
 	defer app.mu.RUnlock()
-	app.startStat.SpentMsPerComp = make(map[string]int64)
-	var currentComponentStarting string
-	done := make(chan struct{})
-	// Every return path stops the watchdog: otherwise a failed Start leaks a
-	// goroutine and a timer, and that goroutine reads stopStat's map while a
-	// concurrent Close writes it.
-	defer close(done)
-	go func() {
-		select {
-		case <-done:
-			return
-		case <-time.After(StartWarningAfter):
-			l := statLogger(app.startStat, log).With(zap.String("in_progress", currentComponentStarting))
-			l.Warn("components start in progress")
-		}
-	}()
+	app.startStat.reset()
+	// Every return path stops the watchdog.
+	defer time.AfterFunc(StartWarningAfter, func() {
+		stat, inProgress := app.startStat.snapshot()
+		statLogger(stat, log).
+			With(zap.String("in_progress", inProgress)).
+			Warn("components start in progress")
+	}).Stop()
 	closeServices := func(idx int) {
 		for i := idx; i >= 0; i-- {
 			if serviceClose, ok := app.components[i].(ComponentRunnable); ok {
@@ -285,7 +278,7 @@ func (app *App) Start(ctx context.Context) (err error) {
 	}
 
 	for i, s := range app.components {
-		currentComponentStarting = s.Name()
+		app.startStat.begin(s.Name())
 		if err = s.Init(app); err != nil {
 			log.Error("can't init service", zap.String("service", s.Name()), zap.Error(err))
 			// The failing component is closed too (documented), but nothing
@@ -301,21 +294,20 @@ func (app *App) Start(ctx context.Context) (err error) {
 
 	for i, s := range app.components {
 		if serviceRun, ok := s.(ComponentRunnable); ok {
-			currentComponentStarting = s.Name()
+			app.startStat.begin(s.Name())
 			start := time.Now()
 			if err = serviceRun.Run(ctx); err != nil {
 				log.Error("can't run service", zap.String("service", serviceRun.Name()), zap.Error(err))
 				closeServices(i)
 				return fmt.Errorf("can't run service '%s': %w", serviceRun.Name(), err)
 			}
-			spent := time.Since(start).Milliseconds()
-			app.startStat.SpentMsTotal += spent
-			app.startStat.SpentMsPerComp[s.Name()] = spent
+			app.startStat.spent(s.Name(), time.Since(start).Milliseconds())
 		}
 	}
 
-	l := statLogger(app.startStat, log)
-	if app.startStat.SpentMsTotal > StartWarningAfter.Milliseconds() {
+	stat, _ := app.startStat.snapshot()
+	l := statLogger(stat, log)
+	if stat.SpentMsTotal > StartWarningAfter.Milliseconds() {
 		l.Warn("all components started")
 	}
 	l.Debug("all components started")
@@ -368,51 +360,44 @@ func (app *App) Close(ctx context.Context) error {
 
 	app.mu.RLock()
 	defer app.mu.RUnlock()
-	app.stopStat.SpentMsPerComp = make(map[string]int64)
-	var currentComponentStopping string
-	done := make(chan struct{})
-
-	go func() {
-		select {
-		case <-done:
-			return
-		case <-time.After(StopWarningAfter):
-			statLogger(app.stopStat, log).
-				With(zap.String("in_progress", currentComponentStopping)).
-				Warn("components close in progress")
-		}
-	}()
-	go func() {
-		select {
-		case <-done:
-			return
-		case <-time.After(StopDeadline):
-			_, _ = os.Stderr.Write([]byte("app.Close timeout\n"))
-			_, _ = os.Stderr.Write(stackAllGoroutines())
-			panic("app.Close timeout")
-		}
-	}()
+	app.stopStat.reset()
+	// The watchdogs stop even when a component's Close panics: a caller that
+	// recovers must not be killed by the deadline later.
+	warning := time.AfterFunc(StopWarningAfter, func() {
+		stat, inProgress := app.stopStat.snapshot()
+		statLogger(stat, log).
+			With(zap.String("in_progress", inProgress)).
+			Warn("components close in progress")
+	})
+	defer warning.Stop()
+	deadline := time.AfterFunc(StopDeadline, func() {
+		_, _ = os.Stderr.Write([]byte("app.Close timeout\n"))
+		_, _ = os.Stderr.Write(stackAllGoroutines())
+		panic("app.Close timeout")
+	})
+	defer deadline.Stop()
 
 	var errs []string
 	for i := app.initialized - 1; i >= app.closedUpTo; i-- {
 		if serviceClose, ok := app.components[i].(ComponentRunnable); ok {
 			start := time.Now()
-			currentComponentStopping = app.components[i].Name()
+			app.stopStat.begin(serviceClose.Name())
 			if e := serviceClose.Close(ctx); e != nil {
 				errs = append(errs, fmt.Sprintf("Component '%s' close error: %v", serviceClose.Name(), e))
 			}
-			spent := time.Since(start).Milliseconds()
-			app.stopStat.SpentMsTotal += spent
-			app.stopStat.SpentMsPerComp[app.components[i].Name()] = spent
+			app.stopStat.spent(serviceClose.Name(), time.Since(start).Milliseconds())
 		}
 	}
-	close(done)
+	// the deadline is for the components, not for the logging below
+	warning.Stop()
+	deadline.Stop()
 	if len(errs) > 0 {
 		return errors.New(strings.Join(errs, "\n"))
 	}
 
-	l := statLogger(app.stopStat, log)
-	if app.stopStat.SpentMsTotal > StopWarningAfter.Milliseconds() {
+	stat, _ := app.stopStat.snapshot()
+	l := statLogger(stat, log)
+	if stat.SpentMsTotal > StopWarningAfter.Milliseconds() {
 		l.Warn("all components have been closed")
 	}
 
@@ -455,4 +440,41 @@ func (app *App) onComponent(s Component) {
 	if app.componentListener != nil {
 		app.componentListener(s)
 	}
+}
+
+// statRecorder collects a Stat while a watchdog may read it.
+type statRecorder struct {
+	mu         sync.Mutex
+	stat       Stat
+	inProgress string
+}
+
+func (r *statRecorder) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stat = Stat{SpentMsPerComp: make(map[string]int64)}
+	r.inProgress = ""
+}
+
+func (r *statRecorder) begin(component string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.inProgress = component
+}
+
+func (r *statRecorder) spent(component string, ms int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stat.SpentMsTotal += ms
+	r.stat.SpentMsPerComp[component] = ms
+}
+
+// snapshot returns a copy of the stat and the component in progress.
+func (r *statRecorder) snapshot() (stat Stat, inProgress string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Stat{
+		SpentMsPerComp: maps.Clone(r.stat.SpentMsPerComp),
+		SpentMsTotal:   r.stat.SpentMsTotal,
+	}, r.inProgress
 }

@@ -87,6 +87,32 @@ func TestService_NetworkGetLast(t *testing.T) {
 	})
 }
 
+func TestService_InvalidRemoteConfiguration(t *testing.T) {
+	fx := newFixture(t)
+	defer fx.finish(t)
+	valid := newTestConf().Configuration
+	fx.testStore.conf = &valid
+	invalid := newTestConf().Configuration
+	invalid.Id = "invalid"
+	fx.testSource.conf = invalid
+
+	errInvalid := errors.New("invalid configuration")
+	s := fx.Service.(*service)
+	s.convert = func(c Configuration) (*nodeConf, error) {
+		if c.Id == invalid.Id {
+			return nil, errInvalid
+		}
+		return сonfigurationToNodeConf(c)
+	}
+	fx.run(t)
+	require.ErrorIs(t, s.updateConfiguration(ctx), errInvalid)
+
+	assert.Equal(t, valid.Id, fx.Configuration().Id)
+	stored, err := fx.testStore.GetLast(ctx, valid.NetworkId)
+	require.NoError(t, err)
+	assert.Equal(t, valid.Id, stored.Id)
+}
+
 func newFixture(t *testing.T) *fixture {
 	fx := &fixture{
 		Service:         New(),

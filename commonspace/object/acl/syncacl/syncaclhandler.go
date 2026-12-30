@@ -88,8 +88,10 @@ func (s *syncAclHandler) HandleStreamRequest(ctx context.Context, rq syncdeps.Re
 	}
 	s.aclList.Lock()
 	if !s.aclList.HasHead(request.Head) {
+		// the request reads the head, so it is built under the lock
+		counterReq := s.syncClient.CreateFullSyncRequest(req.PeerId(), s.aclList)
 		s.aclList.Unlock()
-		return s.syncClient.CreateFullSyncRequest(req.PeerId(), s.aclList), ErrUnknownHead
+		return counterReq, ErrUnknownHead
 	}
 	resp, err := s.syncClient.CreateFullSyncResponse(s.aclList, request.Head)
 	if err != nil {

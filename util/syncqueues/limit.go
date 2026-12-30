@@ -1,10 +1,10 @@
 package syncqueues
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sync"
-
-	"golang.org/x/exp/slices"
 )
 
 type Limit struct {
@@ -23,15 +23,7 @@ func NewLimit(peerStep, totalStep []int, excludeIds []string, excludedLimit int)
 	if len(peerStep) == 0 || len(totalStep) == 0 || len(peerStep) != len(totalStep)+1 {
 		panic("incorrect limit configuration")
 	}
-	slices.SortFunc(peerStep, func(a, b int) int {
-		if a < b {
-			return 1
-		} else if a > b {
-			return -1
-		} else {
-			return 0
-		}
-	})
+	slices.SortFunc(peerStep, func(a, b int) int { return cmp.Compare(b, a) })
 	slices.Sort(totalStep)
 	// so here we would have something like
 	// peerStep = [3, 2, 1]
@@ -62,9 +54,7 @@ func (l *Limit) Take(id string) bool {
 	}
 	l.tokens[id]++
 	l.total++
-	if l.total >= l.totalStep[l.counter] && l.counter < len(l.totalStep)-1 {
-		l.counter++
-	}
+	l.updateStep()
 	return true
 }
 
@@ -81,23 +71,22 @@ func (l *Limit) Release(id string) {
 		return
 	}
 	l.total--
-	if l.total < l.totalStep[l.counter] {
-		if l.counter == len(l.totalStep)-1 {
-			l.counter--
-		}
-		if l.counter > 0 {
-			l.counter--
-		}
+	l.updateStep()
+}
+
+// updateStep sets counter to the number of total steps that total has reached.
+// The last element of totalStep repeats the one before it and is not a step.
+func (l *Limit) updateStep() {
+	for l.counter < len(l.totalStep)-1 && l.total >= l.totalStep[l.counter] {
+		l.counter++
+	}
+	for l.counter > 0 && l.total < l.totalStep[l.counter-1] {
+		l.counter--
 	}
 }
 
 func (l *Limit) isExcluded(id string) bool {
-	for _, excludeId := range l.excludeIds {
-		if id == excludeId {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(l.excludeIds, id)
 }
 
 func (l *Limit) Stats(id string) string {

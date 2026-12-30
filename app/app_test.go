@@ -11,6 +11,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+
+	"github.com/anyproto/any-sync/app/logger"
 )
 
 func TestAppServiceRegistry(t *testing.T) {
@@ -409,4 +414,152 @@ func TestConcurrentStartRunsOnce(t *testing.T) {
 			t.Fatalf("round %d: Init ran %d times, want 1", round, inits)
 		}
 	}
+}
+
+// setWatchdogs overrides the watchdog delays until the end of the test.
+func setWatchdogs(t *testing.T, startWarning, stopWarning, stopDeadline time.Duration) {
+	t.Helper()
+	origStart, origStop, origDeadline := StartWarningAfter, StopWarningAfter, StopDeadline
+	StartWarningAfter, StopWarningAfter, StopDeadline = startWarning, stopWarning, stopDeadline
+	t.Cleanup(func() {
+		StartWarningAfter, StopWarningAfter, StopDeadline = origStart, origStop, origDeadline
+	})
+}
+
+// slowRunnable spends a moment in Run and Close.
+type slowRunnable struct {
+	name string
+}
+
+func (s *slowRunnable) Init(*App) error { return nil }
+
+func (s *slowRunnable) Name() string { return s.name }
+
+func (s *slowRunnable) Run(context.Context) error {
+	time.Sleep(100 * time.Microsecond)
+	return nil
+}
+
+func (s *slowRunnable) Close(context.Context) error {
+	time.Sleep(100 * time.Microsecond)
+	return nil
+}
+
+// The watchdogs fire while the components are still starting and closing; the
+// race detector checks that they read a copy of the stats.
+func TestWatchdogsReadStatsDuringStartAndClose(t *testing.T) {
+	const components = 200
+	setWatchdogs(t, 5*time.Millisecond, 5*time.Millisecond, time.Minute)
+	core, logs := observer.New(zapcore.WarnLevel)
+	origLog := log
+	log = logger.CtxLogger{Logger: zap.New(core)}
+	t.Cleanup(func() { log = origLog })
+
+	a := new(App)
+	for i := range components {
+		a.Register(&slowRunnable{name: fmt.Sprintf("c%d", i)})
+	}
+	require.NoError(t, a.Start(context.Background()))
+	assert.Len(t, a.StartStat().SpentMsPerComp, components)
+	require.NoError(t, a.Close(context.Background()))
+	assert.Len(t, a.StopStat().SpentMsPerComp, components)
+	assert.Equal(t, 1, logs.FilterMessage("components start in progress").Len())
+	assert.Equal(t, 1, logs.FilterMessage("components close in progress").Len())
+}
+
+type panicOnClose struct {
+	slowRunnable
+}
+
+func (p *panicOnClose) Close(context.Context) error {
+	panic("close boom")
+}
+
+// An armed deadline would panic in its own goroutine and kill the test binary.
+func TestClosePanicStopsDeadline(t *testing.T) {
+	const deadline = 500 * time.Millisecond
+	setWatchdogs(t, time.Minute, time.Minute, deadline)
+
+	a := new(App)
+	a.Register(&panicOnClose{slowRunnable{name: "c"}})
+	require.NoError(t, a.Start(context.Background()))
+	require.PanicsWithValue(t, "close boom", func() { _ = a.Close(context.Background()) })
+	time.Sleep(2 * deadline)
+}
+
+// statReader reads the app's stats from its own lifecycle calls.
+type statReader struct {
+	slowRunnable
+	app *App
+}
+
+func (s *statReader) Init(a *App) error {
+	s.app = a
+	return nil
+}
+
+func (s *statReader) Run(context.Context) error {
+	s.app.StartStat()
+	return nil
+}
+
+func (s *statReader) Close(context.Context) error {
+	s.app.StopStat()
+	return nil
+}
+
+func TestStatsAreReadableDuringStartAndClose(t *testing.T) {
+	a := new(App)
+	a.Register(&statReader{slowRunnable: slowRunnable{name: "c"}})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		assert.NoError(t, a.Start(context.Background()))
+		assert.NoError(t, a.Close(context.Background()))
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "reading the stats deadlocked")
+	}
+}
+
+// slowFinalLog is slow to write the entry Close logs after the last component.
+type slowFinalLog struct {
+	zapcore.Core
+	delay time.Duration
+	wrote *atomic.Bool
+}
+
+func (c slowFinalLog) Enabled(zapcore.Level) bool { return true }
+
+func (c slowFinalLog) With([]zapcore.Field) zapcore.Core { return c }
+
+func (c slowFinalLog) Check(e zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	return ce.AddCore(e, c)
+}
+
+func (c slowFinalLog) Write(e zapcore.Entry, _ []zapcore.Field) error {
+	if e.Message == "all components have been closed" {
+		time.Sleep(c.delay)
+		c.wrote.Store(true)
+	}
+	return nil
+}
+
+// The deadline covers the components only: a panic during the final logging
+// would kill the test binary.
+func TestDeadlineEndsWithTheLastComponent(t *testing.T) {
+	const deadline = 500 * time.Millisecond
+	setWatchdogs(t, time.Minute, time.Minute, deadline)
+	a := new(App)
+	a.Register(&slowRunnable{name: "c"})
+	require.NoError(t, a.Start(context.Background()))
+
+	core := slowFinalLog{Core: zapcore.NewNopCore(), delay: 2 * deadline, wrote: new(atomic.Bool)}
+	origLog := log
+	log = logger.CtxLogger{Logger: zap.New(core)}
+	t.Cleanup(func() { log = origLog })
+	require.NoError(t, a.Close(context.Background()))
+	assert.True(t, core.wrote.Load())
 }

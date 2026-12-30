@@ -58,6 +58,9 @@ type RawChangesPayload struct {
 }
 
 type ChangeIterateFunc = func(change *Change) bool
+
+// ChangeConvertFunc converts the decrypted payload of a change into its model.
+// decrypted is valid only during the call; copy it to keep it.
 type ChangeConvertFunc = func(change *Change, decrypted []byte) (any, error)
 
 type TryLocker interface {
@@ -761,6 +764,7 @@ func (ot *objectTree) IterateAfterAddSeq(ctx context.Context, addSeq uint64, con
 		ch.AddSeq = sc.AddSeq
 
 		if convert != nil && ch.Id != ot.id {
+			decrypted := ch.Data
 			if ch.ReadKeyId != "" {
 				readKey, exists := ot.keys[ch.ReadKeyId]
 				if !exists {
@@ -773,10 +777,9 @@ func (ot *objectTree) IterateAfterAddSeq(ctx context.Context, addSeq uint64, con
 				if uErr != nil {
 					return false, uErr
 				}
-			} else {
-				buf = ch.Data
+				decrypted = buf
 			}
-			model, cErr := convert(ch, buf)
+			model, cErr := convert(ch, decrypted)
 			if cErr != nil {
 				return false, cErr
 			}

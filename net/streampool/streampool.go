@@ -261,8 +261,9 @@ func (s *streamPool) addStream(drpcStream drpc.Stream, queueSize int, tags ...st
 		queueSize = 100
 	}
 	// a standard cancel context: the contexts derived from it attach
-	// without a goroutine each
-	peerCtx, cancel := context.WithCancel(ctx)
+	// without a goroutine each. The stream outlives the call that opened it,
+	// so it does not carry that call's log fields.
+	peerCtx, cancel := context.WithCancel(logger.CtxWithoutFields(ctx))
 	st := &stream{
 		peerId:   peerId,
 		peerCtx:  peerCtx,
@@ -388,6 +389,10 @@ func (s *streamPool) openStream(ctx context.Context, p peer.Peer) *openingProces
 		defer func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			// a stream of this peer added meanwhile serves the waiters
+			if len(s.streamIdsByPeer[p.Id()]) > 0 {
+				op.err = nil
+			}
 			close(op.ch)
 			delete(s.opening, p.Id())
 		}()
@@ -405,7 +410,8 @@ func (s *streamPool) openStream(ctx context.Context, p peer.Peer) *openingProces
 			return
 		}
 		if err = s.AddStream(st, queueSize, tags...); err != nil {
-			op.err = nil
+			_ = st.Close()
+			op.err = err
 			return
 		}
 	}()
