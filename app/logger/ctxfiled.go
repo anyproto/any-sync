@@ -17,9 +17,17 @@ func WithCtx(ctx context.Context, l *zap.Logger) *zap.Logger {
 	return l.With(CtxGetFields(ctx)...)
 }
 
-// CtxWithFields returns a ctx that carries the fields of ctx followed by the given ones.
+// CtxWithFields returns a ctx that carries the fields of ctx and the given ones.
+// A given field replaces the inherited one with the same key.
 func CtxWithFields(ctx context.Context, fields ...zap.Field) context.Context {
-	return context.WithValue(ctx, ctxKeyFields, slices.Concat(CtxGetFields(ctx), fields))
+	inherited := CtxGetFields(ctx)
+	merged := make([]zap.Field, 0, len(inherited)+len(fields))
+	for _, f := range inherited {
+		if !slices.ContainsFunc(fields, func(n zap.Field) bool { return n.Key == f.Key }) {
+			merged = append(merged, f)
+		}
+	}
+	return context.WithValue(ctx, ctxKeyFields, append(merged, fields...))
 }
 
 // CtxGetFields returns the fields ctx carries. The slice is shared by every user

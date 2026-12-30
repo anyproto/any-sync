@@ -20,6 +20,13 @@ func TestCtxWithFields(t *testing.T) {
 		assert.Equal(t, []zap.Field{zap.String("a", "1"), zap.String("b", "2")}, CtxGetFields(child))
 		assert.Equal(t, []zap.Field{zap.String("a", "1")}, CtxGetFields(parent))
 	})
+	t.Run("a field replaces the inherited one with its key", func(t *testing.T) {
+		parent := CtxWithFields(context.Background(), zap.String("rootOp", "op"), zap.String("peerId", "a"))
+		child := CtxWithFields(parent, zap.String("peerId", "b"))
+
+		assert.Equal(t, []zap.Field{zap.String("rootOp", "op"), zap.String("peerId", "b")}, CtxGetFields(child))
+		assert.Equal(t, []zap.Field{zap.String("rootOp", "op"), zap.String("peerId", "a")}, CtxGetFields(parent))
+	})
 	t.Run("the ctx does not keep the caller's slice", func(t *testing.T) {
 		fields := []zap.Field{zap.String("a", "1")}
 		ctx := CtxWithFields(context.Background(), fields...)
