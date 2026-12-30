@@ -215,3 +215,53 @@ func TestIterateAfterAddSeq_CustomChangeBuilderFallback(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"custom-builder-payload"}, got)
 }
+
+// The buffer encrypted payloads are decrypted into must not be the payload of a
+// plaintext change.
+func TestIterateAfterAddSeq_PlaintextPayloadIsNotReused(t *testing.T) {
+	aclList, keys := prepareAclList(t)
+	root, err := CreateObjectTreeRoot(ObjectTreeCreatePayload{
+		PrivKey:     keys.SignKey,
+		ChangeType:  "changeType",
+		SpaceId:     "spaceId",
+		IsEncrypted: true,
+	}, aclList)
+	require.NoError(t, err)
+
+	store := createStore(ctx, t)
+	heads, err := headstorage.New(ctx, store)
+	require.NoError(t, err)
+	st, err := CreateStorage(ctx, root, heads, store)
+	require.NoError(t, err)
+	initTestAddSeq(st)
+	tree, err := BuildObjectTree(st, aclList)
+	require.NoError(t, err)
+
+	tree.Lock()
+	defer tree.Unlock()
+	contents := []SignableChangeContent{
+		{Data: []byte("a plaintext payload longer than the next one")},
+		{Data: []byte("encrypted"), ShouldBeEncrypted: true},
+	}
+	for _, content := range contents {
+		content.Key = keys.SignKey
+		content.DataType = mockDataType
+		_, err = tree.AddContent(ctx, content)
+		require.NoError(t, err)
+	}
+
+	var plaintext []byte
+	var payloads []string
+	err = tree.IterateAfterAddSeq(ctx, 0, func(ch *Change, decrypted []byte) (any, error) {
+		if ch.ReadKeyId == "" {
+			plaintext = ch.Data
+		}
+		return string(decrypted), nil
+	}, func(ch *Change) bool {
+		payloads = append(payloads, ch.Model.(string))
+		return true
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{string(contents[0].Data), string(contents[1].Data)}, payloads)
+	assert.Equal(t, string(contents[0].Data), string(plaintext))
+}

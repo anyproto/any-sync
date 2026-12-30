@@ -595,7 +595,7 @@ func TestObjectTree(t *testing.T) {
 			initTestAddSeq(storage)
 			oTree, err := BuildObjectTree(storage, aclList)
 			require.NoError(t, err)
-			emptyDataTreeDeps = nonVerifiableTreeDeps
+			useEmptyDataDeps(t, nonVerifiableTreeDeps)
 			validateStore := createStore(ctx, t)
 			err = ValidateRawTree(treestorage.TreeStorageCreatePayload{
 				RootRawChange: oTree.Header(),
@@ -669,7 +669,7 @@ func TestObjectTree(t *testing.T) {
 			})
 			require.NoError(t, err)
 			chs := allChanges(ctx, t, storage)
-			emptyDataTreeDeps = nonVerifiableTreeDeps
+			useEmptyDataDeps(t, nonVerifiableTreeDeps)
 			validateStore := createStore(ctx, t)
 			err = ValidateRawTree(treestorage.TreeStorageCreatePayload{
 				RootRawChange: oTree.Header(),
@@ -701,7 +701,7 @@ func TestObjectTree(t *testing.T) {
 				IsEncrypted:   true,
 			}, aclList)
 			require.NoError(t, err)
-			emptyDataTreeDeps = nonVerifiableTreeDeps
+			useEmptyDataDeps(t, nonVerifiableTreeDeps)
 			store := createStore(ctx, t)
 			headsStorage, err := headstorage.New(ctx, store)
 			require.NoError(t, err)
@@ -753,7 +753,7 @@ func TestObjectTree(t *testing.T) {
 				changeCreator.CreateRaw("2", aclList.Head().Id, "0", false, "1"),
 				changeCreator.CreateRaw("3", aclList.Head().Id, "0", true, "2"),
 			}
-			emptyDataTreeDeps = nonVerifiableTreeDeps
+			useEmptyDataDeps(t, nonVerifiableTreeDeps)
 			validateStore := createStore(ctx, t)
 			err := ValidateRawTree(treestorage.TreeStorageCreatePayload{
 				RootRawChange: treeCtx.objTree.Header(),
@@ -1741,7 +1741,7 @@ func TestObjectTree(t *testing.T) {
 			changeCreator.CreateRaw("2", aclList.Head().Id, "0", false, "1"),
 			changeCreator.CreateRaw("3", aclList.Head().Id, "0", true, "2"),
 		}
-		emptyDataTreeDeps = nonVerifiableTreeDeps
+		useEmptyDataDeps(t, nonVerifiableTreeDeps)
 		validateStore := createStore(ctx, t)
 		err := ValidateRawTree(treestorage.TreeStorageCreatePayload{
 			RootRawChange: treeCtx.objTree.Header(),
@@ -1759,7 +1759,7 @@ func TestObjectTree(t *testing.T) {
 			treeCtx.objTree.Header(),
 			changeCreator.CreateRaw("3", aclList.Head().Id, "0", true, "2"),
 		}
-		emptyDataTreeDeps = nonVerifiableTreeDeps
+		useEmptyDataDeps(t, nonVerifiableTreeDeps)
 		validateStore := createStore(ctx, t)
 		err := ValidateRawTree(treestorage.TreeStorageCreatePayload{
 			RootRawChange: treeCtx.objTree.Header(),

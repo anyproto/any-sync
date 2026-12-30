@@ -65,8 +65,14 @@ func assertTreeNotPersisted(t *testing.T, c *trackedStorageCreator, treeId strin
 
 func useVerifiableEmptyDataDeps(t *testing.T) {
 	t.Helper()
+	useEmptyDataDeps(t, verifiableEmptyDataTreeDeps)
+}
+
+// useEmptyDataDeps overrides emptyDataTreeDeps until the end of the test.
+func useEmptyDataDeps(t *testing.T, deps func(*treechangeproto.RawTreeChangeWithId, Storage, list.AclList) objectTreeDeps) {
+	t.Helper()
 	orig := emptyDataTreeDeps
-	emptyDataTreeDeps = verifiableEmptyDataTreeDeps
+	emptyDataTreeDeps = deps
 	t.Cleanup(func() {
 		emptyDataTreeDeps = orig
 	})
